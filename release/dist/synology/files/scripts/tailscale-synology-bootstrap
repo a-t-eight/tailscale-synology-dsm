@@ -1,0 +1,1094 @@
+#!/bin/bash
+set -u
+
+export PATH="/usr/syno/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C
+
+PACKAGE_NAME="Tailscale"
+BOOTSTRAP_SOURCE_PATH="${BASH_SOURCE[0]}"
+PACKAGE_ROOT="${TAILSCALE_SYNOLOGY_PACKAGE_ROOT:-/var/packages/${PACKAGE_NAME}}"
+PACKAGE_TARGET="${PACKAGE_ROOT}/target"
+PACKAGE_CONF="${PACKAGE_ROOT}/conf"
+PACKAGE_VAR="${PACKAGE_ROOT}/var"
+
+ACTIVE_PRIVILEGE="${PACKAGE_CONF}/privilege"
+SAFE_TEMPLATE="${PACKAGE_CONF}/privilege.bootstrap-package"
+ROOT_TEMPLATE="${PACKAGE_CONF}/privilege.bootstrap-root"
+ROOT_PAYLOAD_MANIFEST="${PACKAGE_CONF}/root-payload.manifest"
+DSM_RESOURCE="${PACKAGE_CONF}/resource"
+ROOT_CONTROL_DIR="${PACKAGE_CONF}/root-control"
+STATE_FILE="${ROOT_CONTROL_DIR}/root-bootstrap.state"
+TRANSACTION_ROOT="${ROOT_CONTROL_DIR}/transactions"
+LEGACY_STATE_FILE="${PACKAGE_VAR}/root-bootstrap.state"
+
+PID_FILE="${PACKAGE_VAR}/tailscaled.pid"
+TARGET_BOOTSTRAP="${PACKAGE_TARGET}/bin/tailscale-synology-bootstrap"
+OUTER_BOOTSTRAP="${PACKAGE_ROOT}/scripts/tailscale-synology-bootstrap"
+
+SYNO_PKG="${TAILSCALE_SYNOLOGY_SYNOPKG:-/usr/syno/bin/synopkg}"
+TIMEOUT_BIN="${TAILSCALE_SYNOLOGY_TIMEOUT_BIN:-/usr/bin/timeout}"
+SYNOPKG_TIMEOUT_SECONDS="${TAILSCALE_SYNOLOGY_SYNOPKG_TIMEOUT_SECONDS:-60}"
+TARGET_ANCESTOR_STOP="${TAILSCALE_SYNOLOGY_TARGET_ANCESTOR_STOP:-/}"
+PROC_ROOT="/proc"
+
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+    PROC_ROOT="${TAILSCALE_SYNOLOGY_PROC_ROOT:-/proc}"
+fi
+
+STATE_SCHEMA="2"
+MANIFEST_SCHEMA="tailscale-synology-root-payload-v1"
+ROLLBACK_ARMED=0
+TRANSACTION_DIR=""
+STAGED_TEMP=""
+PREVIOUS_MODE="package"
+RESOLVED_TARGET=""
+MANIFEST_HASH=""
+
+declare -a ROOT_PAYLOAD_PATHS=()
+declare -a ROOT_PAYLOAD_MODES=()
+declare -a ROOT_PAYLOAD_DIGESTS=()
+
+bootstrap_test_checkpoint() {
+    local stage="$1"
+    shift
+
+    if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ] &&
+        [ "${BASH_SOURCE[0]}" != "$0" ] &&
+        declare -F tailscale_synology_bootstrap_test_checkpoint >/dev/null; then
+        tailscale_synology_bootstrap_test_checkpoint "${stage}" "$@"
+    fi
+}
+
+log_message() {
+    local level="$1"
+    shift
+
+    printf '%s %s: %s\n' \
+        "$(date --iso-8601=second)" \
+        "${level}" \
+        "$*"
+}
+
+die() {
+    log_message ERROR "$*" >&2
+    exit 1
+}
+
+sha256_file() {
+    local file="$1"
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${file}" | awk '{print $1}'
+        return
+    fi
+
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${file}" | awk '{print $1}'
+        return
+    fi
+
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "${file}" | awk '{print $NF}'
+        return
+    fi
+
+    return 127
+}
+
+state_value() {
+    local key="$1"
+
+    awk -F= -v key="${key}" '
+        $1 == key {
+            sub(/^[^=]*=/, "")
+            print
+            exit
+        }
+    ' "${STATE_FILE}"
+}
+
+require_root() {
+    if [ "$(id -u)" != "0" ]; then
+        die "this operation must be run as root"
+    fi
+}
+
+mode_is_safe() {
+    local mode="$1"
+    local mode_value
+
+    case "${mode}" in
+    ''|*[!0-7]*)
+        return 1
+        ;;
+    esac
+
+    mode_value=$((8#${mode}))
+    (( (mode_value & 8#022) == 0 ))
+}
+
+require_root_identity() {
+    local path="$1"
+    local uid
+    local gid
+
+    uid="$(stat -c %u -- "${path}")" ||
+        die "cannot read owner for ${path}"
+    gid="$(stat -c %g -- "${path}")" ||
+        die "cannot read group for ${path}"
+
+    [ "${uid}" = "0" ] ||
+        die "path is not root-owned: ${path}"
+    [ "${gid}" = "0" ] ||
+        die "path is not root-group-owned: ${path}"
+}
+
+require_trusted_directory() {
+    local directory="$1"
+    local expected_mode="$2"
+    local mode
+
+    [ ! -L "${directory}" ] ||
+        die "trusted directory is a symlink: ${directory}"
+    [ -d "${directory}" ] ||
+        die "trusted directory is missing: ${directory}"
+    require_root_identity "${directory}"
+
+    mode="$(stat -c %a -- "${directory}")" ||
+        die "cannot read mode for ${directory}"
+    [ "${mode}" = "${expected_mode}" ] ||
+        die "trusted directory mode is ${mode}, expected ${expected_mode}: ${directory}"
+}
+
+require_trusted_safe_directory() {
+    local directory="$1"
+    local mode
+
+    [ ! -L "${directory}" ] ||
+        die "trusted ancestor is a symlink: ${directory}"
+    [ -d "${directory}" ] ||
+        die "trusted ancestor is missing: ${directory}"
+    require_root_identity "${directory}"
+    mode="$(stat -c %a -- "${directory}")" ||
+        die "cannot read mode for ${directory}"
+    mode_is_safe "${mode}" ||
+        die "trusted ancestor is group or other writable: ${directory}"
+}
+
+require_trusted_regular_file() {
+    local file="$1"
+    local expected_mode="$2"
+    local mode
+    local links
+    local kind
+
+    [ ! -L "${file}" ] ||
+        die "trusted file is a symlink: ${file}"
+    [ -f "${file}" ] ||
+        die "trusted file is missing: ${file}"
+
+    kind="$(stat -c %F -- "${file}")" ||
+        die "cannot read file type for ${file}"
+    [ "${kind}" = "regular file" ] ||
+        die "trusted path is not a regular file: ${file}"
+    links="$(stat -c %h -- "${file}")" ||
+        die "cannot read link count for ${file}"
+    [ "${links}" = "1" ] ||
+        die "trusted file has multiple hard links: ${file}"
+
+    require_root_identity "${file}"
+    mode="$(stat -c %a -- "${file}")" ||
+        die "cannot read mode for ${file}"
+    [ "${mode}" = "${expected_mode}" ] ||
+        die "trusted file mode is ${mode}, expected ${expected_mode}: ${file}"
+}
+
+resolve_bootstrap_path() {
+    readlink -f -- "${BOOTSTRAP_SOURCE_PATH}"
+}
+
+source_is_target_bootstrap() {
+    local source_path
+    local target_path
+
+    source_path="$(resolve_bootstrap_path)" || return 1
+    target_path="$(readlink -f -- "${TARGET_BOOTSTRAP}")" || return 1
+    [ "${source_path}" = "${target_path}" ]
+}
+
+require_outer_mutation_entrypoint() {
+    local source_path
+    local outer_path
+
+    source_path="$(resolve_bootstrap_path)" ||
+        die "cannot resolve bootstrap script path"
+    outer_path="$(readlink -f -- "${OUTER_BOOTSTRAP}")" ||
+        die "cannot resolve outer bootstrap script path"
+    [ "${source_path}" = "${outer_path}" ] ||
+        die "mutating bootstrap commands require the root-owned package script: ${OUTER_BOOTSTRAP}"
+    require_trusted_regular_file "${OUTER_BOOTSTRAP}" 755
+}
+
+validate_dsm() {
+    local major
+
+    if [ "${PACKAGE_ROOT}" != "/var/packages/Tailscale" ]; then
+        return 0
+    fi
+    [ -r /etc.defaults/VERSION ] ||
+        die "cannot read /etc.defaults/VERSION"
+
+    major="$(
+        awk -F= '
+            $1 == "majorversion" {
+                gsub(/"/, "", $2)
+                print $2
+                exit
+            }
+        ' /etc.defaults/VERSION
+    )"
+    [ "${major}" = "7" ] ||
+        die "this bootstrap supports DSM 7 only"
+}
+
+resolve_target() {
+    local target_uid
+    local target_gid
+    local current
+    local parent
+
+    [ -L "${PACKAGE_TARGET}" ] ||
+        die "package target is not the expected DSM symlink: ${PACKAGE_TARGET}"
+    target_uid="$(stat -c %u -- "${PACKAGE_TARGET}")" ||
+        die "cannot read package target owner"
+    target_gid="$(stat -c %g -- "${PACKAGE_TARGET}")" ||
+        die "cannot read package target group"
+    [ "${target_uid}" = "0" ] && [ "${target_gid}" = "0" ] ||
+        die "package target symlink is not root-owned"
+
+    RESOLVED_TARGET="$(readlink -f -- "${PACKAGE_TARGET}")" ||
+        die "cannot resolve package target"
+    [ -n "${RESOLVED_TARGET}" ] && [ "${RESOLVED_TARGET}" != "/" ] ||
+        die "package target resolved to an unsafe path"
+    [ ! -L "${RESOLVED_TARGET}" ] && [ -d "${RESOLVED_TARGET}" ] ||
+        die "resolved package target is not a directory"
+
+    current="$(dirname -- "${RESOLVED_TARGET}")"
+    while :; do
+        require_trusted_safe_directory "${current}"
+        if [ "${current}" = "${TARGET_ANCESTOR_STOP}" ] ||
+            [ "${current}" = "/" ]; then
+            break
+        fi
+        parent="$(dirname -- "${current}")"
+        [ "${parent}" != "${current}" ] ||
+            die "cannot validate target ancestors"
+        current="${parent}"
+    done
+
+    if [ "${TARGET_ANCESTOR_STOP}" != "/" ] &&
+        [ "${current}" != "${TARGET_ANCESTOR_STOP}" ]; then
+        die "target does not descend from the configured trusted ancestor"
+    fi
+}
+
+validate_status_layout() {
+    [ -d "${PACKAGE_ROOT}" ] || die "package root is missing: ${PACKAGE_ROOT}"
+    [ -d "${PACKAGE_CONF}" ] || die "package conf directory is missing: ${PACKAGE_CONF}"
+    [ -d "${PACKAGE_VAR}" ] || die "package var directory is missing: ${PACKAGE_VAR}"
+    [ -r "${SAFE_TEMPLATE}" ] || die "safe privilege template is missing"
+    [ -r "${ROOT_TEMPLATE}" ] || die "root privilege template is missing"
+    [ -x "${PACKAGE_TARGET}/bin/tailscaled" ] || die "tailscaled is missing or not executable"
+}
+
+validate_trusted_layout() {
+    validate_status_layout
+    require_trusted_directory "${PACKAGE_ROOT}" 755
+    require_trusted_directory "${PACKAGE_CONF}" 755
+    require_trusted_directory "${PACKAGE_ROOT}/scripts" 755
+    require_trusted_directory "${ROOT_CONTROL_DIR}" 755
+    require_trusted_regular_file "${ROOT_PAYLOAD_MANIFEST}" 644
+    # DSM normalises and may enrich this descriptor during package install, so
+    # its bytes cannot be authenticated against the pre-install SPK. Its path,
+    # owner, type, link count and restrictive mode remain fail-closed.
+    require_trusted_regular_file "${DSM_RESOURCE}" 600
+    require_trusted_regular_file "${SAFE_TEMPLATE}" 644
+    require_trusted_regular_file "${ROOT_TEMPLATE}" 644
+    require_trusted_regular_file "${ACTIVE_PRIVILEGE}" 644
+    if [ -e "${STATE_FILE}" ] || [ -L "${STATE_FILE}" ]; then
+        require_trusted_regular_file "${STATE_FILE}" 644
+    fi
+    resolve_target
+
+    grep -Eq '"run-as"[[:space:]]*:[[:space:]]*"package"' "${SAFE_TEMPLATE}" ||
+        die "safe privilege template is invalid"
+    grep -Eq '"run-as"[[:space:]]*:[[:space:]]*"root"' "${ROOT_TEMPLATE}" ||
+        die "root privilege template is invalid"
+    if ! cmp -s "${ACTIVE_PRIVILEGE}" "${SAFE_TEMPLATE}" &&
+        ! cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"; then
+        die "active privilege is not a recognised template"
+    fi
+}
+
+manifest_has_path() {
+    local expected="$1"
+    local path
+
+    for path in "${ROOT_PAYLOAD_PATHS[@]}"; do
+        [ "${path}" = "${expected}" ] && return 0
+    done
+    return 1
+}
+
+expected_outer_mode() {
+    case "$1" in
+    conf/PKG_DEPS|conf/privilege.bootstrap-package|conf/privilege.bootstrap-root)
+        printf '0644\n'
+        ;;
+    scripts/start-stop-status|scripts/tailscale-synology-bootstrap|scripts/tailscale-netfilter-reconciler|scripts/preupgrade|scripts/postupgrade)
+        printf '0755\n'
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+
+parse_root_payload_manifest() {
+    local header
+    local type
+    local mode
+    local digest
+    local relative
+    local extra
+    local previous=""
+    local expected_mode
+    local mode_value
+
+    ROOT_PAYLOAD_PATHS=()
+    ROOT_PAYLOAD_MODES=()
+    ROOT_PAYLOAD_DIGESTS=()
+
+    IFS= read -r header <"${ROOT_PAYLOAD_MANIFEST}" ||
+        die "cannot read root payload manifest"
+    [ "${header}" = "${MANIFEST_SCHEMA}" ] ||
+        die "root payload manifest schema is unsupported"
+
+    while IFS=' ' read -r type mode digest relative extra; do
+        [ -n "${type}" ] || die "root payload manifest contains a blank record"
+        [ "${type}" = "file" ] && [ -z "${extra:-}" ] ||
+            die "root payload manifest contains a malformed record"
+        [[ "${mode}" =~ ^0[0-7]{3}$ ]] ||
+            die "root payload manifest contains an invalid mode"
+        [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] ||
+            die "root payload manifest contains an invalid SHA-256"
+        [[ "${relative}" =~ ^[A-Za-z0-9._/-]+$ ]] ||
+            die "root payload manifest contains an unsafe path"
+
+        case "/${relative}/" in
+        *"//"*|*"/../"*|*"/./"*)
+            die "root payload manifest contains an unsafe path: ${relative}"
+            ;;
+        esac
+        case "${relative}" in
+        /*|.|..|*/|conf/privilege|conf/root-payload.manifest|conf/root-control/*)
+            die "root payload manifest contains a forbidden path: ${relative}"
+            ;;
+        target/*)
+            ;;
+        conf/*|scripts/*)
+            expected_mode="$(expected_outer_mode "${relative}")" ||
+                die "root payload manifest contains an unexpected outer path: ${relative}"
+            [ "${mode}" = "${expected_mode}" ] ||
+                die "root payload manifest mode is incorrect for ${relative}"
+            ;;
+        *)
+            die "root payload manifest path is outside the covered roots: ${relative}"
+            ;;
+        esac
+
+        mode_value=$((8#${mode}))
+        (( (mode_value & 8#022) == 0 )) ||
+            die "root payload manifest permits group or other writes: ${relative}"
+        if [ -n "${previous}" ] &&
+            [[ "${previous}" > "${relative}" || "${previous}" = "${relative}" ]]; then
+            die "root payload manifest paths are not strictly sorted and unique"
+        fi
+
+        ROOT_PAYLOAD_PATHS+=("${relative}")
+        ROOT_PAYLOAD_MODES+=("${mode}")
+        ROOT_PAYLOAD_DIGESTS+=("${digest}")
+        previous="${relative}"
+    done < <(tail -n +2 -- "${ROOT_PAYLOAD_MANIFEST}")
+
+    [ "${#ROOT_PAYLOAD_PATHS[@]}" -gt 0 ] ||
+        die "root payload manifest has no records"
+    for relative in \
+        conf/PKG_DEPS \
+        conf/privilege.bootstrap-package \
+        conf/privilege.bootstrap-root \
+        scripts/start-stop-status \
+        scripts/tailscale-netfilter-reconciler \
+        scripts/tailscale-synology-bootstrap \
+        target/bin/tailscale \
+        target/bin/tailscale-synology-bootstrap \
+        target/bin/tailscaled; do
+        manifest_has_path "${relative}" ||
+            die "root payload manifest is missing ${relative}"
+    done
+
+    MANIFEST_HASH="$(sha256_file "${ROOT_PAYLOAD_MANIFEST}")" ||
+        die "cannot hash root payload manifest"
+}
+
+manifest_index_for() {
+    local expected="$1"
+    local index
+
+    for index in "${!ROOT_PAYLOAD_PATHS[@]}"; do
+        if [ "${ROOT_PAYLOAD_PATHS[${index}]}" = "${expected}" ]; then
+            printf '%s\n' "${index}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+verify_regular_payload_file() {
+    local file="$1"
+    local mode="$2"
+    local digest="$3"
+    local require_root_owner="$4"
+    local observed_mode
+    local observed_digest
+    local links
+    local kind
+
+    [ ! -L "${file}" ] || return 1
+    [ -f "${file}" ] || return 1
+    kind="$(stat -c %F -- "${file}")" || return 1
+    [ "${kind}" = "regular file" ] || return 1
+    links="$(stat -c %h -- "${file}")" || return 1
+    [ "${links}" = "1" ] || return 1
+    observed_mode="$(stat -c %a -- "${file}")" || return 1
+    [ "0${observed_mode}" = "${mode}" ] || return 1
+    observed_digest="$(sha256_file "${file}")" || return 1
+    [ "${observed_digest}" = "${digest}" ] || return 1
+
+    if [ "${require_root_owner}" = "root" ]; then
+        [ "$(stat -c %u -- "${file}")" = "0" ] || return 1
+        [ "$(stat -c %g -- "${file}")" = "0" ] || return 1
+    fi
+}
+
+verify_outer_payload() {
+    local index
+    local relative
+    local file
+
+    for index in "${!ROOT_PAYLOAD_PATHS[@]}"; do
+        relative="${ROOT_PAYLOAD_PATHS[${index}]}"
+        case "${relative}" in
+        target/*)
+            continue
+            ;;
+        esac
+
+        file="${PACKAGE_ROOT}/${relative}"
+        require_trusted_regular_file "${file}" "${ROOT_PAYLOAD_MODES[${index}]#0}"
+        [ "$(sha256_file "${file}")" = "${ROOT_PAYLOAD_DIGESTS[${index}]}" ] ||
+            die "root payload digest mismatch: ${relative}"
+    done
+}
+
+directory_is_manifest_parent() {
+    local relative="$1"
+    local path
+
+    for path in "${ROOT_PAYLOAD_PATHS[@]}"; do
+        case "${path}" in
+        "${relative}"/*)
+            return 0
+            ;;
+        esac
+    done
+    return 1
+}
+
+inventory_target_payload() {
+    local owner_requirement="$1"
+    local entry
+    local relative
+    local manifest_path
+    local index
+    local seen=0
+    local expected=0
+    local mode
+
+    for manifest_path in "${ROOT_PAYLOAD_PATHS[@]}"; do
+        case "${manifest_path}" in
+        target/*)
+            expected=$((expected + 1))
+            ;;
+        esac
+    done
+
+    while IFS= read -r -d '' entry; do
+        relative="${entry#"${RESOLVED_TARGET}"/}"
+        manifest_path="target/${relative}"
+        if [ -L "${entry}" ]; then
+            die "target payload contains a symlink: ${manifest_path}"
+        elif [ -d "${entry}" ]; then
+            directory_is_manifest_parent "${manifest_path}" ||
+                die "target payload contains an unmanifested directory: ${manifest_path}"
+            mode="$(stat -c %a -- "${entry}")" ||
+                die "cannot read target directory mode"
+            mode_is_safe "${mode}" ||
+                die "target directory is group or other writable: ${manifest_path}"
+            if [ "${owner_requirement}" = "root" ]; then
+                require_root_identity "${entry}"
+            fi
+        elif [ -f "${entry}" ]; then
+            index="$(manifest_index_for "${manifest_path}")" ||
+                die "target payload contains an unmanifested file: ${manifest_path}"
+            verify_regular_payload_file \
+                "${entry}" \
+                "${ROOT_PAYLOAD_MODES[${index}]}" \
+                "${ROOT_PAYLOAD_DIGESTS[${index}]}" \
+                "${owner_requirement}" ||
+                die "target payload verification failed: ${manifest_path}"
+            seen=$((seen + 1))
+        else
+            die "target payload contains an unsupported object: ${manifest_path}"
+        fi
+    done < <(find "${RESOLVED_TARGET}" -mindepth 1 -print0)
+
+    [ "${seen}" -eq "${expected}" ] ||
+        die "target payload inventory is incomplete"
+}
+
+verify_promoted_target_payload() {
+    require_root_identity "${RESOLVED_TARGET}"
+    inventory_target_payload root
+}
+
+bootstrap_is_current() {
+    local stored_manifest_hash
+
+    (
+        require_trusted_regular_file "${STATE_FILE}" 644
+        require_trusted_regular_file "${ROOT_PAYLOAD_MANIFEST}" 644
+        validate_trusted_layout
+        [ "$(state_value schema)" = "${STATE_SCHEMA}" ] || exit 1
+        [ "$(state_value mode)" = "root" ] || exit 1
+        stored_manifest_hash="$(state_value manifest_sha256)"
+        [ -n "${stored_manifest_hash}" ] || exit 1
+        [ "${stored_manifest_hash}" = "$(sha256_file "${ROOT_PAYLOAD_MANIFEST}")" ] || exit 1
+        cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}" || exit 1
+        parse_root_payload_manifest
+        verify_outer_payload
+        verify_promoted_target_payload
+    ) >/dev/null 2>&1
+}
+
+daemon_pid() {
+    local pid
+    local expected_executable
+    local actual_executable
+
+    [ -r "${PID_FILE}" ] || return 1
+    pid="$(cat -- "${PID_FILE}" 2>/dev/null)" || return 1
+    case "${pid}" in
+    ''|*[!0-9]*)
+        return 1
+        ;;
+    esac
+
+    [ -d "${PROC_ROOT}/${pid}" ] || return 1
+    expected_executable="$(readlink -f -- "${PACKAGE_TARGET}/bin/tailscaled")" || return 1
+    actual_executable="$(readlink -f -- "${PROC_ROOT}/${pid}/exe")" || return 1
+    [ "${actual_executable}" = "${expected_executable}" ] || return 1
+    printf '%s\n' "${pid}"
+}
+
+daemon_running() {
+    daemon_pid >/dev/null 2>&1
+}
+
+daemon_uid() {
+    local pid
+
+    pid="$(daemon_pid)" || return 1
+    awk '
+        $1 == "Uid:" {
+            print $2
+            exit
+        }
+    ' "${PROC_ROOT}/${pid}/status"
+}
+
+run_synopkg_with_timeout() {
+    local status
+
+    case "${SYNOPKG_TIMEOUT_SECONDS}" in
+    ''|*[!0-9]*|0)
+        log_message ERROR "invalid synopkg timeout: ${SYNOPKG_TIMEOUT_SECONDS}"
+        return 2
+        ;;
+    esac
+
+    [ -x "${TIMEOUT_BIN}" ] || {
+        log_message ERROR "DSM timeout command is unavailable: ${TIMEOUT_BIN}"
+        return 127
+    }
+
+    "${TIMEOUT_BIN}" \
+        -s TERM \
+        -k 2 \
+        "${SYNOPKG_TIMEOUT_SECONDS}" \
+        "${SYNO_PKG}" \
+        "$@"
+    status=$?
+
+    if [ "${status}" -eq 124 ] ||
+        [ "${status}" -eq 137 ] ||
+        [ "${status}" -eq 143 ]; then
+        log_message ERROR "synopkg $1 exceeded ${SYNOPKG_TIMEOUT_SECONDS}s"
+    fi
+    return "${status}"
+}
+
+stop_package() {
+    local counter
+
+    if ! run_synopkg_with_timeout stop "${PACKAGE_NAME}" >/dev/null; then
+        die "DSM rejected or timed out the package stop"
+    fi
+
+    counter=20
+    while [ "${counter}" -gt 0 ]; do
+        if ! daemon_running; then
+            return 0
+        fi
+        counter=$((counter - 1))
+        sleep 1
+    done
+    die "tailscaled did not stop"
+}
+
+transaction_root_is_clear() {
+    local entry
+
+    if [ ! -e "${TRANSACTION_ROOT}" ] && [ ! -L "${TRANSACTION_ROOT}" ]; then
+        return 0
+    fi
+    require_trusted_directory "${TRANSACTION_ROOT}" 700
+    entry="$(find "${TRANSACTION_ROOT}" -mindepth 1 -maxdepth 1 -print -quit)"
+    [ -z "${entry}" ] ||
+        die "an incomplete bootstrap transaction requires attended recovery: ${entry}"
+}
+
+create_transaction() {
+    local state_present=0
+
+    if [ ! -e "${TRANSACTION_ROOT}" ] && [ ! -L "${TRANSACTION_ROOT}" ]; then
+        mkdir -m 0700 -- "${TRANSACTION_ROOT}" || die "cannot create transaction root"
+        chown root:root "${TRANSACTION_ROOT}" || die "cannot secure transaction root"
+    fi
+    require_trusted_directory "${TRANSACTION_ROOT}" 700
+
+    TRANSACTION_DIR="${TRANSACTION_ROOT}/active-$$"
+    [ ! -e "${TRANSACTION_DIR}" ] && [ ! -L "${TRANSACTION_DIR}" ] ||
+        die "transaction path already exists"
+    mkdir -m 0700 -- "${TRANSACTION_DIR}" || die "cannot create transaction directory"
+    chown root:root "${TRANSACTION_DIR}" || die "cannot secure transaction directory"
+
+    cp -- "${ACTIVE_PRIVILEGE}" "${TRANSACTION_DIR}/privilege" ||
+        die "cannot back up active privilege"
+    chown root:root "${TRANSACTION_DIR}/privilege" || die "cannot secure privilege backup"
+    chmod 0600 "${TRANSACTION_DIR}/privilege" || die "cannot secure privilege backup mode"
+
+    if [ -e "${STATE_FILE}" ] || [ -L "${STATE_FILE}" ]; then
+        require_trusted_regular_file "${STATE_FILE}" 644
+        cp -- "${STATE_FILE}" "${TRANSACTION_DIR}/state" ||
+            die "cannot back up bootstrap state"
+        chown root:root "${TRANSACTION_DIR}/state" || die "cannot secure state backup"
+        chmod 0600 "${TRANSACTION_DIR}/state" || die "cannot secure state backup mode"
+        state_present=1
+    fi
+
+    if cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"; then
+        PREVIOUS_MODE="root"
+    else
+        PREVIOUS_MODE="package"
+    fi
+
+    printf '%s\n' "${state_present}" >"${TRANSACTION_DIR}/state.present"
+    printf '%s\n' "${PREVIOUS_MODE}" >"${TRANSACTION_DIR}/previous-mode"
+    chmod 0600 "${TRANSACTION_DIR}/state.present" "${TRANSACTION_DIR}/previous-mode"
+    chown root:root "${TRANSACTION_DIR}/state.present" "${TRANSACTION_DIR}/previous-mode"
+}
+
+install_privilege() {
+    local source="$1"
+    local temporary="${ACTIVE_PRIVILEGE}.bootstrap-new.$$"
+
+    [ ! -e "${temporary}" ] && [ ! -L "${temporary}" ] || return 1
+    if ! cp -- "${source}" "${temporary}" ||
+        ! chown root:root "${temporary}" ||
+        ! chmod 0644 "${temporary}" ||
+        ! mv -f -- "${temporary}" "${ACTIVE_PRIVILEGE}"; then
+        rm -f -- "${temporary}"
+        return 1
+    fi
+}
+
+set_target_owner() {
+    local owner="$1"
+    local group="$2"
+    local entry
+
+    [ -n "${RESOLVED_TARGET}" ] && [ -d "${RESOLVED_TARGET}" ] && [ ! -L "${RESOLVED_TARGET}" ] ||
+        return 1
+    while IFS= read -r -d '' entry; do
+        [ ! -L "${entry}" ] || return 1
+        chown "${owner}:${group}" "${entry}" || return 1
+    done < <(find "${RESOLVED_TARGET}" -print0)
+}
+
+secure_target_directories() {
+    local directory
+    local mode
+
+    chown root:root "${RESOLVED_TARGET}" || return 1
+    mode="$(stat -c %a -- "${RESOLVED_TARGET}")" || return 1
+    mode_is_safe "${mode}" || return 1
+    while IFS= read -r -d '' directory; do
+        [ ! -L "${directory}" ] || return 1
+        chown root:root "${directory}" || return 1
+        mode="$(stat -c %a -- "${directory}")" || return 1
+        mode_is_safe "${mode}" || return 1
+    done < <(find "${RESOLVED_TARGET}" -mindepth 1 -type d -print0)
+}
+
+promote_target_payload() {
+    local index
+    local relative
+    local file
+    local directory
+
+    secure_target_directories || return 1
+    for index in "${!ROOT_PAYLOAD_PATHS[@]}"; do
+        relative="${ROOT_PAYLOAD_PATHS[${index}]}"
+        case "${relative}" in
+        target/*)
+            ;;
+        *)
+            continue
+            ;;
+        esac
+
+        file="${PACKAGE_ROOT}/${relative}"
+        verify_regular_payload_file \
+            "${file}" \
+            "${ROOT_PAYLOAD_MODES[${index}]}" \
+            "${ROOT_PAYLOAD_DIGESTS[${index}]}" \
+            any || return 1
+        bootstrap_test_checkpoint before-target-copy \
+            "${relative}" "${file}" "" || return 1
+        directory="$(dirname -- "${file}")"
+        STAGED_TEMP="${directory}/.tailscale-root-promote.$$-${index}"
+        [ ! -e "${STAGED_TEMP}" ] && [ ! -L "${STAGED_TEMP}" ] || return 1
+
+        (
+            umask 077
+            cp -- "${file}" "${STAGED_TEMP}"
+        ) || return 1
+        bootstrap_test_checkpoint after-target-copy \
+            "${relative}" "${file}" "${STAGED_TEMP}" || return 1
+        chown root:root "${STAGED_TEMP}" || return 1
+        chmod "${ROOT_PAYLOAD_MODES[${index}]}" "${STAGED_TEMP}" || return 1
+        verify_regular_payload_file \
+            "${STAGED_TEMP}" \
+            "${ROOT_PAYLOAD_MODES[${index}]}" \
+            "${ROOT_PAYLOAD_DIGESTS[${index}]}" \
+            root || return 1
+        bootstrap_test_checkpoint after-staged-verification \
+            "${relative}" "${file}" "${STAGED_TEMP}" || return 1
+        mv -f -- "${STAGED_TEMP}" "${file}" || return 1
+        STAGED_TEMP=""
+        bootstrap_test_checkpoint after-target-rename \
+            "${relative}" "${file}" "" || return 1
+    done
+    verify_promoted_target_payload
+}
+
+write_state() {
+    local temporary="${ROOT_CONTROL_DIR}/.root-bootstrap.state.$$"
+
+    [ ! -e "${temporary}" ] && [ ! -L "${temporary}" ] || return 1
+    if ! {
+        printf 'schema=%s\n' "${STATE_SCHEMA}"
+        printf 'mode=root\n'
+        printf 'package=%s\n' "${PACKAGE_NAME}"
+        printf 'manifest_sha256=%s\n' "${MANIFEST_HASH}"
+        printf 'installed_at=%s\n' "$(date --iso-8601=second)"
+    } >"${temporary}" ||
+        ! chown root:root "${temporary}" ||
+        ! chmod 0644 "${temporary}" ||
+        ! mv -f -- "${temporary}" "${STATE_FILE}"; then
+        rm -f -- "${temporary}"
+        return 1
+    fi
+}
+
+start_and_verify() {
+    local counter
+    local uid
+
+    if ! run_synopkg_with_timeout start "${PACKAGE_NAME}"; then
+        log_message ERROR "DSM rejected the package start"
+        return 1
+    fi
+
+    counter=20
+    while [ "${counter}" -gt 0 ]; do
+        if daemon_running; then
+            uid="$(daemon_uid)" || return 1
+            if [ "${uid}" = "0" ]; then
+                return 0
+            fi
+            log_message ERROR "tailscaled started with UID ${uid}, expected UID 0"
+            return 1
+        fi
+        counter=$((counter - 1))
+        sleep 1
+    done
+    log_message ERROR "tailscaled did not enter the running state"
+    return 1
+}
+
+remove_exact_legacy_state() {
+    if [ -L "${LEGACY_STATE_FILE}" ]; then
+        rm -f -- "${LEGACY_STATE_FILE}"
+    elif [ -e "${LEGACY_STATE_FILE}" ]; then
+        [ -f "${LEGACY_STATE_FILE}" ] || return 1
+        [ "$(stat -c %h -- "${LEGACY_STATE_FILE}")" = "1" ] || return 1
+        rm -f -- "${LEGACY_STATE_FILE}"
+    fi
+}
+
+cleanup_transaction() {
+    [ -n "${TRANSACTION_DIR}" ] || return 0
+    rm -f -- \
+        "${TRANSACTION_DIR}/privilege" \
+        "${TRANSACTION_DIR}/state" \
+        "${TRANSACTION_DIR}/state.present" \
+        "${TRANSACTION_DIR}/previous-mode" || return 1
+    rmdir -- "${TRANSACTION_DIR}" || return 1
+    TRANSACTION_DIR=""
+}
+
+restore_transaction() {
+    local state_present
+    local previous_mode
+
+    trap - EXIT
+    bootstrap_test_checkpoint before-rollback-restore \
+        "${TRANSACTION_DIR}" || return 1
+    run_synopkg_with_timeout stop "${PACKAGE_NAME}" >/dev/null || return 1
+    require_trusted_regular_file "${TRANSACTION_DIR}/privilege" 600
+    install_privilege "${TRANSACTION_DIR}/privilege" || return 1
+
+    state_present="$(cat -- "${TRANSACTION_DIR}/state.present")" || return 1
+    previous_mode="$(cat -- "${TRANSACTION_DIR}/previous-mode")" || return 1
+    case "${state_present}" in
+    0)
+        rm -f -- "${STATE_FILE}" || return 1
+        ;;
+    1)
+        require_trusted_regular_file "${TRANSACTION_DIR}/state" 600
+        cp -- "${TRANSACTION_DIR}/state" "${STATE_FILE}" || return 1
+        chown root:root "${STATE_FILE}" || return 1
+        chmod 0644 "${STATE_FILE}" || return 1
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+
+    case "${previous_mode}" in
+    root)
+        set_target_owner root root || return 1
+        ;;
+    package)
+        set_target_owner tailscale tailscale || return 1
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+
+    if [ -n "${STAGED_TEMP}" ] &&
+        { [ -e "${STAGED_TEMP}" ] || [ -L "${STAGED_TEMP}" ]; }; then
+        rm -f -- "${STAGED_TEMP}" || return 1
+        STAGED_TEMP=""
+    fi
+    cleanup_transaction || return 1
+    ROLLBACK_ARMED=0
+}
+
+rollback_on_exit() {
+    local status=$?
+
+    trap - EXIT
+    if [ "${ROLLBACK_ARMED}" = "1" ]; then
+        log_message ERROR "bootstrap failed; restoring the private transaction"
+        if ! restore_transaction; then
+            log_message ERROR "automatic rollback failed; retained ${TRANSACTION_DIR}"
+        fi
+    fi
+    exit "${status}"
+}
+
+install_action() {
+    require_root
+    require_outer_mutation_entrypoint
+    validate_dsm
+    validate_trusted_layout
+    transaction_root_is_clear
+    parse_root_payload_manifest
+    verify_outer_payload
+    inventory_target_payload any
+    stop_package
+
+    parse_root_payload_manifest
+    verify_outer_payload
+    inventory_target_payload any
+    create_transaction
+    ROLLBACK_ARMED=1
+    trap rollback_on_exit EXIT
+
+    bootstrap_test_checkpoint after-transaction-create \
+        "${TRANSACTION_DIR}" || die "bootstrap transaction checkpoint failed"
+
+    promote_target_payload || die "cannot promote the authenticated target payload"
+    bootstrap_test_checkpoint after-target-promotion ||
+        die "target promotion checkpoint failed"
+    verify_outer_payload
+    verify_promoted_target_payload
+    bootstrap_test_checkpoint before-state-write ||
+        die "bootstrap state checkpoint failed"
+    write_state || die "cannot write bootstrap state"
+    bootstrap_test_checkpoint before-privilege-install ||
+        die "privilege checkpoint failed"
+    install_privilege "${ROOT_TEMPLATE}" || die "cannot install root privilege manifest"
+    bootstrap_is_current || die "bootstrap state validation failed"
+    start_and_verify || die "root package startup validation failed"
+
+    bootstrap_test_checkpoint before-legacy-cleanup ||
+        die "legacy cleanup checkpoint failed"
+    remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
+    bootstrap_test_checkpoint before-transaction-cleanup ||
+        die "transaction cleanup checkpoint failed"
+    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
+    ROLLBACK_ARMED=0
+    trap - EXIT
+    log_message INFO "root runtime bootstrap completed"
+}
+
+remove_action() {
+    require_root
+    require_outer_mutation_entrypoint
+    validate_dsm
+    validate_trusted_layout
+    transaction_root_is_clear
+    parse_root_payload_manifest
+    verify_outer_payload
+    inventory_target_payload root
+    stop_package
+    create_transaction
+    ROLLBACK_ARMED=1
+    trap rollback_on_exit EXIT
+
+    install_privilege "${SAFE_TEMPLATE}" || die "cannot restore package-user privilege manifest"
+    set_target_owner tailscale tailscale || die "cannot restore package target ownership"
+    rm -f -- "${STATE_FILE}" || die "cannot remove bootstrap state"
+    remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
+    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
+    ROLLBACK_ARMED=0
+    trap - EXIT
+    log_message INFO "root runtime permission removed"
+    log_message INFO "the package remains stopped"
+}
+
+status_action() {
+    local uid
+
+    validate_status_layout
+    if cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"; then
+        printf 'Privilege mode: root\n'
+    elif cmp -s "${ACTIVE_PRIVILEGE}" "${SAFE_TEMPLATE}"; then
+        printf 'Privilege mode: package\n'
+    else
+        printf 'Privilege mode: unknown\n'
+    fi
+
+    if bootstrap_is_current; then
+        printf 'Bootstrap state: current\n'
+    elif [ -e "${STATE_FILE}" ] || [ -L "${STATE_FILE}" ]; then
+        printf 'Bootstrap state: stale\n'
+    else
+        printf 'Bootstrap state: absent\n'
+    fi
+
+    if daemon_running; then
+        uid="$(daemon_uid 2>/dev/null || printf unknown)"
+        printf 'Runtime: running, UID=%s\n' "${uid}"
+    else
+        printf 'Runtime: stopped\n'
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage:
+  sudo ${OUTER_BOOTSTRAP} install
+  $0 status
+  sudo ${OUTER_BOOTSTRAP} remove
+
+Commands:
+  install  Enable and validate the root runtime using the root-owned script
+  status   Show privilege, approval and runtime state
+  remove   Restore the safe package-user manifest using the root-owned script
+EOF
+}
+
+main() {
+    case "${1:-}" in
+    install|remove)
+        if source_is_target_bootstrap; then
+            die "mutating bootstrap commands require the root-owned package script: ${OUTER_BOOTSTRAP}"
+        fi
+        if [ "$1" = "install" ]; then
+            install_action
+        else
+            remove_action
+        fi
+        ;;
+    status)
+        status_action
+        ;;
+    verify-current)
+        bootstrap_is_current
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
