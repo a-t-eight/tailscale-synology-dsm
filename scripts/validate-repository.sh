@@ -1335,6 +1335,14 @@ else
   fail_check "automation governance catalogue validation failed"
 fi
 
+printf '\n=== Source branch preparation contract ===\n'
+
+if bash tests/governance/prepare-release-branch.sh; then
+  pass_check "source branch preparation and restoration contract passed."
+else
+  fail_check "source branch preparation contract failed"
+fi
+
 printf '\n=== GitHub Actions ===\n'
 
 WORKFLOW_FILES=()
