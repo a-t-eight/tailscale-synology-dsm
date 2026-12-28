@@ -464,16 +464,18 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
 		wantVersion string
 	}{
 		{
-			"dsm6-package-center",
-			target{dsmMajorVersion: 6, packageCenter: true},
-			`os_min_ver="6.0.1-7445"`,
-			`os_max_ver="7.0-40000"`,
+			name:        "dsm6-package-center",
+			target:      target{dsmMajorVersion: 6, packageCenter: true},
+			wantMin:     `os_min_ver="6.0.1-7445"`,
+			wantMax:     `os_max_ver="7.0-40000"`,
+			wantVersion: `version="1.106.7-600106007"`,
 		},
 		{
-			"dsm7-package-center",
-			target{dsmMajorVersion: 7, packageCenter: true},
-			`os_min_ver="7.0-40000"`,
-			`os_max_ver="7.2-60000"`,
+			name:        "dsm7-package-center",
+			target:      target{dsmMajorVersion: 7, packageCenter: true},
+			wantMin:     `os_min_ver="7.0-40000"`,
+			wantMax:     `os_max_ver="7.2-60000"`,
+			wantVersion: `version="1.106.7-700106007"`,
 		},
 	}
 	for _, tt := range tests {
@@ -482,6 +484,7 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
 			for prefix, want := range map[string]string{
 				"os_min_ver=": tt.wantMin,
 				"os_max_ver=": tt.wantMax,
+				"version=":    tt.wantVersion,
 			} {
 				var matches []string
 				for _, line := range strings.Split(info, "\n") {
