@@ -3,7 +3,7 @@ name: Synology product
 on:
   push:
     branches:
-      - "work/v1.106.7-r2-synology"
+      - "work/v1.106.7-r3-synology"
   pull_request:
     branches:
       - "release/*-synology"
@@ -93,6 +93,7 @@ jobs:
             ./cmd/tailscale/cli \
             ./cmd/tailscaled \
             ./ipn/ipnlocal \
+            ./ipn/localapi \
             ./util/linuxfw \
             ./wgengine/router/...
       - name: Verify source checkout is clean
