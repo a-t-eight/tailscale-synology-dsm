@@ -67,129 +67,288 @@ python3 \
   "$TEMP_ROOT" << 'PY'
 from __future__ import annotations
 
+import copy
+import hashlib
 import io
 import json
 import sys
 import tarfile
 from pathlib import Path
 
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+accepted = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 root = Path(sys.argv[2])
-
-info_values = {
-    "package": manifest["package"]["identifier"],
-    "version": manifest["package"]["full_version"],
-    "arch": manifest["package"]["architecture"],
-    "os_min_ver": manifest["synology"]["minimum_dsm"],
-}
+root_manifest = "conf/root-payload.manifest"
+script = b"#!/bin/sh\nexit 0\n"
+safe_privilege = b'{"defaults":{"run-as":"package"}}\n'
+root_privilege = b'{"defaults":{"run-as":"root"}}\n'
 
 
-def add_bytes(
-    archive: tarfile.TarFile,
-    name: str,
-    data: bytes,
-    mode: int = 0o644,
-) -> None:
+def add_bytes(archive: tarfile.TarFile, name: str, mode: int, data: bytes) -> None:
     member = tarfile.TarInfo(name=name)
     member.size = len(data)
     member.mode = mode
     archive.addfile(member, io.BytesIO(data))
 
 
-def package_payload(unsafe: bool = False) -> bytes:
-    buffer = io.BytesIO()
-
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        name = "../escape" if unsafe else "bin/tailscale"
-        add_bytes(archive, name, b"synthetic payload\n", 0o755)
-
-    return buffer.getvalue()
-
-
-def info_text(version: str | None = None) -> bytes:
-    values = dict(info_values)
-
-    if version is not None:
-        values["version"] = version
-
-    return (
-        "\n".join(
-            [
-                f'package="{values["package"]}"',
-                f'version="{values["version"]}"',
-                f'arch="{values["arch"]}"',
-                f'os_min_ver="{values["os_min_ver"]}"',
-                'displayname="Synthetic Tailscale fixture"',
-                'description="Static inspector test fixture"',
-            ]
-        )
-        + "\n"
-    ).encode()
-
-
 def write_spk(
-    name: str,
+    target: Path,
+    manifest: dict,
+    full_version: str,
     *,
-    outer_traversal: bool = False,
-    duplicate_info: bool = False,
-    version: str | None = None,
-    unsafe_inner: bool = False,
-    invalid_json: bool = False,
-    invalid_script: bool = False,
+    hardened: bool,
+    role: str,
+    defect: str = "",
 ) -> None:
-    target = root / name
-
-    with tarfile.open(target, mode="w") as archive:
-        add_bytes(archive, "INFO", info_text(version))
-
-        if duplicate_info:
-            add_bytes(archive, "./INFO", info_text(version))
-
-        add_bytes(
-            archive,
-            "package.tgz",
-            package_payload(unsafe_inner),
+    target_files = {"bin/tailscale": (0o755, b"synthetic CLI\n")}
+    privilege = safe_privilege
+    if role == "package-center-reference":
+        privilege = b'{"defaults":{"run-as":"package"},"username":"Tailscale"}\n'
+    outer_files = {
+        "conf/privilege": (0o644, privilege),
+        "conf/resource": (0o644, b'{"usr-local-linker": {}}\n'),
+        "scripts/start-stop-status": (0o644, script),
+    }
+    if hardened:
+        target_files.update(
+            {
+                "bin/tailscale-synology-bootstrap": (0o755, script),
+                "bin/tailscaled": (0o755, b"synthetic daemon\n"),
+            }
+        )
+        outer_files.update(
+            {
+                "conf/PKG_DEPS": (0o644, b"[iptables-netfilter-extensions]\n"),
+                "conf/privilege.bootstrap-package": (0o644, privilege),
+                "conf/privilege.bootstrap-root": (0o644, root_privilege),
+                "scripts/postupgrade": (0o644, script),
+                "scripts/preupgrade": (0o644, script),
+                "scripts/tailscale-netfilter-reconciler": (0o755, script),
+                "scripts/tailscale-synology-bootstrap": (0o755, script),
+            }
         )
 
-        script = (
-            b"#!/bin/sh\nif then\n"
-            if invalid_script
-            else b"#!/bin/sh\nexit 0\n"
-        )
-        add_bytes(
-            archive,
-            "scripts/start-stop-status",
-            script,
-            0o755,
-        )
+        records = {
+            f"target/{name}": (mode, data)
+            for name, (mode, data) in target_files.items()
+        }
+        for name, (mode, data) in outer_files.items():
+            if name not in {"conf/privilege", "conf/resource"}:
+                records[name] = (0o755 if name.startswith("scripts/") else mode, data)
 
-        privilege = (
-            b"{invalid json\n"
-            if invalid_json
-            else b'{"defaults":{"run-as":"package"}}\n'
-        )
-        add_bytes(
-            archive,
-            "conf/privilege",
-            privilege,
-        )
-        add_bytes(
-            archive,
-            "conf/resource",
-            b'{"usr-local-linker": {}}\n',
-        )
+        if defect == "manifest-traversal":
+            records["../escape"] = (0o755, script)
+        if defect == "manifest-missing-record":
+            del records["target/bin/tailscaled"]
 
-        if outer_traversal:
-            add_bytes(archive, "../escape", b"unsafe\n")
+        rows = [
+            f"file {mode:04o} {hashlib.sha256(data).hexdigest()} {name}"
+            for name, (mode, data) in sorted(records.items())
+        ]
+        if defect == "duplicate-record":
+            rows.insert(1, rows[0])
+
+        header = "tailscale-synology-root-payload-v1"
+        if defect == "malformed-manifest":
+            header = "tailscale-synology-root-payload-v0"
+        if defect != "missing-manifest":
+            data = ("\n".join([header, *rows]) + "\n").encode()
+            outer_files[root_manifest] = (0o644, data)
+
+    if defect == "hash-mismatch":
+        target_files["bin/tailscaled"] = (0o755, b"modified daemon\n")
+    if defect == "mode-mismatch":
+        target_files["bin/tailscale"] = (0o644, b"synthetic CLI\n")
+    if defect == "outer-mode-mismatch":
+        outer_files["scripts/start-stop-status"] = (0o777, script)
+    if defect == "missing-covered-file":
+        del target_files["bin/tailscaled"]
+    if defect == "extra-target-file":
+        target_files["bin/unmanifested"] = (0o755, b"extra\n")
+    if defect == "extra-outer-file":
+        outer_files["scripts/unmanifested"] = (0o755, script)
+    if defect == "invalid-json":
+        outer_files["conf/privilege"] = (0o644, b"{invalid json\n")
+    if defect == "privilege-mismatch":
+        outer_files["conf/privilege"] = (0o644, root_privilege)
+    if defect == "invalid-script":
+        outer_files["scripts/start-stop-status"] = (0o644, b"#!/bin/sh\nif then\n")
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as inner:
+        for name, (mode, data) in target_files.items():
+            add_bytes(inner, name, mode, data)
+
+        if defect == "inner-traversal":
+            add_bytes(inner, "../escape", 0o644, b"unsafe\n")
+        if not hardened or defect == "inner-link":
+            link = tarfile.TarInfo(name="bin/cli")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "tailscale"
+            inner.addfile(link)
+
+    info = {
+        "package": manifest["package"]["identifier"],
+        "version": "0.0.0-0" if defect == "info-mismatch" else full_version,
+        "arch": manifest["package"]["architecture"],
+        "os_min_ver": manifest["synology"]["minimum_dsm"],
+    }
+    info_bytes = "".join(f'{field}="{value}"\n' for field, value in info.items()).encode()
+
+    with tarfile.open(target, mode="w") as outer:
+        add_bytes(outer, "INFO", 0o644, info_bytes)
+        add_bytes(outer, "package.tgz", 0o644, payload.getvalue())
+        for name, (mode, data) in outer_files.items():
+            add_bytes(outer, name, mode, data)
+        if defect == "outer-traversal":
+            add_bytes(outer, "../escape", 0o644, b"unsafe\n")
+        if defect == "duplicate-member":
+            add_bytes(outer, "./INFO", 0o644, info_bytes)
 
 
-write_spk("valid.spk")
-write_spk("outer-traversal.spk", outer_traversal=True)
-write_spk("duplicate-member.spk", duplicate_info=True)
-write_spk("info-mismatch.spk", version="0.0.0-0")
-write_spk("inner-traversal.spk", unsafe_inner=True)
-write_spk("invalid-json.spk", invalid_json=True)
-write_spk("invalid-script.spk", invalid_script=True)
+def identity(version: str, build: str, arch: str, suffix: str) -> dict[str, str]:
+    full_version = f"{version}-{build}"
+    return {
+        "filename": f"tailscale-{arch}-{full_version}-{suffix}.spk",
+        "build_number": build,
+        "full_version": full_version,
+    }
+
+
+cases = []
+
+
+def add_case(
+    label: str,
+    expected: str,
+    *,
+    hardened: bool = False,
+    role: str = "-",
+    defect: str = "",
+) -> None:
+    candidate = copy.deepcopy(accepted)
+    package = candidate["package"]
+    directory = root / label
+    directory.mkdir()
+    is_reference = role == "package-center-reference"
+
+    if hardened:
+        version = "1.106.7"
+        arch = package["architecture"]
+        package["version"] = version
+        package.update(identity(version, "700106007", arch, "dsm7"))
+        reference = identity(version, "720106007", arch, "dsm7-2")
+        candidate["validation"]["spk_required_members"].append(root_manifest)
+        reference_path = directory / reference["filename"]
+        write_spk(
+            reference_path,
+            candidate,
+            reference["full_version"],
+            hardened=True,
+            role="package-center-reference",
+            defect=defect if is_reference else "",
+        )
+        reference["sha256"] = hashlib.sha256(reference_path.read_bytes()).hexdigest()
+
+    sideload_path = directory / package["filename"]
+    write_spk(
+        sideload_path,
+        candidate,
+        package["full_version"],
+        hardened=hardened,
+        role="sideload",
+        defect="" if is_reference else defect,
+    )
+    package["sha256"] = hashlib.sha256(sideload_path.read_bytes()).hexdigest()
+    fixture = sideload_path
+
+    if hardened:
+        package["artifacts"] = {
+            "sideload": {field: package[field] for field in ("filename", "sha256")},
+            "package_center_reference": reference,
+        }
+        if is_reference or defect == "wrong-role":
+            fixture = reference_path
+        if defect == "missing-reference":
+            del package["artifacts"]["package_center_reference"]
+        if defect == "invalid-reference-version":
+            reference["full_version"] = "1.106.7-0"
+        if defect == "inconsistent-sideload-digest":
+            package["artifacts"]["sideload"]["sha256"] = "0" * 64
+        if defect == "missing-artifacts":
+            del package["artifacts"]
+
+    if defect == "wrong-basename":
+        fixture = fixture.rename(directory / "wrong-name.spk")
+    if defect == "wrong-digest":
+        with fixture.open("ab") as changed:
+            changed.write(b"trailing mutation\n")
+
+    manifest_path = directory / "manifest.json"
+    manifest_path.write_text(json.dumps(candidate), encoding="utf-8")
+    cases.append((label, role, str(fixture), str(manifest_path), expected))
+
+
+add_case("legacy-sideload", "PASS")
+for defect, diagnostic in [
+    ("outer-traversal", "SPK archive contains path traversal"),
+    ("duplicate-member", "SPK archive contains duplicate normalised member"),
+    ("info-mismatch", "INFO version is"),
+    ("inner-traversal", "package.tgz contains path traversal"),
+    ("invalid-json", "configuration JSON is invalid for conf/privilege"),
+    ("invalid-script", "lifecycle shell syntax failed for scripts/start-stop-status"),
+    ("wrong-digest", "SPK SHA-256 does not match sideload artifact digest"),
+]:
+    add_case(f"legacy-{defect}", diagnostic, defect=defect)
+
+add_case("legacy-reference-undeclared", "package.artifacts must declare", role="package-center-reference")
+add_case("default-sideload", "PASS", hardened=True)
+add_case("explicit-sideload", "PASS", hardened=True, role="sideload")
+add_case("package-center-reference", "PASS", hardened=True, role="package-center-reference")
+add_case("unsupported-role", "--artifact-role must be", hardened=True, role="unknown")
+
+for defect, diagnostic in [
+    ("wrong-basename", "SPK basename"),
+    ("wrong-role", "does not match sideload artifact filename"),
+    ("wrong-digest", "SPK SHA-256 does not match sideload artifact digest"),
+    ("missing-reference", "package.artifacts.package_center_reference must be an object"),
+    ("invalid-reference-version", "package-center-reference artifact full_version does not match"),
+    ("inconsistent-sideload-digest", "sideload artifact sha256 does not match package metadata"),
+    ("missing-artifacts", "package.artifacts must declare"),
+    ("missing-manifest", "SPK is missing required members: conf/root-payload.manifest"),
+    ("malformed-manifest", "root payload manifest header is invalid"),
+    ("duplicate-record", "root payload manifest paths are not strictly sorted and unique"),
+    ("manifest-traversal", "root payload manifest contains path traversal"),
+    ("manifest-missing-record", "root payload manifest is missing required records"),
+    ("hash-mismatch", "root payload SHA-256 mismatch for target/bin/tailscaled"),
+    ("mode-mismatch", "root payload mode mismatch for target/bin/tailscale"),
+    ("outer-mode-mismatch", "root payload mode mismatch for scripts/start-stop-status"),
+    ("missing-covered-file", "root payload target coverage differs"),
+    ("extra-target-file", "root payload target coverage differs"),
+    ("extra-outer-file", "root payload outer coverage differs"),
+    ("inner-link", "package.tgz contains a link member"),
+    ("privilege-mismatch", "conf/privilege does not match the package-safe privilege template"),
+]:
+    add_case(f"sideload-{defect}", diagnostic, hardened=True, defect=defect)
+
+for defect, diagnostic in [
+    ("wrong-basename", "does not match package-center-reference artifact filename"),
+    ("wrong-digest", "SPK SHA-256 does not match package-center-reference artifact digest"),
+    ("info-mismatch", "INFO version is"),
+    ("missing-manifest", "SPK is missing required members: conf/root-payload.manifest"),
+    ("hash-mismatch", "root payload SHA-256 mismatch for target/bin/tailscaled"),
+]:
+    add_case(
+        f"package-center-{defect}",
+        diagnostic,
+        hardened=True,
+        role="package-center-reference",
+        defect=defect,
+    )
+
+(root / "cases.tsv").write_text(
+    "".join("\t".join(case) + "\n" for case in cases),
+    encoding="utf-8",
+)
 PY
 
 FIXTURE_RC=$?
@@ -200,92 +359,39 @@ if [ "$FIXTURE_RC" -ne 0 ]; then
   exit "$FIXTURE_RC"
 fi
 
-expect_pass() {
-  label="$1"
-  fixture="$2"
-  log="${TEMP_ROOT}/${label}.log"
-
-  if bash \
-    "$INSPECTOR" \
-    --control-worktree \
-    "$REPO_ROOT" \
-    --manifest \
-    "$MANIFEST" \
-    --spk \
-    "$fixture" \
-    > "$log" \
-    2>&1; then
-    pass_check "${label} fixture passed."
-  else
-    printf 'Inspector output for %s:\n' "$label"
-    sed \
-      -n \
-      '1,240p' \
-      "$log"
-    fail_check "${label} fixture unexpectedly failed"
-  fi
-}
-
-expect_fail() {
-  label="$1"
-  fixture="$2"
-  log="${TEMP_ROOT}/${label}.log"
-
-  if bash \
-    "$INSPECTOR" \
-    --control-worktree \
-    "$REPO_ROOT" \
-    --manifest \
-    "$MANIFEST" \
-    --spk \
-    "$fixture" \
-    > "$log" \
-    2>&1; then
-    printf 'Inspector output for %s:\n' "$label"
-    sed \
-      -n \
-      '1,240p' \
-      "$log"
-    fail_check "${label} fixture unexpectedly passed"
-  else
-    pass_check "${label} fixture was rejected."
-  fi
-}
-
 printf '=== Static SPK inspector synthetic tests ===\n'
 
-expect_pass \
-  valid \
-  "$TEMP_ROOT/valid.spk"
+while IFS=$'\t' read -r label role fixture fixture_manifest expected; do
+  log="$TEMP_ROOT/$label.log"
+  args=(
+    --control-worktree "$REPO_ROOT"
+    --manifest "$fixture_manifest"
+    --spk "$fixture"
+  )
+  if [ "$role" != "-" ]; then
+    args+=(--artifact-role "$role")
+  fi
 
-expect_fail \
-  outer-traversal \
-  "$TEMP_ROOT/outer-traversal.spk"
+  bash "$INSPECTOR" "${args[@]}" > "$log" 2>&1
+  actual=$?
 
-expect_fail \
-  duplicate-member \
-  "$TEMP_ROOT/duplicate-member.spk"
-
-expect_fail \
-  info-mismatch \
-  "$TEMP_ROOT/info-mismatch.spk"
-
-expect_fail \
-  inner-traversal \
-  "$TEMP_ROOT/inner-traversal.spk"
-
-expect_fail \
-  invalid-json \
-  "$TEMP_ROOT/invalid-json.spk"
-
-expect_fail \
-  invalid-script \
-  "$TEMP_ROOT/invalid-script.spk"
+  if [ "$expected" = PASS ] && [ "$actual" -eq 0 ]; then
+    pass_check "$label fixture passed."
+  elif [ "$expected" != PASS ] &&
+    [ "$actual" -ne 0 ] &&
+    grep -Fq -- "$expected" "$log"; then
+    pass_check "$label fixture was rejected for its expected defect."
+  else
+    printf 'Inspector output for %s:\n' "$label"
+    sed -n '1,240p' "$log"
+    fail_check "$label fixture returned $actual with expected result $expected"
+  fi
+done < "$TEMP_ROOT/cases.tsv"
 
 printf '\nSPK inspector test failures: %s\n' "$FAILURES"
 
 if [ "$FAILURES" -eq 0 ]; then
-  echo "PASS: valid synthetic SPK passed and all malformed fixtures failed."
+  echo "PASS: valid synthetic SPKs passed and all malformed fixtures failed."
 else
   echo "STOP: one or more static SPK inspector tests failed."
 fi
