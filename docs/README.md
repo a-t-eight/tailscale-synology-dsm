@@ -18,6 +18,7 @@ project was developed.
 - [Release checklist](runbooks/tailscale-synology-release-checklist.md)
 - [Release closeout runbook](runbooks/tailscale-synology-release-closeout.md)
 - [Signed protected integration](runbooks/signed-protected-integration.md)
+- [Signed source integration rehearsal](runbooks/source-release-integration.md)
 - [Governance tooling](governance/tooling.md)
 
 ## Architecture and policy
