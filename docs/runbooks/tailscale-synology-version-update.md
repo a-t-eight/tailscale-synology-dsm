@@ -21,12 +21,15 @@ Automation may inspect, adapt, test and build candidate artefacts. It must not:
 ## Phase 1 — select and pin
 
 1. Record the task in a durable release issue, pull request or release record.
-2. Fetch the explicit upstream release tag from the declared upstream
-   repository. Verify that its peeled commit matches the full candidate pin.
+2. Identify the explicit upstream tag, annotated tag object and peeled
+   commit from the declared upstream repository. Verify the exact supported
+   identity with the offline verifier and its pinned evidence.
 3. Record the verified upstream identity, accepted baseline, downstream
-   revision, branches, patch and evidence paths, and Go package list in the
-   candidate input. The current example is
-   [v1.106.7-r1](../../release/candidates/v1.106.7-r1.yaml).
+   revision, package identities, branches, patch and evidence paths, and Go
+   package list in the candidate input. The current example is
+   [v1.106.7-r2](../../release/candidates/v1.106.7-r2.yaml). A later revision
+   also pins its preceding candidate commit and tree in `source_base`.
+   [Upstream and numbering policy](../governance/upstream-and-release-policy.md)
 4. Review the input before creating a source worktree. Preserve
    `release/manifest.yaml` and all closed records during preparation.
 
@@ -54,8 +57,11 @@ bash scripts/release/prepare-version.sh \
 ```
 
 Repeat with `--confirm-create` after checking the exact printed identities.
-The worktree starts at the pinned upstream commit and receives the staged
-source hook and signing configuration. If the worktree was created separately,
+The worktree starts at the pinned source commit and receives the staged
+source hook and signing configuration. For a later revision, pass the clean
+preceding candidate as `source_repo`. Preparation verifies its sealed source
+identity and signatures before creating the new worktree. For an initial
+revision, the start commit is the verified upstream commit. If the worktree was created separately,
 run `scripts/setup-worktree.sh --role work` with its exact paths and
 `--candidate-manifest` before committing.
 

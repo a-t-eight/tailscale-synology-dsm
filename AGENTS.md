@@ -16,7 +16,12 @@
 - Prepare new versions from an explicit `release/candidates/` input. Record
   unaccepted build results separately under the candidate evidence path.
 - Never select an upstream version from an implicit `latest` reference.
-- Require an explicit upstream tag and full commit SHA.
+- Require an explicit upstream tag, annotated tag object and full commit SHA
+  for new candidates. Verify the exact supported tag before preparation and
+  candidate validation. The frozen v1.106.7-r1 result supplies its tag object.
+- A later candidate revision must pin its preceding signed candidate commit
+  and tree. Derive its DSM 7 package role identities from the approved
+  numbering policy.
 - Derive branch names, build paths, evidence paths and package identity from the
   manifest.
 - Stop if manifest values conflict with Git objects, patches, packages or
