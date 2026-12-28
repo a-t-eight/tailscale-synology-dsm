@@ -78,7 +78,8 @@ jobs:
               release_validate_manifest "$result"
               release_validate_candidate_result "$result" "$GITHUB_WORKSPACE"
               release_validate_candidate_evidence "$evidence"
-              if changed "$input" "$evidence" "$patches" scripts/release .github/allowed_signers \
+              tag="$(release_manifest_get "$input" upstream.tag)"
+              if changed "$input" "$evidence" "$patches" "release/upstream/$tag" scripts/release .github/allowed_signers \
                 .github/workflows/release-candidate.yml; then
                 printf '%s\n' "$result" >> "$RUNNER_TEMP/release-candidates"
               fi

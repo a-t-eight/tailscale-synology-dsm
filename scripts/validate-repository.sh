@@ -1316,6 +1316,14 @@ else
   fail_check "candidate version preparation tests failed"
 fi
 
+printf '\n=== Candidate identity contract ===\n'
+
+if bash tests/releases/candidate-contract.sh; then
+  pass_check "candidate metadata and frozen predecessor contracts passed."
+else
+  fail_check "candidate identity contract failed"
+fi
+
 printf '\n=== Automation governance contract ===\n'
 
 if bash \

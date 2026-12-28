@@ -564,8 +564,21 @@ release_apply_patch_series() (
   esac
 )
 
+LEGACY_CANDIDATE_INPUT_SHA256=a94b7d537e300df8858285b9baaad75362fd6668f9dd0f5b3ab8daa43a31c9cd
+LEGACY_CANDIDATE_RESULT_SHA256=834c233425f9c01c6d35b202ad3b7309cdf2418bd60a93b4c2578b7deb7972c2
+
+release_legacy_candidate_input() {
+  local checksum
+  checksum="$(sha256sum -- "$1")" || return 1
+  [ "${checksum%% *}" = "$LEGACY_CANDIDATE_INPUT_SHA256" ]
+}
+
 release_validate_candidate_input() {
-  python3 - "$1" "$2" << 'PY'
+  local legacy=false
+  if release_legacy_candidate_input "$1"; then
+    legacy=true
+  fi
+  python3 - "$1" "$2" "$legacy" << 'PY'
 import json
 import re
 import sys
@@ -573,7 +586,7 @@ from pathlib import Path
 
 try:
     candidate, accepted = [
-        json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[1:]
+        json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[1:3]
     ]
     upstream = candidate["upstream"]
     baseline = candidate["baseline"]
@@ -599,6 +612,41 @@ try:
         raise ValueError("candidate baseline differs from the accepted release")
     if not re.fullmatch(r"r[1-9][0-9]*", revision):
         raise ValueError("candidate requires a downstream revision in rN form")
+
+    if sys.argv[3] != "true":
+        if not re.fullmatch(r"[0-9a-f]{40}", upstream.get("tag_object", "")):
+            raise ValueError("new candidate requires a full annotated upstream tag object SHA")
+
+        source_base = candidate.get("source_base")
+        revision_number = int(revision[1:])
+        if revision_number > 1:
+            expected_base = f"{tag}-r{revision_number - 1}"
+            if not isinstance(source_base, dict) or set(source_base) != {"candidate", "commit", "tree"}:
+                raise ValueError("later candidate revision requires a pinned preceding candidate")
+            if source_base["candidate"] != expected_base or any(
+                not re.fullmatch(r"[0-9a-f]{40}", source_base[field]) for field in ("commit", "tree")
+            ):
+                raise ValueError("candidate source base does not pin the preceding revision")
+        elif source_base is not None:
+            raise ValueError("initial candidate revision cannot declare a preceding candidate")
+
+        version = tag.removeprefix("v")
+        match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
+        if match is None:
+            raise ValueError("candidate package numbering requires a stable upstream version")
+        major, minor, patch = map(int, match.groups())
+        if (not 1 <= major <= 10 or not 0 <= minor <= 998 or minor % 2
+            or not 0 <= patch <= 99 or not 1 <= revision_number <= 9):
+            raise ValueError("candidate version falls outside the approved DSM build number range")
+        offset = (major - 1) * 1_000_000 + minor * 1_000 + 100 + 9 * patch + revision_number - 1
+        expected_package = {
+            "version": version,
+            "architecture": "x86_64",
+            "build_number": str(700_000_000 + offset),
+            "package_center_build_number": str(720_000_000 + offset),
+        }
+        if candidate.get("package") != expected_package:
+            raise ValueError("candidate package identities differ from the approved numbering")
 
     identity = f"{tag}-{revision}"
     if candidate["branches"] != {
@@ -632,8 +680,17 @@ release_validate_candidate_result() {
 
   release_validate_candidate_input "$candidate_input" "$accepted_input" || return 1
 
+  if release_legacy_candidate_input "$candidate_input"; then
+    legacy_candidate_checksum="$(sha256sum -- "$candidate_result")" || return 1
+    if [ "${legacy_candidate_checksum%% *}" != "$LEGACY_CANDIDATE_RESULT_SHA256" ]; then
+      release_fail "historical v1.106.7-r1 result differs from its frozen identity"
+      return 1
+    fi
+  fi
+
   python3 - "$candidate_result" "$candidate_input" "$accepted_input" << 'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -643,6 +700,42 @@ if result.get("status") != "unaccepted":
 for field in ("repository", "tag", "commit"):
     if result["upstream"][field] != candidate["upstream"][field]:
         raise SystemExit(f"FAIL: candidate result upstream {field} differs from the pinned input")
+if "tag_object" in candidate["upstream"] and result["upstream"].get("tag_object") != candidate["upstream"]["tag_object"]:
+    raise SystemExit("FAIL: candidate result annotated tag object differs from the pinned input")
+if result.get("source_base") != candidate.get("source_base"):
+    raise SystemExit("FAIL: candidate result source base differs from the pinned input")
+if "package" in candidate:
+    package = result["package"]
+    expected = candidate["package"]
+    version = expected["version"]
+    architecture = expected["architecture"]
+    build = expected["build_number"]
+    reference_build = expected["package_center_build_number"]
+    expected_sideload = f"tailscale-{architecture}-{version}-{build}-dsm7.spk"
+    expected_reference = f"tailscale-{architecture}-{version}-{reference_build}-dsm7-2.spk"
+    for field, value in {
+        "identifier": "Tailscale",
+        "version": version,
+        "architecture": architecture,
+        "build_number": build,
+        "full_version": f"{version}-{build}",
+        "filename": expected_sideload,
+    }.items():
+        if package[field] != value:
+            raise SystemExit(f"FAIL: candidate sideload package {field} differs from the pinned input")
+    artifacts = package.get("artifacts")
+    if not isinstance(artifacts, dict) or set(artifacts) != {"sideload", "package_center_reference"}:
+        raise SystemExit("FAIL: candidate must bind exactly the sideload and Package Center reference roles")
+    if artifacts["sideload"] != {"filename": expected_sideload, "sha256": package["sha256"]}:
+        raise SystemExit("FAIL: candidate sideload role differs from its package identity")
+    reference = artifacts["package_center_reference"]
+    if (not isinstance(reference, dict)
+        or reference.get("build_number") != reference_build
+        or reference.get("full_version") != f"{version}-{reference_build}"
+        or reference.get("filename") != expected_reference
+        or not re.fullmatch(r"[0-9a-f]{64}", reference.get("sha256", ""))
+        or reference.get("sha256") == package["sha256"]):
+        raise SystemExit("FAIL: candidate Package Center reference differs from the pinned input")
 if result["branches"] != candidate["branches"]:
     raise SystemExit("FAIL: candidate result branches differ from the pinned input")
 for field in ("patch_series", "evidence"):
@@ -743,4 +836,24 @@ for relative, digest in entries.items():
             raise SystemExit(f"FAIL: candidate evidence checksum differs: {relative}")
 print("PASS: candidate evidence matches SHA256SUMS.")
 PY
+}
+
+release_candidate_predecessor_manifest() {
+  local control="$1" candidate="$2" predecessor previous_commit previous_tree
+  predecessor="$(release_manifest_get "$candidate" source_base.candidate 2> /dev/null || true)"
+  if [ -z "$predecessor" ]; then
+    return 0
+  fi
+
+  local previous_manifest="$control/tests/releases/$predecessor/release-identity.yaml"
+  release_validate_manifest "$previous_manifest" > /dev/null || return 1
+  release_validate_candidate_result "$previous_manifest" "$control" > /dev/null || return 1
+  previous_commit="$(release_manifest_get "$previous_manifest" downstream.release_commit)" || return 1
+  previous_tree="$(release_manifest_get "$previous_manifest" downstream.release_tree)" || return 1
+  if [ "$previous_commit" != "$(release_manifest_get "$candidate" source_base.commit)" ] ||
+    [ "$previous_tree" != "$(release_manifest_get "$candidate" source_base.tree)" ]; then
+    release_fail "candidate source base differs from the preceding sealed identity"
+    return 1
+  fi
+  printf '%s\n' "$previous_manifest"
 }

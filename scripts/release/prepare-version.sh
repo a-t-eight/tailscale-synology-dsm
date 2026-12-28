@@ -77,6 +77,14 @@ release_require_clean_worktree "$SOURCE_REPO"
 release_validate_candidate_input "$CANDIDATE_MANIFEST" "$ACCEPTED_MANIFEST"
 CANDIDATE_MANIFEST="$(realpath -e -- "$CANDIDATE_MANIFEST")"
 
+TRUST_MANIFEST="$CANDIDATE_MANIFEST"
+if release_legacy_candidate_input "$CANDIDATE_MANIFEST"; then
+  TRUST_MANIFEST="$CONTROL_WORKTREE/tests/releases/v1.106.7-r1/release-identity.yaml"
+  release_validate_candidate_result "$TRUST_MANIFEST" "$CONTROL_WORKTREE"
+fi
+bash "$CONTROL_WORKTREE/scripts/release/verify-upstream-tag.sh" \
+  --source-repo "$SOURCE_REPO" --manifest "$TRUST_MANIFEST"
+
 UPSTREAM_TAG="$(release_manifest_get "$CANDIDATE_MANIFEST" upstream.tag)"
 UPSTREAM_COMMIT="$(release_manifest_get "$CANDIDATE_MANIFEST" upstream.commit)"
 BASELINE_UPSTREAM="$(release_manifest_get "$CANDIDATE_MANIFEST" baseline.upstream_commit)"
@@ -94,6 +102,18 @@ if [ "$(release_clean_git -C "$SOURCE_REPO" rev-parse --verify "$BASELINE_RELEAS
   ! release_clean_git -C "$SOURCE_REPO" merge-base "$BASELINE_UPSTREAM" "$UPSTREAM_COMMIT" > /dev/null; then
   release_fail "source repository does not contain the expected accepted baseline and ancestry"
   exit 1
+fi
+
+START_COMMIT="$UPSTREAM_COMMIT"
+PREDECESSOR_MANIFEST="$(release_candidate_predecessor_manifest "$CONTROL_WORKTREE" "$CANDIDATE_MANIFEST")"
+if [ -n "$PREDECESSOR_MANIFEST" ]; then
+  START_COMMIT="$(release_manifest_get "$CANDIDATE_MANIFEST" source_base.commit)"
+  if [ "$(release_clean_git -C "$SOURCE_REPO" rev-parse HEAD)" != "$START_COMMIT" ]; then
+    release_fail "source repository must be the clean preceding candidate worktree"
+    exit 1
+  fi
+  bash "$CONTROL_WORKTREE/scripts/release/validate-release.sh" \
+    --source-worktree "$SOURCE_REPO" --manifest "$PREDECESSOR_MANIFEST" --role candidate --fast
 fi
 
 if [ -e "$TARGET_WORKTREE" ] || [ -L "$TARGET_WORKTREE" ]; then
@@ -141,6 +161,7 @@ done
 printf 'Candidate input:       %s\n' "$CANDIDATE_MANIFEST"
 printf 'Upstream tag / commit: %s / %s\n' "$UPSTREAM_TAG" "$UPSTREAM_COMMIT"
 printf 'Accepted source base:  %s / %s\n' "$BASELINE_RELEASE" "$BASELINE_TREE"
+printf 'Worktree start commit: %s\n' "$START_COMMIT"
 printf 'Target work branch:    %s\n' "$WORK_BRANCH"
 printf 'Target worktree:       %s\n' "$TARGET_WORKTREE"
 
@@ -149,7 +170,7 @@ if [ "$CONFIRM_CREATE" -eq 0 ]; then
   exit 0
 fi
 
-release_clean_git -c core.hooksPath=/dev/null -C "$SOURCE_REPO" worktree add -b "$WORK_BRANCH" "$TARGET_WORKTREE" "$UPSTREAM_COMMIT"
+release_clean_git -c core.hooksPath=/dev/null -C "$SOURCE_REPO" worktree add -b "$WORK_BRANCH" "$TARGET_WORKTREE" "$START_COMMIT"
 
 bash "$CONTROL_WORKTREE/scripts/setup-worktree.sh" \
   --worktree "$TARGET_WORKTREE" \
@@ -157,4 +178,4 @@ bash "$CONTROL_WORKTREE/scripts/setup-worktree.sh" \
   --role work \
   --candidate-manifest "$CANDIDATE_MANIFEST"
 
-release_pass "candidate worktree created and configured at the pinned upstream commit."
+release_pass "candidate worktree created and configured at the pinned start commit."

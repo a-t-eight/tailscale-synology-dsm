@@ -131,21 +131,23 @@ fi
 
 UPSTREAM_COMMIT="$(release_manifest_get "$MANIFEST" upstream.commit)"
 
+RELEASE_COMMIT="$(release_manifest_get "$MANIFEST" downstream.release_commit)"
 if [ "$ROLE" = candidate ]; then
-  upstream_tag="$(release_manifest_get "$MANIFEST" upstream.tag)"
-  upstream_tag_object="$(release_manifest_get "$MANIFEST" upstream.tag_object 2> /dev/null || true)"
-  pinned_tag="refs/tags/$upstream_tag"
-  if [ "$(release_clean_git -C "$SOURCE_WORKTREE" rev-parse --verify "$pinned_tag^{commit}")" != "$UPSTREAM_COMMIT" ]; then
-    release_fail "candidate upstream tag does not resolve to the pinned commit"
-    exit 1
-  fi
-  if [ -n "$upstream_tag_object" ] &&
-    [ "$(release_clean_git -C "$SOURCE_WORKTREE" rev-parse --verify "$pinned_tag^{tag}")" != "$upstream_tag_object" ]; then
-    release_fail "candidate annotated tag object differs from the release identity"
-    exit 1
+  bash "$CONTROL_WORKTREE/scripts/release/verify-upstream-tag.sh" \
+    --source-repo "$SOURCE_WORKTREE" --manifest "$MANIFEST" || exit 1
+
+  predecessor="$(release_candidate_predecessor_manifest "$CONTROL_WORKTREE" "$MANIFEST")" || exit 1
+  if [ -n "$predecessor" ]; then
+    source_base_commit="$(release_manifest_get "$MANIFEST" source_base.commit)" || exit 1
+    source_base_tree="$(release_manifest_get "$MANIFEST" source_base.tree)" || exit 1
+    if [ "$source_base_commit" = "$RELEASE_COMMIT" ] ||
+      [ "$(release_clean_git -C "$SOURCE_WORKTREE" rev-parse --verify "$source_base_commit^{tree}")" != "$source_base_tree" ] ||
+      ! release_clean_git -C "$SOURCE_WORKTREE" merge-base --is-ancestor "$source_base_commit" "$RELEASE_COMMIT"; then
+      release_fail "candidate source must extend the exact preceding candidate commit and tree"
+      exit 1
+    fi
   fi
 fi
-RELEASE_COMMIT="$(release_manifest_get "$MANIFEST" downstream.release_commit)"
 RELEASE_TREE="$(release_manifest_get "$MANIFEST" downstream.release_tree)"
 WORK_BRANCH="$(release_manifest_get "$MANIFEST" branches.work)"
 RELEASE_BRANCH="$(release_manifest_get "$MANIFEST" branches.release)"
