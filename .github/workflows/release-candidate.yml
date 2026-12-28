@@ -71,6 +71,9 @@ jobs:
           shopt -s nullglob
           for input in release/candidates/*.yaml; do
             release_validate_candidate_input "$input" "$accepted"
+            if ! release_legacy_candidate_input "$input"; then
+              release_validate_upstream_tag_pin "$input" > /dev/null
+            fi
             evidence="$(release_manifest_get "$input" paths.evidence)"
             patches="$(release_manifest_get "$input" paths.patch_series)"
             result="$evidence/release-identity.yaml"

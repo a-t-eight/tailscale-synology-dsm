@@ -110,6 +110,7 @@ accepted="$CONTROL/release/manifest.yaml"
 legacy="$CONTROL/tests/releases/$R1/release-identity.yaml"
 release_validate_candidate_result "$legacy" "$CONTROL"
 release_validate_candidate_result "$FIXTURE/result.yaml" "$CONTROL"
+release_validate_upstream_tag_pin "$CONTROL/release/candidates/$R2.yaml" > /dev/null
 test "$(release_candidate_predecessor_manifest "$CONTROL" "$FIXTURE/result.yaml")" = "$legacy"
 
 expect_failure 'full annotated upstream tag object SHA' release_validate_candidate_input "$FIXTURE/input-no-tag-object.yaml" "$accepted"
@@ -119,6 +120,7 @@ expect_failure 'requires a pinned preceding candidate' release_validate_candidat
 expect_failure 'differs from the preceding sealed identity' release_candidate_predecessor_manifest "$CONTROL" "$FIXTURE/input-wrong-predecessor.yaml"
 expect_failure 'package identities differ' release_validate_candidate_input "$FIXTURE/input-no-package.yaml" "$accepted"
 expect_failure 'annotated tag object differs' release_validate_candidate_result "$FIXTURE/result-wrong-tag-object.yaml" "$CONTROL"
+expect_failure 'manifest upstream tag object differs' release_validate_upstream_tag_pin "$FIXTURE/result-wrong-tag-object.yaml"
 expect_failure 'source base differs from the pinned input' release_validate_candidate_result "$FIXTURE/result-no-predecessor.yaml" "$CONTROL"
 expect_failure 'sideload package version differs' release_validate_candidate_result "$FIXTURE/result-wrong-version.yaml" "$CONTROL"
 expect_failure 'sideload package build_number differs' release_validate_candidate_result "$FIXTURE/result-wrong-sideload-number.yaml" "$CONTROL"

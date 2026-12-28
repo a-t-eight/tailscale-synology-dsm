@@ -46,17 +46,8 @@ for command_name in git python3 ssh-keygen; do
   release_require_command "$command_name"
 done
 
-# Scope this checked-in evidence to the exact upstream tag and object.
-repository="$(release_manifest_get "$manifest" upstream.repository)"
-tag="$(release_manifest_get "$manifest" upstream.tag)"
-commit="$(release_manifest_get "$manifest" upstream.commit)"
-tag_object="$(release_manifest_get "$manifest" upstream.tag_object)"
-[ "$repository" = tailscale/tailscale ] && [ "$tag" = v1.106.7 ] ||
-  fail "no pinned tag evidence for $repository $tag"
-[ "$tag_object" = 6e0a772fa5d9d98389f6d118a464d6e7a571eb9d ] ||
-  fail "manifest upstream tag object differs from the pin"
-[ "$commit" = d2641f8fb86254fe12d145ff57e6846603ef0257 ] ||
-  fail "manifest upstream commit differs from the pin"
+pin="$(release_validate_upstream_tag_pin "$manifest")"
+IFS=$'\t' read -r tag commit tag_object <<< "$pin"
 tree=7bd330d8483b8377290c47d0d68bc25aad60faeb
 principal=nick@tailscale.com
 fingerprint=SHA256:4X7QKZpmXLkns4z0XcXcUmifM/jruCmFyJnJIVmdUNo

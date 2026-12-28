@@ -567,6 +567,29 @@ release_apply_patch_series() (
 LEGACY_CANDIDATE_INPUT_SHA256=a94b7d537e300df8858285b9baaad75362fd6668f9dd0f5b3ab8daa43a31c9cd
 LEGACY_CANDIDATE_RESULT_SHA256=834c233425f9c01c6d35b202ad3b7309cdf2418bd60a93b4c2578b7deb7972c2
 
+release_validate_upstream_tag_pin() {
+  local manifest="$1" repository tag commit tag_object
+  repository="$(release_manifest_get "$manifest" upstream.repository)" || return 1
+  tag="$(release_manifest_get "$manifest" upstream.tag)" || return 1
+  commit="$(release_manifest_get "$manifest" upstream.commit)" || return 1
+  tag_object="$(release_manifest_get "$manifest" upstream.tag_object)" || return 1
+
+  if [ "$repository" != tailscale/tailscale ] || [ "$tag" != v1.106.7 ]; then
+    release_fail "no pinned tag evidence for the declared repository and tag"
+    return 1
+  fi
+  if [ "$tag_object" != 6e0a772fa5d9d98389f6d118a464d6e7a571eb9d ]; then
+    release_fail "manifest upstream tag object differs from the pin"
+    return 1
+  fi
+  if [ "$commit" != d2641f8fb86254fe12d145ff57e6846603ef0257 ]; then
+    release_fail "manifest upstream commit differs from the pin"
+    return 1
+  fi
+
+  printf '%s\t%s\t%s\n' "$tag" "$commit" "$tag_object"
+}
+
 release_legacy_candidate_input() {
   local checksum
   checksum="$(sha256sum -- "$1")" || return 1
