@@ -1,0 +1,5 @@
+0001-synology-enable-kernel-routing-and-restore-firewall-.patch
+0002-synology-port-DSM-startup-root-bootstrap-and-package.patch
+0003-synology-build-new-candidates-reproducibly-and-verif.patch
+0004-ci-validate-the-pinned-Synology-product-source.patch
+0005-test-verify-DSM-6-and-DSM-7.0-package-build-numbers.patch

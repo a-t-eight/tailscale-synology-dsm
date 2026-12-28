@@ -1,0 +1,5 @@
+9a1a887060f2a4a8d8a749897e5caa86ae9318c0b739ef2adc387c5d8963476d  0001-synology-enable-kernel-routing-and-restore-firewall-.patch
+c8f1259afd0f87fa8019b5cd286fc0f394d708ff3fd77c9f93159abb7645b91a  0002-synology-port-DSM-startup-root-bootstrap-and-package.patch
+ce79449b327f01431215d1ae36c2aa4a18c17351963b09bc65f8cbb902ce9b54  0003-synology-build-new-candidates-reproducibly-and-verif.patch
+d1a04714b125cb11166696878f82ee112829be94147ac7331cd979e83f0164e4  0004-ci-validate-the-pinned-Synology-product-source.patch
+b4f0bdae5d63c302fd8bc7453ed3ea315964e7af2ed97a167a7ea694ea9b5757  0005-test-verify-DSM-6-and-DSM-7.0-package-build-numbers.patch

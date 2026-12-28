@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "control": {
+    "repository": "a-t-eight/tailscale-synology-dsm",
+    "branch": "synology/main",
+    "governance_baseline_commit": "c08cb5af27701615f6180d79182d2c8559c601bf"
+  },
+  "safety": {
+    "allow_stable_publication": false,
+    "allow_production_install": false,
+    "allow_root_bootstrap": false,
+    "allow_firewall_mutation": false,
+    "allow_reboot": false
+  },
+  "status": "unaccepted",
+  "upstream": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.106.7",
+    "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+  },
+  "downstream": {
+    "revision": "r1",
+    "release_commit": "ed24adec8fda1f8381b26209d8bffc3de54b467a",
+    "release_tree": "e60b83eb5bac806ccec43d6a3dc9fca2f4289ba0"
+  },
+  "package": {
+    "identifier": "Tailscale",
+    "version": "1.106.7",
+    "build_number": "700106007",
+    "full_version": "1.106.7-700106007",
+    "architecture": "x86_64",
+    "filename": "tailscale-x86_64-1.106.7-700106007-dsm7.spk",
+    "sha256": "4cecede7c17aab7410eac216df2f10ce301df7c0c6f24c082951f6ec2269c5be",
+    "artifacts": {
+      "sideload": {
+        "filename": "tailscale-x86_64-1.106.7-700106007-dsm7.spk",
+        "sha256": "4cecede7c17aab7410eac216df2f10ce301df7c0c6f24c082951f6ec2269c5be"
+      },
+      "package_center_reference": {
+        "filename": "tailscale-x86_64-1.106.7-720106007-dsm7-2.spk",
+        "sha256": "80bf37252c81ca67f8abd73f623ec48c6b8e05e3579dac767ce603a1e67de397",
+        "build_number": "720106007",
+        "full_version": "1.106.7-720106007"
+      }
+    }
+  },
+  "synology": {
+    "minimum_dsm": "7.3-86009",
+    "tested_models": [],
+    "target_models": [
+      "DS920+"
+    ],
+    "platforms": [
+      "geminilake"
+    ],
+    "architectures": [
+      "x86_64"
+    ],
+    "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2"
+  },
+  "branches": {
+    "work": "work/v1.106.7-r1-synology",
+    "release": "release/v1.106.7-r1-synology"
+  },
+  "tags": {
+    "release": "release/synology-v1.106.7-r1"
+  },
+  "paths": {
+    "patch_series": "patches/v1.106.7-r1",
+    "evidence": "tests/releases/v1.106.7-r1",
+    "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
+    "build_output": "tailscale-synology-dsm-v1.106.7-r1-artifacts",
+    "release_record": "docs/releases/v1.106.7-r1/README.md",
+    "spk_inspector": "scripts/release/inspect-spk.sh"
+  },
+  "validation": {
+    "ssh_allowed_signers_path": ".github/allowed_signers",
+    "ssh_allowed_signers_sha256": "7f6e0b0e70dd002171512380426103ca322c28a30ed2bde5815395f3c7e329c8",
+    "ssh_signer_fingerprints": [
+      "SHA256:4qubngt4lNpUoxmyR48OoabwcBlzK67n5nr136xBPrU"
+    ],
+    "ssh_signer_principals": [
+      "andreeww.trieu@gmail.com"
+    ],
+    "ssh_trust_bootstrap_base_commit": "c08cb5af27701615f6180d79182d2c8559c601bf",
+    "spk_required_members": [
+      "INFO",
+      "conf/privilege",
+      "conf/resource",
+      "conf/root-payload.manifest",
+      "package.tgz",
+      "scripts/start-stop-status"
+    ],
+    "spk_required_info_fields": [
+      "package",
+      "version",
+      "arch",
+      "os_min_ver"
+    ],
+    "go_packages": [
+      "./release/dist",
+      "./release/dist/synology",
+      "./cmd/tailscale/cli",
+      "./cmd/tailscaled",
+      "./ipn/ipnlocal",
+      "./util/linuxfw",
+      "./wgengine/router/..."
+    ],
+    "patch_series_format": "mail",
+    "patch_apply_files": [
+      "0001-synology-enable-kernel-routing-and-restore-firewall-.patch",
+      "0002-synology-port-DSM-startup-root-bootstrap-and-package.patch",
+      "0003-synology-build-new-candidates-reproducibly-and-verif.patch",
+      "0004-ci-validate-the-pinned-Synology-product-source.patch",
+      "0005-test-verify-DSM-6-and-DSM-7.0-package-build-numbers.patch"
+    ],
+    "patch_reference_files": [],
+    "accepted_legacy_no_signoff_commits": []
+  }
+}
