@@ -801,6 +801,153 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	}
 }
 
+func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		failRule string
+		nextMode preftype.NetfilterMode
+		reapply  bool
+		postErr  bool
+	}{
+		{name: "periodic after base failure", failRule: "base", nextMode: netfilterOn},
+		{name: "periodic after loopback failure", failRule: "loopback", nextMode: netfilterOn},
+		{name: "periodic after SNAT failure", failRule: "snat", nextMode: netfilterOn},
+		{name: "periodic after stateful failure", failRule: "stateful", nextMode: netfilterOn},
+		{name: "periodic after CGNAT failure", failRule: "cgnat", nextMode: netfilterOn},
+		{name: "periodic after connmark failure", failRule: "connmark", nextMode: netfilterOn},
+		{name: "post-write hook read fails", failRule: "base", nextMode: netfilterOn, postErr: true},
+		{name: "same-mode Set retry", failRule: "base", nextMode: netfilterOn, reapply: true},
+		{name: "explicit off", failRule: "base", nextMode: netfilterOff, reapply: true},
+		{name: "explicit nodivert", failRule: "base", nextMode: netfilterNoDivert, reapply: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
+			bus := eventbustest.NewBus(t)
+			fake := NewFakeOS(t)
+			mon := netmon.NewStatic()
+			rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", mon, fake, health.NewTracker(bus), bus)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := rtr.(*linuxRouter)
+			nfr := fake.nfr.(*fakeIPTablesRunner)
+			r.nfr = nfr
+			if err := r.Up(); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &Config{
+				LocalAddrs:        mustCIDRs("100.101.102.104/32"),
+				SNATSubnetRoutes:  true,
+				StatefulFiltering: true,
+				NetfilterMode:     netfilterOn,
+			}
+
+			wantErr := errors.New("mock initial rule write failed")
+			nfr.failInitialRule, nfr.initialRuleErr = tt.failRule, wantErr
+			if tt.failRule == "connmark" {
+				nfr.connmarkErr = wantErr
+			}
+			if err := r.Set(cfg); !errors.Is(err, wantErr) {
+				t.Fatalf("initial Set error = %v, want %v", err, wantErr)
+			}
+			if tt.failRule == "base" && r.netfilterMode != netfilterOff {
+				t.Fatalf("applied mode after a base-rule failure = %v, want off", r.netfilterMode)
+			}
+			if !r.netfilterRepairPending {
+				t.Fatal("initial failed write was not marked for retry")
+			}
+			if len(r.addrs) != 1 {
+				t.Fatal("address was not tracked after a netfilter error")
+			}
+			if complete, err := nfr.HasTailscaleHooks(); err != nil || !complete {
+				t.Fatalf("initial writes should have installed all hooks, got (%t, %v)", complete, err)
+			}
+			nfr.initialRuleErr, nfr.connmarkErr = nil, nil
+
+			starts := nfr.addChainsCalls
+			probeErr := errors.New("mock hook read is busy")
+			if !tt.reapply {
+				nfr.hookProbeErr = probeErr
+				if err := r.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, probeErr) {
+					t.Fatalf("errored probe = %v, want %v", err, probeErr)
+				}
+				if nfr.addChainsCalls != starts {
+					t.Fatal("failed probe triggered a rebuild")
+				}
+				nfr.hookProbeErr = nil
+			}
+
+			if tt.reapply {
+				cfg.NetfilterMode = tt.nextMode
+				if err := r.Set(cfg); err != nil {
+					t.Fatalf("next Set: %v", err)
+				}
+			}
+			if tt.nextMode != netfilterOn {
+				starts = nfr.addChainsCalls
+				probes := nfr.hookProbeCalls
+				if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if nfr.addChainsCalls != starts || nfr.hookProbeCalls != probes || r.netfilterMode != tt.nextMode || r.netfilterRepairPending {
+					t.Fatal("periodic check did not respect the selected mode")
+				}
+				for _, ipt := range []map[string][]string{nfr.ipt4, nfr.ipt6} {
+					for _, chain := range []string{"filter/INPUT", "filter/FORWARD", "nat/POSTROUTING"} {
+						if len(ipt[chain]) != 0 {
+							t.Errorf("retained a partial jump in %s: %v", chain, ipt[chain])
+						}
+					}
+				}
+				return
+			}
+
+			if !tt.reapply {
+				var wantErr error
+				if tt.postErr {
+					nfr.hookProbeErr = probeErr
+					nfr.hookProbeErrOnCall = nfr.hookProbeCalls + 2
+					wantErr = probeErr
+				}
+				if err := r.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, wantErr) {
+					t.Fatalf("periodic repair error = %v, want %v", err, wantErr)
+				}
+				nfr.hookProbeErr = nil
+			}
+			if r.netfilterMode != netfilterOn || r.netfilterRepairPending || nfr.addChainsCalls != starts+1 {
+				t.Fatal("initial failed setup was not fully repaired")
+			}
+			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if nfr.addChainsCalls != starts+1 {
+				t.Fatal("healthy follow-up probe repeated completed writes")
+			}
+
+			for _, rule := range []iptRule{
+				{"filter/INPUT", "-j ts-input"},
+				{"filter/ts-input", "-i lo -s 100.101.102.104 -j ACCEPT"},
+				{"filter/ts-input", "! -i tailscale0 -s 100.64.0.0/10 -j DROP"},
+				{"filter/ts-forward", "-o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP"},
+				{"nat/ts-postrouting", "-m mark --mark 0x40000/0xff0000 -j MASQUERADE"},
+			} {
+				var count int
+				for _, installed := range nfr.ipt4[rule.chain] {
+					if installed == rule.rule {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Errorf("%s has %d copies of %q, want one", rule.chain, count, rule.rule)
+				}
+			}
+			if !r.connmarkEnabled || len(nfr.ipt4["mangle/OUTPUT"]) != 1 {
+				t.Fatal("missing or duplicate connmark rule after repair")
+			}
+		})
+	}
+}
+
 func TestReconcileSynologyNetfilterInactiveRouter(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -818,6 +965,9 @@ func TestReconcileSynologyNetfilterInactiveRouter(t *testing.T) {
 			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return tt.distro })
 			nfr := &fakeIPTablesRunner{hookProbeErr: errors.New("unexpected probe")}
 			r := &linuxRouter{netfilterMode: tt.mode, nfr: nfr}
+			if tt.mode == netfilterOn {
+				r.synologyNetfilterWant = &synologyNetfilterConfig{}
+			}
 			r.closed.Store(tt.closed)
 			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
 				t.Fatal(err)
@@ -840,6 +990,10 @@ type fakeIPTablesRunner struct {
 	addChainsErr          error // if non-nil, AddChains returns it instead of setting up chains
 	addChainsCalls        int
 	hookProbeErr          error
+	hookProbeErrOnCall    int
+	hookProbeCalls        int
+	failInitialRule       string
+	initialRuleErr        error
 	connmarkErr           error
 	addConnmarkSaveCalls  int
 	addExternalCGNATCalls int
@@ -937,6 +1091,9 @@ func deleteRule(n *fakeIPTablesRunner, curIPT map[string][]string, chain, delRul
 }
 
 func (n *fakeIPTablesRunner) AddLoopbackRule(addr netip.Addr) error {
+	if n.failInitialRule == "loopback" && n.initialRuleErr != nil {
+		return n.initialRuleErr
+	}
 	curIPT := n.ipt4
 	if addr.Is6() {
 		curIPT = n.ipt6
@@ -947,6 +1104,9 @@ func (n *fakeIPTablesRunner) AddLoopbackRule(addr netip.Addr) error {
 }
 
 func (n *fakeIPTablesRunner) AddBase(tunname string) error {
+	if n.failInitialRule == "base" && n.initialRuleErr != nil {
+		return n.initialRuleErr
+	}
 	if err := n.addBase4(tunname); err != nil {
 		return err
 	}
@@ -1050,6 +1210,9 @@ func (n *fakeIPTablesRunner) AddHooks() error {
 	}
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		for _, r := range newRules {
+			if slices.Contains(ipt[r.chain], r.rule) {
+				continue
+			}
 			if err := insertRule(n, ipt, r.chain, r.rule); err != nil {
 				return err
 			}
@@ -1108,6 +1271,9 @@ func (n *fakeIPTablesRunner) DelBase() error {
 }
 
 func (n *fakeIPTablesRunner) AddSNATRule() error {
+	if n.failInitialRule == "snat" && n.initialRuleErr != nil {
+		return n.initialRuleErr
+	}
 	newRule := fmt.Sprintf("-m mark --mark %s/%s -j MASQUERADE", tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask)
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		if err := appendRule(n, ipt, "nat/ts-postrouting", newRule); err != nil {
@@ -1128,6 +1294,9 @@ func (n *fakeIPTablesRunner) DelSNATRule() error {
 }
 
 func (n *fakeIPTablesRunner) AddStatefulRule(tunname string) error {
+	if n.failInitialRule == "stateful" && n.initialRuleErr != nil {
+		return n.initialRuleErr
+	}
 	newRule := fmt.Sprintf("-o %s -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP", tunname)
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		// Mimic the real runner and insert after the 'accept all' rule
@@ -1265,6 +1434,9 @@ func buildExternalCGNATRules(mode linuxfw.CGNATMode, tunname string) ([]iptRule,
 }
 
 func (n *fakeIPTablesRunner) AddExternalCGNATRules(mode linuxfw.CGNATMode, tunname string) error {
+	if n.failInitialRule == "cgnat" && n.initialRuleErr != nil {
+		return n.initialRuleErr
+	}
 	n.addExternalCGNATCalls++
 	rules, err := buildExternalCGNATRules(mode, tunname)
 	if err != nil {
@@ -1296,7 +1468,8 @@ func (n *fakeIPTablesRunner) HasIPV6NAT() bool    { return true }
 func (n *fakeIPTablesRunner) HasIPV6Filter() bool { return true }
 
 func (n *fakeIPTablesRunner) HasTailscaleHooks() (bool, error) {
-	if n.hookProbeErr != nil {
+	n.hookProbeCalls++
+	if n.hookProbeErr != nil && (n.hookProbeErrOnCall == 0 || n.hookProbeCalls == n.hookProbeErrOnCall) {
 		return false, n.hookProbeErr
 	}
 	checks := []iptRule{

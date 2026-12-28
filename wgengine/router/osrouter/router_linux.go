@@ -109,11 +109,18 @@ type linuxRouter struct {
 	statefulFiltering      bool
 	connmarkEnabled        bool // whether connmark rules are currently enabled
 	netfilterMode          preftype.NetfilterMode
-	netfilterRepairPending bool // a DSM repair started but may have left partial rules
+	synologyNetfilterWant  *synologyNetfilterConfig // nil unless the current DSM config requests netfilter on
+	netfilterRepairPending bool                     // a DSM rule write may have left partial rules
 	netfilterKind          string
 	cgnatMode              linuxfw.CGNATMode
 	magicsockPortV4        uint16
 	magicsockPortV6        uint16
+}
+
+type synologyNetfilterConfig struct {
+	snatSubnetRoutes  bool
+	statefulFiltering bool
+	cgnatMode         linuxfw.CGNATMode
 }
 
 func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -394,6 +401,7 @@ func (r *linuxRouter) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed.Store(true)
+	r.synologyNetfilterWant = nil
 	if r.unregNetMon != nil {
 		r.unregNetMon()
 	}
@@ -453,6 +461,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		cfg = &shutdownConfig
 	}
 
+	r.synologyNetfilterWant = nil
 	if cfg.NetfilterKind != r.netfilterKind {
 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
 			err = fmt.Errorf("could not disable existing netfilter: %w", err)
@@ -461,6 +470,20 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 			r.nfr = nil
 			if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
 				errs = append(errs, err)
+			}
+		}
+	}
+
+	cgnatMode := linuxfw.CGNATModeDrop
+	if cfg.RemoveCGNATDropRule {
+		cgnatMode = linuxfw.CGNATModeReturn
+	}
+	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && getDistroFunc() == distro.Synology {
+		if _, ok := r.nfr.(tailscaleHooksChecker); ok {
+			r.synologyNetfilterWant = &synologyNetfilterConfig{
+				snatSubnetRoutes:  cfg.SNATSubnetRoutes,
+				statefulFiltering: cfg.StatefulFiltering,
+				cgnatMode:         cgnatMode,
 			}
 		}
 	}
@@ -481,8 +504,31 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	}
 	r.routes = newRoutes
 
+	netfilterWriteError := func(err error) {
+		errs = append(errs, err)
+		r.markSynologyNetfilterWriteFailedLocked()
+	}
+
+	addLocalAddr := func(addr netip.Prefix) error {
+		if addr.Addr().Is6() && !r.getV6Available() {
+			return nil
+		}
+		if err := r.addAddress(addr); err != nil {
+			return err
+		}
+		if err := r.addLoopbackRule(addr.Addr()); err != nil {
+			if r.synologyNetfilterWant == nil {
+				return err
+			}
+			// The address is configured even though its firewall rule
+			// failed. Track it so DSM repair can add the loopback rule.
+			netfilterWriteError(err)
+		}
+		return nil
+	}
+
 	prevAddrs := r.addrs
-	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, r.addAddress, r.delAddress, r.logf)
+	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, addLocalAddr, r.delAddress, r.logf)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -545,11 +591,11 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		// state already correct, nothing to do.
 	case cfg.SNATSubnetRoutes:
 		if err := r.addSNATRule(); err != nil {
-			errs = append(errs, err)
+			netfilterWriteError(err)
 		}
 	default:
 		if err := r.delSNATRule(); err != nil {
-			errs = append(errs, err)
+			netfilterWriteError(err)
 		}
 	}
 	r.snatSubnetRoutes = cfg.SNATSubnetRoutes
@@ -560,11 +606,11 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		// state already correct, nothing to do.
 	case cfg.StatefulFiltering:
 		if err := r.addStatefulRuleLocked(); err != nil {
-			errs = append(errs, err)
+			netfilterWriteError(err)
 		}
 	default:
 		if err := r.delStatefulRuleLocked(); err != nil {
-			errs = append(errs, err)
+			netfilterWriteError(err)
 		}
 	}
 	r.statefulFiltering = cfg.StatefulFiltering
@@ -583,21 +629,12 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		r.logf("enabling connmark-based rp_filter workaround")
 		if err := r.nfr.AddConnmarkSaveRule(); err != nil {
 			r.logf("warning: failed to add connmark rules (rp_filter workaround may not work): %v", err)
-			errs = append(errs, fmt.Errorf("enabling connmark rules: %w", err))
+			netfilterWriteError(fmt.Errorf("enabling connmark rules: %w", err))
 		} else {
 			// Only update state on success to keep it in sync with actual rules
 			r.connmarkEnabled = true
 		}
-		// Enable src_valid_mark so the kernel uses the packet's fwmark
-		// during the rp_filter reverse-path check. Without this, the
-		// connmark restore in mangle/PREROUTING is ineffective — rp_filter
-		// does its routing lookup with fwmark=0, ignoring the restored
-		// bypass mark, and drops reply packets as martians.
-		if disableSrcValidMark() {
-			r.logf("skipping src_valid_mark sysctl (disabled via TS_DEBUG_DISABLE_SRC_VALID_MARK)")
-		} else if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
-			r.logf("warning: failed to enable src_valid_mark: %v", err)
-		}
+		r.enableSrcValidMark()
 	default:
 		r.logf("disabling connmark-based rp_filter workaround")
 		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
@@ -619,19 +656,25 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 
 	// Remove the rule to drop off-tailnet CGNAT traffic, if needed.
 	if netfilterOn || r.netfilterMode == netfilterNoDivert {
-		var cgnatMode linuxfw.CGNATMode
-		if cfg.RemoveCGNATDropRule {
-			cgnatMode = linuxfw.CGNATModeReturn
-		} else {
-			cgnatMode = linuxfw.CGNATModeDrop
-		}
-		err := r.setCGNATDropModeLocked(cgnatMode)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("set cgnat mode: %w", err))
+		if err := r.setCGNATDropModeLocked(cgnatMode); err != nil {
+			netfilterWriteError(fmt.Errorf("set cgnat mode: %w", err))
 		}
 	}
 
 	return errors.Join(errs...)
+}
+
+func (r *linuxRouter) enableSrcValidMark() {
+	// Enable src_valid_mark so the kernel uses the packet's fwmark
+	// during the rp_filter reverse-path check. Without this, the
+	// connmark restore in mangle/PREROUTING is ineffective — rp_filter
+	// does its routing lookup with fwmark=0, ignoring the restored
+	// bypass mark, and drops reply packets as martians.
+	if disableSrcValidMark() {
+		r.logf("skipping src_valid_mark sysctl (disabled via TS_DEBUG_DISABLE_SRC_VALID_MARK)")
+	} else if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
+		r.logf("warning: failed to enable src_valid_mark: %v", err)
+	}
 }
 
 // setCGNATDropModeLocked clears old rules and add new rules for the desired
@@ -767,16 +810,23 @@ type tailscaleHooksChecker interface {
 	HasTailscaleHooks() (bool, error)
 }
 
-// ReconcileSynologyNetfilter repairs firewall state that an external DSM
-// firewall update removed while the router was running with netfilter on.
+// ReconcileSynologyNetfilter applies the desired netfilter configuration
+// after a failed write or an external DSM firewall reload.
 func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.reconcileSynologyNetfilterLocked(ctx)
 }
 
+func (r *linuxRouter) markSynologyNetfilterWriteFailedLocked() {
+	if r.synologyNetfilterWant != nil {
+		r.netfilterRepairPending = true
+	}
+}
+
 func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
-	if r.closed.Load() || r.netfilterMode != netfilterOn || getDistroFunc() != distro.Synology {
+	want := r.synologyNetfilterWant
+	if r.closed.Load() || want == nil || getDistroFunc() != distro.Synology {
 		return nil
 	}
 	// The Synology package selects iptables. Other firewall backends do not
@@ -803,9 +853,12 @@ func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) erro
 	// Keep retrying partial repairs even if the jumps were restored before
 	// one of the later setup steps failed.
 	r.netfilterRepairPending = true
-	if err := r.rebuildSynologyNetfilterLocked(); err != nil {
+	if err := r.rebuildSynologyNetfilterLocked(want); err != nil {
 		return fmt.Errorf("rebuilding Synology netfilter rules: %w", err)
 	}
+	// The writes succeeded. A failed verification read must not turn the
+	// next successful read of intact hooks into another full rebuild.
+	r.netfilterRepairPending = false
 	complete, err = checker.HasTailscaleHooks()
 	if err != nil {
 		return fmt.Errorf("verifying repaired Synology netfilter hooks: %w", err)
@@ -813,36 +866,40 @@ func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) erro
 	if !complete {
 		return errors.New("Synology netfilter hooks still missing after repair")
 	}
-	r.netfilterRepairPending = false
-	r.logf("restored Tailscale netfilter rules after DSM firewall reload")
+	r.logf("restored Tailscale netfilter rules on DSM")
 	return nil
 }
 
-func (r *linuxRouter) rebuildSynologyNetfilterLocked() error {
+func (r *linuxRouter) rebuildSynologyNetfilterLocked(want *synologyNetfilterConfig) error {
 	if err := r.addNetfilterChainsLocked(netfilterOn); err != nil {
 		return err
 	}
 	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
 		return err
 	}
-	if r.cgnatMode != "" {
-		if err := r.nfr.AddExternalCGNATRules(r.cgnatMode, r.tunname); err != nil {
-			return fmt.Errorf("restoring CGNAT rules: %w", err)
-		}
+	if err := r.nfr.AddExternalCGNATRules(want.cgnatMode, r.tunname); err != nil {
+		return fmt.Errorf("restoring CGNAT rules: %w", err)
 	}
-	if r.snatSubnetRoutes {
-		if err := r.addSNATRule(); err != nil {
+	if want.snatSubnetRoutes {
+		if err := r.nfr.AddSNATRule(); err != nil {
 			return fmt.Errorf("restoring subnet SNAT: %w", err)
 		}
 	}
-	if r.statefulFiltering {
-		if err := r.addStatefulRuleLocked(); err != nil {
+	if want.statefulFiltering {
+		if err := r.nfr.AddStatefulRule(r.tunname); err != nil {
 			return fmt.Errorf("restoring stateful filtering: %w", err)
 		}
 	}
 	if err := r.nfr.AddConnmarkSaveRule(); err != nil {
 		return fmt.Errorf("restoring connmark rules: %w", err)
 	}
+	if !r.connmarkEnabled {
+		r.enableSrcValidMark()
+	}
+	r.netfilterMode = netfilterOn
+	r.snatSubnetRoutes = want.snatSubnetRoutes
+	r.statefulFiltering = want.statefulFiltering
+	r.cgnatMode = want.cgnatMode
 	r.connmarkEnabled = true
 	return nil
 }
@@ -851,7 +908,7 @@ func (r *linuxRouter) rebuildSynologyNetfilterLocked() error {
 // mode. Netfilter state is created or deleted appropriately to
 // reflect the new mode, and r.snatSubnetRoutes is updated to reflect
 // the current state of subnet SNATing.
-func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error {
+func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err error) {
 	if !platformCanNetfilter() {
 		mode = netfilterOff
 	}
@@ -862,12 +919,47 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		}
 	}
 
-	if r.netfilterMode == mode {
+	if mode == netfilterOn && r.synologyNetfilterWant != nil && (r.netfilterMode == mode || r.netfilterRepairPending) {
+		// Reapply only tracked addresses here. Set's address diff below will
+		// install the loopback rules for newly added addresses.
 		if err := r.reconcileSynologyNetfilterLocked(context.Background()); err != nil {
+			if r.netfilterMode != netfilterOn {
+				return err
+			}
 			r.logf("Synology netfilter reconciliation failed: %v", err)
 		}
 		return nil
 	}
+
+	currentMode := r.netfilterMode
+	if r.netfilterRepairPending && mode != netfilterOn {
+		// A failed attempt to enable netfilter can leave jumps or connmark
+		// rules installed even when the recorded mode is still off or nodivert.
+		if err := r.nfr.DelHooks(r.logf); err != nil {
+			return err
+		}
+		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+			return err
+		}
+		r.connmarkEnabled = false
+		if mode == netfilterOff {
+			// With the jumps gone, run the normal nodivert teardown.
+			currentMode = netfilterNoDivert
+		} else {
+			// Rebuild the unhooked chains because the previous attempt may
+			// have left partial rules in them.
+			currentMode = netfilterOff
+			r.statefulFiltering = false
+		}
+	}
+	if currentMode == mode {
+		return nil
+	}
+	defer func() {
+		if err != nil && mode == netfilterOn {
+			r.markSynologyNetfilterWriteFailedLocked()
+		}
+	}()
 
 	// Depending on the netfilter mode we switch from and to, we may
 	// have created the Tailscale netfilter chains. If so, we have to
@@ -880,7 +972,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 
 	switch mode {
 	case netfilterOff:
-		switch r.netfilterMode {
+		switch currentMode {
 		case netfilterNoDivert:
 			if err := r.nfr.DelBase(); err != nil {
 				return err
@@ -907,7 +999,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		}
 		r.snatSubnetRoutes = false
 	case netfilterNoDivert:
-		switch r.netfilterMode {
+		switch currentMode {
 		case netfilterOff:
 			reprocess = true
 			if err := r.addNetfilterChainsLocked(mode); err != nil {
@@ -926,7 +1018,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		// we can add the row *before* populating ts-forward.
 		// So we have to delBase, then add the hooks,
 		// then re-addBase, just in case.
-		switch r.netfilterMode {
+		switch currentMode {
 		case netfilterOff:
 			reprocess = true
 			if err := r.addNetfilterChainsLocked(mode); err != nil {
@@ -1012,7 +1104,11 @@ func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) erro
 
 func (r *linuxRouter) restoreNetfilterLoopbackLocked() error {
 	for cidr := range r.addrs {
-		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
+		addr := cidr.Addr()
+		if addr.Is6() && !r.nfr.HasIPV6Filter() {
+			continue
+		}
+		if err := r.nfr.AddLoopbackRule(addr); err != nil {
 			return fmt.Errorf("error adding loopback rule: %w", err)
 		}
 	}
@@ -1110,9 +1206,6 @@ func interfaceV6UsableForTun(tunname string) bool {
 // address is already assigned to the interface, or if the addition
 // fails.
 func (r *linuxRouter) addAddress(addr netip.Prefix) error {
-	if !r.getV6Available() && addr.Addr().Is6() {
-		return nil
-	}
 	if r.useIPCommand() {
 		if err := r.cmd.run("ip", "addr", "add", addr.String(), "dev", r.tunname); err != nil {
 			return fmt.Errorf("adding address %q to tunnel interface: %w", addr, err)
@@ -1125,9 +1218,6 @@ func (r *linuxRouter) addAddress(addr netip.Prefix) error {
 		if err := netlink.AddrReplace(link, nlAddrOfPrefix(addr)); err != nil {
 			return fmt.Errorf("adding address %v from tunnel interface: %w", addr, err)
 		}
-	}
-	if err := r.addLoopbackRule(addr.Addr()); err != nil {
-		return err
 	}
 	return nil
 }
