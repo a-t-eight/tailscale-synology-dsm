@@ -75,6 +75,35 @@ func TestServeDevSetStateStore(t *testing.T) {
 	}
 }
 
+func TestServeDebugReconcileSynologyNetfilter(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		method      string
+		permitWrite bool
+		wantStatus  int
+	}{
+		{"write access required", http.MethodPost, false, http.StatusForbidden},
+		{"POST required", http.MethodGet, true, http.StatusMethodNotAllowed},
+		{"allowed", http.MethodPost, true, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := handlerForTest(t, &Handler{
+				PermitRead:  true,
+				PermitWrite: tt.permitWrite,
+				b:           newTestLocalBackend(t),
+			})
+			req := httptest.NewRequest(tt.method, "http://local-tailscaled.sock/localapi/v0/debug?action=reconcile-synology-netfilter", nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d; body: %s", w.Code, tt.wantStatus, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestServeDebugLogGate(t *testing.T) {
 	t.Parallel()
 

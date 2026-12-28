@@ -43,6 +43,8 @@ type iptablesRunner struct {
 	v6Available       bool
 	v6NATAvailable    bool
 	v6FilterAvailable bool
+
+	reconcileProbeErr error // DSM iptables versions that cannot bound their xtables lock wait
 }
 
 func checkIP6TablesExists() error {
@@ -134,112 +136,71 @@ func (i *iptablesRunner) getNATTables() []iptablesInterface {
 	return []iptablesInterface{i.ipt4}
 }
 
-// HasTailscaleHooks reports whether all parent-chain jumps managed by the
-// iptables runner currently exist.
-//
-// This intentionally checks the parent hooks rather than trusting router
-// in-memory state. External firewall managers can remove the hooks while
-// tailscaled remains running.
-func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
-	check := func(
-		ipt iptablesInterface,
-		table string,
-		chain string,
-	) (bool, error) {
-		args := []string{"-j", tsChain(chain)}
-
-		exists, err := ipt.Exists(
-			table,
-			chain,
-			args...,
-		)
-		if err != nil {
-			return false, fmt.Errorf(
-				"checking for %v in %s/%s: %w",
-				args,
-				table,
-				chain,
-				err,
-			)
-		}
-
-		return exists, nil
-	}
-
+// forEachTailscaleHook enumerates the jumps managed by the iptables runner.
+func (i *iptablesRunner) forEachTailscaleHook(f func(ipt iptablesInterface, table, chain string) error) error {
 	for _, ipt := range i.getTables() {
-		for _, chain := range []string{
-			"INPUT",
-			"FORWARD",
-		} {
-			exists, err := check(
-				ipt,
-				"filter",
-				chain,
-			)
-			if err != nil {
-				return false, err
-			}
-			if !exists {
-				return false, nil
+		for _, chain := range []string{"INPUT", "FORWARD"} {
+			if err := f(ipt, "filter", chain); err != nil {
+				return err
 			}
 		}
 	}
-
 	for _, ipt := range i.getNATTables() {
-		exists, err := check(
-			ipt,
-			"nat",
-			"POSTROUTING",
-		)
-		if err != nil {
-			return false, err
-		}
-		if !exists {
-			return false, nil
+		if err := f(ipt, "nat", "POSTROUTING"); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	return true, nil
+func hasTailscaleHook(ipt iptablesInterface, table, chain string) (bool, error) {
+	// go-iptables treats any status 1 from iptables -C as a missing rule.
+	// A successful listing lets us distinguish a missing jump from a
+	// failed read of the parent chain.
+	rules, err := ipt.List(table, chain)
+	if err != nil {
+		return false, fmt.Errorf("listing %s/%s: %w", table, chain, err)
+	}
+	want := []string{"-A", chain, "-j", tsChain(chain)}
+	for _, rule := range rules {
+		if slices.Equal(strings.Fields(rule), want) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// HasTailscaleHooks reports whether all parent-chain jumps managed by the
+// iptables runner currently exist. An earlier missing jump does not prevent
+// reporting a later probe error.
+func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
+	if i.reconcileProbeErr != nil {
+		return false, i.reconcileProbeErr
+	}
+	complete := true
+	err := i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+		exists, err := hasTailscaleHook(ipt, table, chain)
+		complete = complete && exists
+		return err
+	})
+	return complete && err == nil, err
 }
 
 // AddHooks inserts calls to tailscale's netfilter chains in
 // the relevant main netfilter chains. The tailscale chains must
 // already exist. If they do not, an error is returned.
 func (i *iptablesRunner) AddHooks() error {
-	// divert inserts a jump to the tailscale chain in the given table/chain.
-	// If the jump already exists, it is a no-op.
-	divert := func(ipt iptablesInterface, table, chain string) error {
-		tsChain := tsChain(chain)
-
-		args := []string{"-j", tsChain}
-		exists, err := ipt.Exists(table, chain, args...)
-		if err != nil {
-			return fmt.Errorf("checking for %v in %s/%s: %w", args, table, chain, err)
+	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+		exists, err := hasTailscaleHook(ipt, table, chain)
+		if err != nil || exists {
+			return err
 		}
-		if exists {
-			return nil
-		}
+		args := []string{"-j", tsChain(chain)}
 		if err := ipt.Insert(table, chain, 1, args...); err != nil {
 			return fmt.Errorf("adding %v in %s/%s: %w", args, table, chain, err)
 		}
 		return nil
-	}
-
-	for _, ipt := range i.getTables() {
-		if err := divert(ipt, "filter", "INPUT"); err != nil {
-			return err
-		}
-		if err := divert(ipt, "filter", "FORWARD"); err != nil {
-			return err
-		}
-	}
-
-	for _, ipt := range i.getNATTables() {
-		if err := divert(ipt, "nat", "POSTROUTING"); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // AddChains creates custom Tailscale chains in netfilter via iptables
@@ -499,21 +460,9 @@ func (i *iptablesRunner) DelBase() error {
 // DelHooks deletes the calls to tailscale's netfilter chains
 // in the relevant main netfilter chains.
 func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
-	for _, ipt := range i.getTables() {
-		if err := delTSHook(ipt, "filter", "INPUT", logf); err != nil {
-			return err
-		}
-		if err := delTSHook(ipt, "filter", "FORWARD", logf); err != nil {
-			return err
-		}
-	}
-	for _, ipt := range i.getNATTables() {
-		if err := delTSHook(ipt, "nat", "POSTROUTING", logf); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+		return delTSHook(ipt, table, chain, logf)
+	})
 }
 
 // AddSNATRule adds a netfilter rule to SNAT traffic destined for
@@ -606,21 +555,17 @@ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
 // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
 // proper routing table lookups for exit nodes and subnet routers.
 func (i *iptablesRunner) AddConnmarkSaveRule() error {
-	// Check if rules already exist (idempotency)
-	for _, ipt := range i.getTables() {
-		rules, err := ipt.List("mangle", "PREROUTING")
+	ensureRule := func(ipt iptablesInterface, chain string, args []string) error {
+		exists, err := ipt.Exists("mangle", chain, args...)
 		if err != nil {
-			continue
+			return fmt.Errorf("checking for %v in mangle/%s: %w", args, chain, err)
 		}
-		// Look for existing connmark restore rule
-		for _, rule := range rules {
-			if strings.Contains(rule, "CONNMARK") &&
-				strings.Contains(rule, "restore-mark") &&
-				strings.Contains(rule, "ctmask 0xff0000") {
-				// Rules already exist, skip adding
-				return nil
+		if !exists {
+			if err := ipt.Insert("mangle", chain, 1, args...); err != nil {
+				return fmt.Errorf("adding %v in mangle/%s: %w", args, chain, err)
 			}
 		}
+		return nil
 	}
 
 	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
@@ -638,8 +583,8 @@ func (i *iptablesRunner) AddConnmarkSaveRule() error {
 			"--nfmask", fwmarkMask,
 			"--ctmask", fwmarkMask,
 		}
-		if err := ipt.Insert("mangle", "PREROUTING", 1, args...); err != nil {
-			return fmt.Errorf("adding %v in mangle/PREROUTING: %w", args, err)
+		if err := ensureRule(ipt, "PREROUTING", args); err != nil {
+			return err
 		}
 	}
 
@@ -655,8 +600,8 @@ func (i *iptablesRunner) AddConnmarkSaveRule() error {
 			"--nfmask", fwmarkMask,
 			"--ctmask", fwmarkMask,
 		}
-		if err := ipt.Insert("mangle", "OUTPUT", 1, args...); err != nil {
-			return fmt.Errorf("adding %v in mangle/OUTPUT: %w", args, err)
+		if err := ensureRule(ipt, "OUTPUT", args); err != nil {
+			return err
 		}
 	}
 

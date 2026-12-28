@@ -7,6 +7,7 @@ package osrouter
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -99,19 +100,20 @@ type linuxRouter struct {
 	cmd commandRunner
 	nfr linuxfw.NetfilterRunner
 
-	mu                sync.Mutex
-	addrs             map[netip.Prefix]bool
-	lastScanAddrs     set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
-	routes            map[netip.Prefix]bool
-	localRoutes       map[netip.Prefix]bool
-	snatSubnetRoutes  bool
-	statefulFiltering bool
-	connmarkEnabled   bool // whether connmark rules are currently enabled
-	netfilterMode     preftype.NetfilterMode
-	netfilterKind     string
-	cgnatMode         linuxfw.CGNATMode
-	magicsockPortV4   uint16
-	magicsockPortV6   uint16
+	mu                     sync.Mutex
+	addrs                  map[netip.Prefix]bool
+	lastScanAddrs          set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+	routes                 map[netip.Prefix]bool
+	localRoutes            map[netip.Prefix]bool
+	snatSubnetRoutes       bool
+	statefulFiltering      bool
+	connmarkEnabled        bool // whether connmark rules are currently enabled
+	netfilterMode          preftype.NetfilterMode
+	netfilterRepairPending bool // a DSM repair started but may have left partial rules
+	netfilterKind          string
+	cgnatMode              linuxfw.CGNATMode
+	magicsockPortV4        uint16
+	magicsockPortV6        uint16
 }
 
 func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -765,44 +767,84 @@ type tailscaleHooksChecker interface {
 	HasTailscaleHooks() (bool, error)
 }
 
-// synologyNetfilterNeedsRebuildLocked checks whether an external DSM firewall
-// update removed the iptables hooks while the router still records netfilter as
-// enabled.
-//
-// linuxRouter.mu must be held.
-func (r *linuxRouter) synologyNetfilterNeedsRebuildLocked(
-	mode preftype.NetfilterMode,
-) bool {
-	if getDistroFunc() != distro.Synology ||
-		mode != netfilterOn {
-		return false
-	}
+// ReconcileSynologyNetfilter repairs firewall state that an external DSM
+// firewall update removed while the router was running with netfilter on.
+func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reconcileSynologyNetfilterLocked(ctx)
+}
 
+func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
+	if r.closed.Load() || r.netfilterMode != netfilterOn || getDistroFunc() != distro.Synology {
+		return nil
+	}
+	// The Synology package selects iptables. Other firewall backends do not
+	// participate in this recovery path.
 	checker, ok := r.nfr.(tailscaleHooksChecker)
 	if !ok {
-		// The Synology package explicitly selects the iptables backend.
-		// Other runners do not participate in this recovery path.
-		return false
+		return nil
 	}
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	complete, err := checker.HasTailscaleHooks()
 	if err != nil {
-		r.logf(
-			"Synology netfilter hook check failed: %v; rebuilding Tailscale firewall state",
-			err,
-		)
-		return true
+		return fmt.Errorf("checking Synology netfilter hooks: %w", err)
+	}
+	if complete && !r.netfilterRepairPending {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	if complete {
-		return false
+	// Finish an in-flight repair even if the calling worker disconnects.
+	// Keep retrying partial repairs even if the jumps were restored before
+	// one of the later setup steps failed.
+	r.netfilterRepairPending = true
+	if err := r.rebuildSynologyNetfilterLocked(); err != nil {
+		return fmt.Errorf("rebuilding Synology netfilter rules: %w", err)
 	}
+	complete, err = checker.HasTailscaleHooks()
+	if err != nil {
+		return fmt.Errorf("verifying repaired Synology netfilter hooks: %w", err)
+	}
+	if !complete {
+		return errors.New("Synology netfilter hooks still missing after repair")
+	}
+	r.netfilterRepairPending = false
+	r.logf("restored Tailscale netfilter rules after DSM firewall reload")
+	return nil
+}
 
-	r.logf(
-		"Synology firewall removed Tailscale netfilter hooks; rebuilding firewall state",
-	)
-
-	return true
+func (r *linuxRouter) rebuildSynologyNetfilterLocked() error {
+	if err := r.addNetfilterChainsLocked(netfilterOn); err != nil {
+		return err
+	}
+	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
+		return err
+	}
+	if r.cgnatMode != "" {
+		if err := r.nfr.AddExternalCGNATRules(r.cgnatMode, r.tunname); err != nil {
+			return fmt.Errorf("restoring CGNAT rules: %w", err)
+		}
+	}
+	if r.snatSubnetRoutes {
+		if err := r.addSNATRule(); err != nil {
+			return fmt.Errorf("restoring subnet SNAT: %w", err)
+		}
+	}
+	if r.statefulFiltering {
+		if err := r.addStatefulRuleLocked(); err != nil {
+			return fmt.Errorf("restoring stateful filtering: %w", err)
+		}
+	}
+	if err := r.nfr.AddConnmarkSaveRule(); err != nil {
+		return fmt.Errorf("restoring connmark rules: %w", err)
+	}
+	r.connmarkEnabled = true
+	return nil
 }
 
 // setNetfilterModeLocked switches the router to the given netfilter
@@ -821,17 +863,10 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 	}
 
 	if r.netfilterMode == mode {
-		if !r.synologyNetfilterNeedsRebuildLocked(mode) {
-			return nil
+		if err := r.reconcileSynologyNetfilterLocked(context.Background()); err != nil {
+			r.logf("Synology netfilter reconciliation failed: %v", err)
 		}
-
-		// Re-enter the existing off-to-on reconstruction path. Reset the
-		// cached optional-rule state so the remainder of Set re-adds SNAT,
-		// stateful-filtering, and connmark state as required by cfg.
-		r.netfilterMode = netfilterOff
-		r.snatSubnetRoutes = false
-		r.statefulFiltering = false
-		r.connmarkEnabled = false
+		return nil
 	}
 
 	// Depending on the netfilter mode we switch from and to, we may
@@ -875,21 +910,8 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		switch r.netfilterMode {
 		case netfilterOff:
 			reprocess = true
-			if err := r.nfr.AddChains(); err != nil {
+			if err := r.addNetfilterChainsLocked(mode); err != nil {
 				return err
-			}
-			if err := r.nfr.AddBase(r.tunname); err != nil {
-				return err
-			}
-			if r.magicsockPortV4 != 0 {
-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
-					return fmt.Errorf("could not add magicsock port rule v4: %w", err)
-				}
-			}
-			if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
-					return fmt.Errorf("could not add magicsock port rule v6: %w", err)
-				}
 			}
 			r.snatSubnetRoutes = false
 		case netfilterOn:
@@ -907,29 +929,8 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		switch r.netfilterMode {
 		case netfilterOff:
 			reprocess = true
-			if err := r.nfr.AddChains(); err != nil {
+			if err := r.addNetfilterChainsLocked(mode); err != nil {
 				return err
-			}
-			if err := r.nfr.DelBase(); err != nil {
-				return err
-			}
-			// AddHooks adds the ts loopback rule.
-			if err := r.nfr.AddHooks(); err != nil {
-				return err
-			}
-			// AddBase adds base ts rules
-			if err := r.nfr.AddBase(r.tunname); err != nil {
-				return err
-			}
-			if r.magicsockPortV4 != 0 {
-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
-					return fmt.Errorf("could not add magicsock port rule v4: %w", err)
-				}
-			}
-			if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
-					return fmt.Errorf("could not add magicsock port rule v6: %w", err)
-				}
 			}
 			r.snatSubnetRoutes = false
 		case netfilterNoDivert:
@@ -950,15 +951,14 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 	}
 
 	r.netfilterMode = mode
+	r.netfilterRepairPending = false
 
 	if !reprocess {
 		return nil
 	}
 
-	for cidr := range r.addrs {
-		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
-			return fmt.Errorf("error adding loopback rule: %w", err)
-		}
+	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
+		return err
 	}
 
 	// Re-add the CGNAT rules if we had any set.
@@ -975,6 +975,47 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error 
 		}
 	}
 
+	return nil
+}
+
+// addNetfilterChainsLocked initializes the Tailscale chains, including base
+// and magicsock rules. In on mode, hooks must be installed before populating
+// ts-forward because older iptables-compat cannot insert jumps to chains that
+// already contain mark matches.
+func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) error {
+	if err := r.nfr.AddChains(); err != nil {
+		return err
+	}
+	if mode == netfilterOn {
+		if err := r.nfr.DelBase(); err != nil {
+			return err
+		}
+		if err := r.nfr.AddHooks(); err != nil {
+			return err
+		}
+	}
+	if err := r.nfr.AddBase(r.tunname); err != nil {
+		return err
+	}
+	if r.magicsockPortV4 != 0 {
+		if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
+			return fmt.Errorf("could not add magicsock port rule v4: %w", err)
+		}
+	}
+	if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
+		if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
+			return fmt.Errorf("could not add magicsock port rule v6: %w", err)
+		}
+	}
+	return nil
+}
+
+func (r *linuxRouter) restoreNetfilterLoopbackLocked() error {
+	for cidr := range r.addrs {
+		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
+			return fmt.Errorf("error adding loopback rule: %w", err)
+		}
+	}
 	return nil
 }
 

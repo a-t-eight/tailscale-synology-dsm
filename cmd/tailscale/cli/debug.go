@@ -181,6 +181,12 @@ func debugCmd() *ffcli.Command {
 				})(),
 			},
 			{
+				Name:       "reconcile-synology-netfilter",
+				ShortUsage: "tailscale debug reconcile-synology-netfilter",
+				Exec:       localAPIAction("reconcile-synology-netfilter"),
+				ShortHelp:  "Reconcile Tailscale's firewall rules on Synology",
+			},
+			{
 				Name:       "restun",
 				ShortUsage: "tailscale debug restun",
 				Exec:       localAPIAction("restun"),

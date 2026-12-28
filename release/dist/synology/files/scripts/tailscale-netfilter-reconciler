@@ -13,29 +13,22 @@ TAILSCALE_BIN="${TAILSCALE_RECONCILER_TAILSCALE_BIN:-${SYNOPKG_PKGDEST:-${PKG_RO
 SOCKET_FILE="${TAILSCALE_RECONCILER_SOCKET_FILE:-${PKGVAR}/tailscaled.sock}"
 RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-/run/tailscale-synology}"
 
-IPTABLES_BIN="${TAILSCALE_RECONCILER_IPTABLES_BIN:-}"
-IP6TABLES_BIN="${TAILSCALE_RECONCILER_IP6TABLES_BIN:-}"
-
 PID_FILE="${TAILSCALE_RECONCILER_PID_FILE:-${RUNTIME_DIR}/reconciler.pid}"
-PENDING_FILE="${TAILSCALE_RECONCILER_PENDING_FILE:-${RUNTIME_DIR}/repair.pending}"
 LOGGER_BIN="${TAILSCALE_RECONCILER_LOGGER_BIN:-/usr/bin/logger}"
 LOGGER_TAG="tailscale-netfilter-reconciler"
 
 BOOT_PHASE_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_SECONDS:-120}"
 BOOT_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL:-2}"
 STEADY_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_STEADY_INTERVAL:-30}"
-REPAIR_COOLDOWN_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_REPAIR_COOLDOWN:-5}"
-VERIFY_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_VERIFY_SECONDS:-2}"
 
 TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
 TEST_MAX_ITERATIONS="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS:-0}"
 TEST_NO_SLEEP="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP:-0}"
 
 STOP_REQUESTED=0
-SLEEP_PID=""
+CHILD_PID=""
 LAST_STATE=""
 LAST_PHASE=""
-LAST_REPAIR_EPOCH=0
 
 
 log_message() {
@@ -124,16 +117,6 @@ validate_configuration() {
         "${STEADY_INTERVAL_SECONDS}" ||
         return 1
 
-    require_positive_integer \
-        REPAIR_COOLDOWN_SECONDS \
-        "${REPAIR_COOLDOWN_SECONDS}" ||
-        return 1
-
-    require_positive_integer \
-        VERIFY_SECONDS \
-        "${VERIFY_SECONDS}" ||
-        return 1
-
     require_nonnegative_integer \
         TEST_MAX_ITERATIONS \
         "${TEST_MAX_ITERATIONS}" ||
@@ -150,15 +133,14 @@ validate_configuration() {
 
 
 handle_stop() {
-    local sleep_pid="${SLEEP_PID}"
-
     STOP_REQUESTED=1
+    stop_child
+}
 
-    if [ -n "${sleep_pid}" ]; then
-        kill -TERM \
-            "${sleep_pid}" \
-            >/dev/null 2>&1 ||
-            true
+
+stop_child() {
+    if [ -n "${CHILD_PID}" ]; then
+        kill -TERM "${CHILD_PID}" >/dev/null 2>&1 || true
     fi
 }
 
@@ -177,359 +159,66 @@ cleanup_pid_file() {
 }
 
 
-sleep_for() {
-    local duration="$1"
-    local sleep_pid
+# Wait for a direct child so a supervisor signal can interrupt an in-flight
+# LocalAPI request as well as an idle sleep.
+run_child() {
     local wait_status=0
 
-    if [ "${TEST_MODE}" = "1" ] &&
-        [ "${TEST_NO_SLEEP}" = "1" ]
-    then
-        return 0
-    fi
-
     if [ "${STOP_REQUESTED}" -ne 0 ]; then
         return 0
     fi
 
-    sleep "${duration}" &
-
-    sleep_pid=$!
-    SLEEP_PID="${sleep_pid}"
+    "$@" &
+    CHILD_PID=$!
 
     if [ "${STOP_REQUESTED}" -ne 0 ]; then
-        kill -TERM \
-            "${sleep_pid}" \
-            >/dev/null 2>&1 ||
-            true
+        stop_child
     fi
 
-    wait "${sleep_pid}" ||
-        wait_status=$?
-
-    SLEEP_PID=""
+    wait "${CHILD_PID}" || wait_status=$?
 
     if [ "${STOP_REQUESTED}" -ne 0 ]; then
-        return 0
+        # The trap interrupted wait; reap the child after signalling it.
+        wait "${CHILD_PID}" 2>/dev/null || true
     fi
 
+    CHILD_PID=""
     return "${wait_status}"
 }
 
 
-tailscale_cli() {
-    "${TAILSCALE_BIN}" \
-        --socket="${SOCKET_FILE}" \
-        "$@"
-}
-
-
-prefs_require_netfilter() {
-    local output
-
-    output="$(
-        tailscale_cli \
-            debug prefs \
-            2>/dev/null
-    )" || return 1
-
-    grep -Eq \
-        '"WantRunning"[[:space:]]*:[[:space:]]*true' \
-        <<<"${output}" ||
-        return 1
-
-    grep -Eq \
-        '"NetfilterMode"[[:space:]]*:[[:space:]]*2' \
-        <<<"${output}" ||
-        return 1
-
-    return 0
-}
-
-
-backend_running() {
-    local output
-
-    output="$(
-        tailscale_cli \
-            status \
-            --json \
-            2>/dev/null
-    )" || return 1
-
-    grep -Eq \
-        '"BackendState"[[:space:]]*:[[:space:]]*"Running"' \
-        <<<"${output}"
-}
-
-
-netfilter_hooks_complete() {
-    local iptables_bin="${IPTABLES_BIN}"
-    local ip6tables_bin="${IP6TABLES_BIN}"
-
-    if [ -z "${iptables_bin}" ]; then
-        iptables_bin="$(
-            command -v iptables 2>/dev/null
-        )" || return 1
-    fi
-
-    "${iptables_bin}" \
-        -t filter \
-        -C INPUT \
-        -j ts-input \
-        >/dev/null 2>&1 ||
-        return 1
-
-    "${iptables_bin}" \
-        -t filter \
-        -C FORWARD \
-        -j ts-forward \
-        >/dev/null 2>&1 ||
-        return 1
-
-    "${iptables_bin}" \
-        -t nat \
-        -C POSTROUTING \
-        -j ts-postrouting \
-        >/dev/null 2>&1 ||
-        return 1
-
-    if [ -z "${ip6tables_bin}" ]; then
-        ip6tables_bin="$(
-            command -v ip6tables 2>/dev/null
-        )" || ip6tables_bin=""
-    fi
-
-    if [ -n "${ip6tables_bin}" ] &&
-        "${ip6tables_bin}" \
-            -t filter \
-            -S \
-            >/dev/null 2>&1
-    then
-        "${ip6tables_bin}" \
-            -t filter \
-            -C INPUT \
-            -j ts-input \
-            >/dev/null 2>&1 ||
-            return 1
-
-        "${ip6tables_bin}" \
-            -t filter \
-            -C FORWARD \
-            -j ts-forward \
-            >/dev/null 2>&1 ||
-            return 1
-    fi
-
-    return 0
-}
-
-
-mark_repair_pending() {
-    local temporary="${PENDING_FILE}.tmp.$$"
-
-    umask 077
-
-    printf '%s\n' \
-        "$$" \
-        >"${temporary}" ||
-        return 1
-
-    mv -f -- \
-        "${temporary}" \
-        "${PENDING_FILE}"
-}
-
-
-clear_repair_pending() {
-    rm -f -- "${PENDING_FILE}"
-}
-
-
-restore_pending_repair() {
-    local output
-    local status
-
-    if ! backend_running; then
-        return 1
-    fi
-
-    log_message NOTICE \
-        "an interrupted netfilter repair is pending; restoring netfilter mode on"
-
-    output="$(
-        tailscale_cli \
-            set \
-            --netfilter-mode=on \
-            2>&1
-    )"
-
-    status=$?
-
-    if [ "${status}" -ne 0 ]; then
-        log_message ERROR \
-            "cannot restore netfilter mode on: ${output}"
-        return 1
-    fi
-
-    clear_repair_pending
-
-    sleep_for "${VERIFY_SECONDS}"
-
-    if netfilter_hooks_complete; then
-        log_message INFO \
-            "interrupted netfilter repair was recovered successfully"
+sleep_for() {
+    if [ "${TEST_MODE}" = "1" ] && [ "${TEST_NO_SLEEP}" = "1" ]; then
         return 0
     fi
 
-    log_message WARNING \
-        "netfilter mode was restored, but required hooks remain incomplete"
-
-    return 1
-}
-
-
-repair_netfilter() {
-    local output
-    local off_status
-    local on_status
-
-    if ! mark_repair_pending; then
-        log_message ERROR \
-            "cannot create repair marker ${PENDING_FILE}"
-        return 1
-    fi
-
-    log_message NOTICE \
-        "rebuilding incomplete Tailscale netfilter state"
-
-    output="$(
-        tailscale_cli \
-            set \
-            --netfilter-mode=off \
-            2>&1
-    )"
-
-    off_status=$?
-
-    if [ "${off_status}" -ne 0 ]; then
-        log_message WARNING \
-            "netfilter disable failed; still attempting to restore mode on: ${output}"
-    else
-        sleep_for 1
-    fi
-
-    output="$(
-        tailscale_cli \
-            set \
-            --netfilter-mode=on \
-            2>&1
-    )"
-
-    on_status=$?
-
-    if [ "${on_status}" -ne 0 ]; then
-        log_message ERROR \
-            "netfilter enable failed; repair marker retained for recovery: ${output}"
-        return 1
-    fi
-
-    clear_repair_pending
-
-    sleep_for "${VERIFY_SECONDS}"
-
-    if netfilter_hooks_complete; then
-        log_message INFO \
-            "Tailscale netfilter repair completed successfully"
-        return 0
-    fi
-
-    log_message WARNING \
-        "Tailscale netfilter hooks remain incomplete after reconstruction"
-
-    return 1
-}
-
-
-set_state() {
-    local new_state="$1"
-    local level="$2"
-    shift 2
-
-    if [ "${LAST_STATE}" != "${new_state}" ]; then
-        log_message "${level}" "$@"
-        LAST_STATE="${new_state}"
-    fi
+    run_child sleep "$1"
 }
 
 
 reconcile_once() {
-    local now
-    local since_last_repair
+    local status=0
 
-    if [ -e "${PENDING_FILE}" ]; then
-        if restore_pending_repair; then
-            LAST_STATE="healthy"
-        else
-            LAST_STATE="repair-pending"
+    run_child "${TAILSCALE_BIN}" \
+        --socket="${SOCKET_FILE}" \
+        debug reconcile-synology-netfilter ||
+        status=$?
+
+    if [ "${STOP_REQUESTED}" -ne 0 ]; then
+        return 0
+    fi
+
+    if [ "${status}" -ne 0 ]; then
+        if [ "${LAST_STATE}" != "failed" ]; then
+            log_message WARNING \
+                "netfilter reconciliation request failed (exit ${status}); will retry"
         fi
-
-        return
-    fi
-
-    # Keep healthy operation cheap. Only consult LocalAPI when one or
-    # more required firewall hooks are actually missing.
-    if netfilter_hooks_complete; then
-        if [ "${LAST_STATE}" = "missing" ] ||
-            [ "${LAST_STATE}" = "repair-failed" ]
-        then
-            log_message INFO \
-                "Tailscale netfilter hooks are complete again"
-        fi
-
-        LAST_STATE="healthy"
-
-        return
-    fi
-
-    if ! backend_running; then
-        set_state \
-            waiting \
-            INFO \
-            "waiting for the Tailscale backend to reach Running state"
-
-        return
-    fi
-
-    if ! prefs_require_netfilter; then
-        set_state \
-            inactive \
-            INFO \
-            "current Tailscale preferences do not require netfilter reconciliation"
-
-        return
-    fi
-
-    set_state \
-        missing \
-        NOTICE \
-        "Tailscale netfilter hooks are incomplete"
-
-    now="$(date +%s)"
-    since_last_repair=$((now - LAST_REPAIR_EPOCH))
-
-    if [ "${LAST_REPAIR_EPOCH}" -ne 0 ] &&
-        [ "${since_last_repair}" -lt "${REPAIR_COOLDOWN_SECONDS}" ]
-    then
-        return
-    fi
-
-    LAST_REPAIR_EPOCH="${now}"
-
-    if repair_netfilter; then
-        LAST_STATE="healthy"
+        LAST_STATE="failed"
     else
-        LAST_STATE="repair-failed"
+        if [ "${LAST_STATE}" = "failed" ]; then
+            log_message INFO "netfilter reconciliation requests are succeeding again"
+        fi
+        LAST_STATE="ready"
     fi
 }
 

@@ -68,6 +68,7 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/persist"
+	"tailscale.com/types/preftype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus"
@@ -85,6 +86,7 @@ import (
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/filter/filtertype"
+	"tailscale.com/wgengine/router"
 	"tailscale.com/wgengine/wgcfg"
 )
 
@@ -374,6 +376,67 @@ func newTestLocalBackendWithSys(t testing.TB, sys *tsd.System) *LocalBackend {
 	}
 	t.Cleanup(lb.Shutdown)
 	return lb
+}
+
+type synologyReconcileRouter struct {
+	router.Router
+	called int
+	err    error
+}
+
+func (r *synologyReconcileRouter) ReconcileSynologyNetfilter(context.Context) error {
+	r.called++
+	return r.err
+}
+
+func TestDebugReconcileSynologyNetfilter(t *testing.T) {
+	routerErr := errors.New("mock reconciliation error")
+	tests := []struct {
+		name          string
+		state         ipn.State
+		wantRunning   bool
+		mode          preftype.NetfilterMode
+		installRouter bool
+		wantErr       error
+	}{
+		{"running", ipn.Running, true, preftype.NetfilterOn, true, routerErr},
+		{"starting", ipn.Starting, true, preftype.NetfilterOn, true, nil},
+		{"stopped", ipn.Stopped, true, preftype.NetfilterOn, true, nil},
+		{"disconnect requested", ipn.Running, false, preftype.NetfilterOn, true, nil},
+		{"off", ipn.Running, true, preftype.NetfilterOff, true, nil},
+		{"nodivert", ipn.Running, true, preftype.NetfilterNoDivert, true, nil},
+		{"no OS router", ipn.Running, true, preftype.NetfilterOn, false, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sys := new(tsd.System)
+			r := &synologyReconcileRouter{Router: router.NewFake(logger.Discard), err: routerErr}
+			if tt.installRouter {
+				sys.Set(r)
+			}
+			prefs := &ipn.Prefs{WantRunning: tt.wantRunning, NetfilterMode: tt.mode}
+			b := &LocalBackend{
+				sys:   sys,
+				logf:  logger.Discard,
+				state: tt.state,
+				pm:    &profileManager{prefs: prefs.Clone().View()},
+			}
+			if err := b.DebugReconcileSynologyNetfilter(t.Context()); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("reconcile error = %v, want %v", err, tt.wantErr)
+			}
+			wantCalls := 0
+			if tt.wantErr != nil {
+				wantCalls = 1
+			}
+			if r.called != wantCalls {
+				t.Fatalf("router reconciled %d times, want %d", r.called, wantCalls)
+			}
+
+			if !b.pm.CurrentPrefs().Equals(prefs.View()) {
+				t.Fatal("reconciling netfilter changed the profile preferences")
+			}
+		})
+	}
 }
 
 func TestPortlistServicesUpdatesHostinfo(t *testing.T) {

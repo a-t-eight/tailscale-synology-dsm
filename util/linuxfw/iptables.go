@@ -87,7 +87,8 @@ func detectIptables() (int, error) {
 // returned. The runner probes for IPv6 support once at initialization time and
 // if not found, no IPv6 rules will be modified for the lifetime of the runner.
 func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
-	ipt4, err := iptables.NewWithProtocol(iptables.ProtocolIPv4)
+	systemDistro := distro.Get()
+	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, systemDistro)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +103,7 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 	case ip6terr != nil:
 		logf("disabling tunneled IPv6 due to missing ip6tables: %v", ip6terr)
 	default:
-		ipt6, err = iptables.NewWithProtocol(iptables.ProtocolIPv6)
+		ipt6, err = newIPTablesForDistro(iptables.ProtocolIPv6, systemDistro)
 		if err != nil {
 			// ip6tables is present but "ip6tables --version" failed,
 			// as the nft flavor does on kernels without nf_tables.
@@ -115,12 +116,42 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
 		}
 	}
-	return &iptablesRunner{
+	runner := &iptablesRunner{
 		ipt4:              ipt4,
 		ipt6:              ipt6,
 		v6Available:       supportsV6,
 		v6NATAvailable:    supportsV6NAT,
-		v6FilterAvailable: supportsV6Filter}, nil
+		v6FilterAvailable: supportsV6Filter,
+	}
+	if systemDistro == distro.Synology {
+		runner.reconcileProbeErr = synologyIPTablesProbeError(ipt4)
+		if runner.reconcileProbeErr == nil && supportsV6Filter {
+			runner.reconcileProbeErr = synologyIPTablesProbeError(ipt6)
+		}
+	}
+	return runner, nil
+}
+
+func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptables.IPTables, error) {
+	if systemDistro == distro.Synology {
+		return iptables.New(iptables.IPFamily(proto), iptables.Timeout(5))
+	}
+	return iptables.NewWithProtocol(proto)
+}
+
+// go-iptables uses a nonblocking lock before iptables 1.4.20 and a timed
+// wait from 1.6.0 onwards. The versions in between always get an unbounded
+// --wait, even if Timeout is set, so they cannot run periodic repairs.
+func synologyIPTablesProbeError(ipt *iptables.IPTables) error {
+	major, minor, patch := ipt.GetIptablesVersion()
+	if major == 1 && (minor == 4 && patch >= 20 || minor == 5) {
+		family := "IPv4"
+		if ipt.Proto() == iptables.ProtocolIPv6 {
+			family = "IPv6"
+		}
+		return fmt.Errorf("%s iptables v%d.%d.%d does not support a bounded xtables lock wait", family, major, minor, patch)
+	}
+	return nil
 }
 
 // checkSupportsV6Filter returns whether the system has a "filter" table in the

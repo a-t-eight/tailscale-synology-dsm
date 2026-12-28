@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/coreos/go-iptables/iptables"
 	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
+	"tailscale.com/version/distro"
 )
 
 // TestNewIPTablesRunnerIP6TablesInitFailure checks that a present but
@@ -51,5 +53,64 @@ func TestNewIPTablesRunnerIP6TablesInitFailure(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "disabling tunneled IPv6 due to ip6tables init failure") {
 		t.Errorf("log missing ip6tables init failure line; got:\n%s", logs.String())
+	}
+}
+
+func TestSynologyIPTablesWait(t *testing.T) {
+	dir := t.TempDir()
+	script := []byte("#!/bin/sh\n" +
+		"if [ \"$1\" = --version ]; then\n" +
+		"    printf 'iptables v%s (legacy)\\n' \"$MOCK_IPTABLES_VERSION\"\n" +
+		"else\n" +
+		"    printf '%s\\n' \"$*\" > \"$MOCK_IPTABLES_ARGS\"\n" +
+		"fi\n")
+	for _, name := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(dir, name), script, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	args := filepath.Join(dir, "args")
+	t.Setenv("MOCK_IPTABLES_ARGS", args)
+
+	for _, tt := range []struct {
+		name     string
+		distro   distro.Distro
+		proto    iptables.Protocol
+		version  string
+		wantWait string
+		probeErr bool
+	}{
+		{"IPv4 DSM", distro.Synology, iptables.ProtocolIPv4, "1.8.10", "--wait 5", false},
+		{"IPv6 DSM", distro.Synology, iptables.ProtocolIPv6, "1.6.0", "--wait 5", false},
+		{"non-DSM", distro.Debian, iptables.ProtocolIPv4, "1.8.10", "--wait", false},
+		{"DSM bare wait", distro.Synology, iptables.ProtocolIPv4, "1.4.20", "", true},
+		{"DSM IPv6 bare wait", distro.Synology, iptables.ProtocolIPv6, "1.5.0", "", true},
+		{"DSM nonblocking lock", distro.Synology, iptables.ProtocolIPv4, "1.4.19", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MOCK_IPTABLES_VERSION", tt.version)
+			ipt, err := newIPTablesForDistro(tt.proto, tt.distro)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probeErr := synologyIPTablesProbeError(ipt)
+			if (probeErr != nil) != tt.probeErr {
+				t.Fatalf("probe availability error = %v, want error %t", probeErr, tt.probeErr)
+			}
+			if tt.wantWait == "" {
+				return
+			}
+			if _, err := ipt.List("filter", "INPUT"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "-t filter -S INPUT " + tt.wantWait; strings.TrimSpace(string(got)) != want {
+				t.Errorf("iptables args = %q, want %q", got, want)
+			}
+		})
 	}
 }

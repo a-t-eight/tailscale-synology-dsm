@@ -4,6 +4,7 @@
 package osrouter
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -28,6 +29,7 @@ import (
 	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/preftype"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/linuxfw"
@@ -622,6 +624,12 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 		t.Fatalf("initial router Set: %v", err)
 	}
 
+	if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := linuxRouter.updateMagicsockPort(41642, "udp6"); err != nil {
+		t.Fatal(err)
+	}
 	nfr := fake.nfr.(*fakeIPTablesRunner)
 
 	// Simulate DSM replacing the filter and NAT tables after tailscaled
@@ -641,6 +649,57 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	// mode was already netfilterOn.
 	if err := rtr.Set(cfg); err != nil {
 		t.Fatalf("self-healing router Set: %v", err)
+	}
+
+	// Losing only the IPv6 NAT jump must also be detected. Fail late in
+	// this repair, after all jumps were restored, to prove that the next
+	// pass retries applying the rules even though the hooks now look fine.
+	nfr.ipt6["nat/POSTROUTING"] = nil
+	nfr.ipt4["mangle/OUTPUT"] = nil
+	ruleErr := errors.New("mock connmark rule failure")
+	nfr.connmarkErr = ruleErr
+	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, ruleErr) {
+		t.Fatalf("repair error = %v, want %v", err, ruleErr)
+	}
+	if complete, err := nfr.HasTailscaleHooks(); err != nil || !complete {
+		t.Fatalf("partial repair should have restored the jumps, got (%t, %v)", complete, err)
+	}
+	if linuxRouter.netfilterMode != netfilterOn {
+		t.Fatalf("in-memory netfilter mode changed to %v", linuxRouter.netfilterMode)
+	}
+
+	// Any failed or cancelled probe must leave the rules untouched, even
+	// when the preceding repair is known to have left incomplete state.
+	nfr.connmarkErr = nil
+	addChainsBefore := nfr.addChainsCalls
+	probeErr := errors.New("mock hook probe failure")
+	nfr.hookProbeErr = probeErr
+	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, probeErr) {
+		t.Fatalf("probe error = %v, want %v", err, probeErr)
+	}
+	nfr.hookProbeErr = nil
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := linuxRouter.ReconcileSynologyNetfilter(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled repair error = %v, want context.Canceled", err)
+	}
+	if nfr.addChainsCalls != addChainsBefore {
+		t.Fatal("failed or cancelled probe triggered firewall changes")
+	}
+
+	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+		t.Fatalf("retrying partial reconstruction: %v", err)
+	}
+	if nfr.addChainsCalls != addChainsBefore+1 || linuxRouter.netfilterRepairPending {
+		t.Fatal("partial reconstruction was not retried and cleared")
+	}
+
+	// Once healthy, polling must be read-only.
+	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+		t.Fatalf("checking healthy netfilter: %v", err)
+	}
+	if nfr.addChainsCalls != addChainsBefore+1 {
+		t.Fatal("healthy netfilter was rebuilt")
 	}
 
 	assertRule := func(
@@ -701,6 +760,21 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 			want:  "-i lo -s 100.101.102.104 -j ACCEPT",
 		},
 		{
+			name:  "IPv4 magicsock port",
+			rules: nfr.ipt4["filter/ts-input"],
+			want:  buildMagicsockPortRule(41641),
+		},
+		{
+			name:  "IPv6 magicsock port",
+			rules: nfr.ipt6["filter/ts-input"],
+			want:  buildMagicsockPortRule(41642),
+		},
+		{
+			name:  "IPv4 CGNAT drop",
+			rules: nfr.ipt4["filter/ts-input"],
+			want:  "! -i tailscale0 -s 100.64.0.0/10 -j DROP",
+		},
+		{
 			name:  "IPv4 subnet marking",
 			rules: nfr.ipt4["filter/ts-forward"],
 			want:  "-i tailscale0 -j MARK --set-mark 0x40000/0xff0000",
@@ -722,6 +796,37 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 			check.want,
 		)
 	}
+	if len(nfr.ipt4["mangle/OUTPUT"]) != 1 {
+		t.Fatalf("expected exactly one restored connmark save rule, got %q", nfr.ipt4["mangle/OUTPUT"])
+	}
+}
+
+func TestReconcileSynologyNetfilterInactiveRouter(t *testing.T) {
+	tests := []struct {
+		name   string
+		distro distro.Distro
+		mode   preftype.NetfilterMode
+		closed bool
+	}{
+		{"off", distro.Synology, netfilterOff, false},
+		{"nodivert", distro.Synology, netfilterNoDivert, false},
+		{"non-Synology", distro.Debian, netfilterOn, false},
+		{"closed", distro.Synology, netfilterOn, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return tt.distro })
+			nfr := &fakeIPTablesRunner{hookProbeErr: errors.New("unexpected probe")}
+			r := &linuxRouter{netfilterMode: tt.mode, nfr: nfr}
+			r.closed.Store(tt.closed)
+			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if nfr.addChainsCalls != 0 || r.netfilterMode != tt.mode {
+				t.Fatal("inactive router state was changed")
+			}
+		})
+	}
 }
 
 type fakeIPTablesRunner struct {
@@ -733,6 +838,9 @@ type fakeIPTablesRunner struct {
 	noV6 bool
 
 	addChainsErr          error // if non-nil, AddChains returns it instead of setting up chains
+	addChainsCalls        int
+	hookProbeErr          error
+	connmarkErr           error
 	addConnmarkSaveCalls  int
 	addExternalCGNATCalls int
 }
@@ -967,6 +1075,7 @@ func (n *fakeIPTablesRunner) DelHooks(logf logger.Logf) error {
 }
 
 func (n *fakeIPTablesRunner) AddChains() error {
+	n.addChainsCalls++
 	if n.addChainsErr != nil {
 		return n.addChainsErr
 	}
@@ -1099,9 +1208,15 @@ func (n *fakeIPTablesRunner) DelMagicsockPortRule(port uint16, network string) e
 
 func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
 	n.addConnmarkSaveCalls++
+	if n.connmarkErr != nil {
+		return n.connmarkErr
+	}
 	// PREROUTING rule: restore mark from conntrack
 	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+		if slices.Contains(ipt["mangle/PREROUTING"], prerouteRule) {
+			continue
+		}
 		if err := insertRule(n, ipt, "mangle/PREROUTING", prerouteRule); err != nil {
 			return err
 		}
@@ -1110,6 +1225,9 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
 	// OUTPUT rule: save mark to conntrack for NEW connections
 	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+		if slices.Contains(ipt["mangle/OUTPUT"], outputRule) {
+			continue
+		}
 		if err := insertRule(n, ipt, "mangle/OUTPUT", outputRule); err != nil {
 			return err
 		}
@@ -1178,6 +1296,9 @@ func (n *fakeIPTablesRunner) HasIPV6NAT() bool    { return true }
 func (n *fakeIPTablesRunner) HasIPV6Filter() bool { return true }
 
 func (n *fakeIPTablesRunner) HasTailscaleHooks() (bool, error) {
+	if n.hookProbeErr != nil {
+		return false, n.hookProbeErr
+	}
 	checks := []iptRule{
 		{
 			chain: "filter/INPUT",

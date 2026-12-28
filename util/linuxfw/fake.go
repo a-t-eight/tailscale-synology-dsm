@@ -91,7 +91,11 @@ func (n *fakeIPTables) Delete(table, chain string, args ...string) error {
 func (n *fakeIPTables) List(table, chain string) ([]string, error) {
 	k := table + "/" + chain
 	if rules, ok := n.n[k]; ok {
-		return rules, nil
+		list := make([]string, 0, len(rules))
+		for _, rule := range rules {
+			list = append(list, "-A "+chain+" "+rule)
+		}
+		return list, nil
 	} else {
 		return nil, fmt.Errorf("unknown table/chain %s", k)
 	}
@@ -138,6 +142,11 @@ func NewFakeIPTablesRunner() NetfilterRunner {
 		v6Available = true
 	}
 
-	iptr := &iptablesRunner{ipt4, ipt6, v6Available, v6Available, v6Available}
-	return iptr
+	return &iptablesRunner{
+		ipt4:              ipt4,
+		ipt6:              ipt6,
+		v6Available:       v6Available,
+		v6NATAvailable:    v6Available,
+		v6FilterAvailable: v6Available,
+	}
 }

@@ -2,25 +2,11 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(
-    cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
-        pwd
-)"
-
-REPO_ROOT="$(
-    cd -- "${SCRIPT_DIR}/../../../.." &&
-        pwd
-)"
-
-RECONCILER="${REPO_ROOT}/release/dist/synology/files/scripts/tailscale-netfilter-reconciler"
-
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RECONCILER="${SCRIPT_DIR}/../files/scripts/tailscale-netfilter-reconciler"
 TEST_ROOT="$(mktemp -d)"
-DEFINITIONS="${TEST_ROOT}/reconciler-definitions.sh"
-RUNNER="${TEST_ROOT}/runner.sh"
-READY_FILE="${TEST_ROOT}/ready"
-
 RUNNER_PID=""
-SLEEP_PID=""
+CHILD_PID=""
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -28,163 +14,91 @@ fail() {
 }
 
 cleanup() {
-    if [ -n "${RUNNER_PID}" ] &&
-        kill -0 "${RUNNER_PID}" >/dev/null 2>&1
-    then
-        kill -KILL "${RUNNER_PID}" >/dev/null 2>&1 ||
-            true
-
-        wait "${RUNNER_PID}" >/dev/null 2>&1 ||
-            true
+    for pid in "${RUNNER_PID}" "${CHILD_PID}"; do
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
+    done
+    if [ -n "${RUNNER_PID}" ]; then
+        wait "${RUNNER_PID}" 2>/dev/null || true
     fi
-
-    if [ -n "${SLEEP_PID}" ] &&
-        kill -0 "${SLEEP_PID}" >/dev/null 2>&1
-    then
-        kill -KILL "${SLEEP_PID}" >/dev/null 2>&1 ||
-            true
-    fi
-
     rm -rf -- "${TEST_ROOT}"
 }
 
 trap cleanup EXIT
 
-grep -Eq \
-    '^[[:space:]]*main[[:space:]]+"\$@"[[:space:]]*$' \
-    "${RECONCILER}" ||
-    fail 'reconciler main invocation was not found'
-
-awk '
-    /^[[:space:]]*main[[:space:]]+"\$@"[[:space:]]*$/ {
-        exit
-    }
-
-    {
-        print
-    }
-' "${RECONCILER}" >"${DEFINITIONS}"
-
-/bin/cat >"${RUNNER}" <<'RUNNER_SH'
+cat >"${TEST_ROOT}/tailscale" <<'MOCK'
 #!/bin/bash
+set -eu
 
-set -euo pipefail
+[ "$#" -eq 3 ]
+[ "$1" = "--socket=${MOCK_ROOT}/tailscaled.sock" ]
+[ "$2" = debug ]
+[ "$3" = reconcile-synology-netfilter ]
+printf '%s\n' "$$" >"${MOCK_ROOT}/request-pid"
+if [ "${MOCK_BLOCK_REQUEST}" = 1 ]; then
+    exec sleep 30
+fi
+MOCK
 
-DEFINITIONS="$1"
-READY_FILE="$2"
+chmod 0755 "${TEST_ROOT}/tailscale"
 
-source "${DEFINITIONS}"
+for block_request in 0 1; do
+    request_pid_file="${TEST_ROOT}/request-pid"
+    pid_file="${TEST_ROOT}/reconciler.pid"
+    rm -f -- "${request_pid_file}"
 
-TEST_MODE=0
-TEST_NO_SLEEP=0
-STOP_REQUESTED=0
-SLEEP_PID=""
+    MOCK_ROOT="${TEST_ROOT}" \
+    MOCK_BLOCK_REQUEST="${block_request}" \
+    TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
+    TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
+    TAILSCALE_RECONCILER_PID_FILE="${pid_file}" \
+    TAILSCALE_RECONCILER_LOGGER_BIN=/bin/true \
+    TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL=30 \
+        bash "${RECONCILER}" &
+    RUNNER_PID=$!
+    printf '%s\n' "${RUNNER_PID}" >"${pid_file}"
 
-trap handle_stop TERM INT
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        children=()
+        read -ra children 2>/dev/null <"/proc/${RUNNER_PID}/task/${RUNNER_PID}/children" || true
+        for pid in "${children[@]}"; do
+            if [ -r "/proc/${pid}/cmdline" ] &&
+                tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null | grep -q '^sleep 30 '; then
+                CHILD_PID="${pid}"
+                break
+            fi
+        done
+        if [ -n "${CHILD_PID}" ]; then
+            break
+        fi
+        sleep 0.1
+    done
 
-printf 'ready\n' >"${READY_FILE}"
-
-sleep_for 30
-RUNNER_SH
-
-chmod 0755 "${RUNNER}"
-
-mkdir -p \
-    "${TEST_ROOT}/pkgvar" \
-    "${TEST_ROOT}/pkgdest/bin"
-
-printf 'TEST: SIGTERM interrupts one long reconciler sleep ... '
-
-SYNOPKG_PKGNAME=Tailscale \
-SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar" \
-SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest" \
-TAILSCALE_RECONCILER_TEST_MODE=0 \
-TAILSCALE_RECONCILER_TEST_NO_SLEEP=0 \
-bash "${RUNNER}" \
-    "${DEFINITIONS}" \
-    "${READY_FILE}" &
-
-RUNNER_PID=$!
-
-for ((attempt = 0; attempt < 50; attempt++)); do
-    [ -e "${READY_FILE}" ] &&
-        break
-
-    sleep 0.1
-done
-
-[ -e "${READY_FILE}" ] ||
-    fail 'test runner did not become ready'
-
-CHILDREN_FILE="/proc/${RUNNER_PID}/task/${RUNNER_PID}/children"
-
-for ((attempt = 0; attempt < 50; attempt++)); do
-    if [ -r "${CHILDREN_FILE}" ]; then
-        SLEEP_PID="$(
-            awk '
-                {
-                    print $1
-                    exit
-                }
-            ' "${CHILDREN_FILE}"
-        )"
+    [ -n "${CHILD_PID}" ] || fail 'worker did not start its long-running child'
+    [ -s "${request_pid_file}" ] || fail 'worker did not invoke the LocalAPI action'
+    request_pid="$(cat "${request_pid_file}")"
+    if [ "${block_request}" = 1 ]; then
+        [ "${request_pid}" = "${CHILD_PID}" ] || fail 'blocked child is not the request'
+    else
+        [ "${request_pid}" != "${CHILD_PID}" ] || fail 'idle child is not the interval sleep'
     fi
 
-    [ -n "${SLEEP_PID}" ] &&
-        break
+    kill -TERM "${RUNNER_PID}"
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        if ! kill -0 "${RUNNER_PID}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
 
-    sleep 0.1
+    ! kill -0 "${RUNNER_PID}" 2>/dev/null || fail 'worker remained live after SIGTERM'
+    wait "${RUNNER_PID}" || fail 'worker exited with an error after SIGTERM'
+    RUNNER_PID=""
+
+    ! kill -0 "${CHILD_PID}" 2>/dev/null || fail 'child remained live after worker exit'
+    CHILD_PID=""
+    [ ! -e "${pid_file}" ] || fail 'worker left its owned PID file'
 done
 
-[ -n "${SLEEP_PID}" ] ||
-    fail 'sleep child was not created'
-
-case "${SLEEP_PID}" in
-*[!0-9]*|'')
-    fail "unexpected child PID value: ${SLEEP_PID}"
-    ;;
-esac
-
-SLEEP_COMMAND="$(
-    tr '\0' ' ' \
-        <"/proc/${SLEEP_PID}/cmdline"
-)"
-
-case "${SLEEP_COMMAND}" in
-*"sleep 30"*)
-    ;;
-*)
-    fail "unexpected sleep child command: ${SLEEP_COMMAND}"
-    ;;
-esac
-
-kill -TERM "${RUNNER_PID}"
-
-EXITED=0
-
-for ((attempt = 0; attempt < 30; attempt++)); do
-    if ! kill -0 "${RUNNER_PID}" >/dev/null 2>&1; then
-        EXITED=1
-        break
-    fi
-
-    sleep 0.1
-done
-
-[ "${EXITED}" -eq 1 ] ||
-    fail 'reconciler did not exit within three seconds of SIGTERM'
-
-if ! wait "${RUNNER_PID}"; then
-    fail 'reconciler runner returned a failure status after SIGTERM'
-fi
-
-RUNNER_PID=""
-
-if kill -0 "${SLEEP_PID}" >/dev/null 2>&1; then
-    fail "sleep child remains after reconciler exit: PID=${SLEEP_PID}"
-fi
-
-SLEEP_PID=""
-
-printf 'PASS\n'
-printf '\nResults: 1 passed, 0 failed\n'
+printf 'PASS: SIGTERM interrupts the worker during idle sleep and a blocked LocalAPI request\n'

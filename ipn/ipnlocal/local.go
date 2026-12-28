@@ -85,6 +85,7 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/persist"
+	"tailscale.com/types/preftype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/checkchange"
 	"tailscale.com/util/clientmetric"
@@ -8445,6 +8446,34 @@ func (b *LocalBackend) DebugRebind() error {
 
 func (b *LocalBackend) DebugReSTUN() error {
 	b.MagicConn().ReSTUN("explicit-debug")
+	return nil
+}
+
+// DebugReconcileSynologyNetfilter restores firewall rules lost during a DSM
+// firewall reload while leaving the current profile's preferences intact.
+func (b *LocalBackend) DebugReconcileSynologyNetfilter(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.shutdownCalled || b.state != ipn.Running {
+		return nil
+	}
+	prefs := b.pm.CurrentPrefs()
+	if !prefs.Valid() || !prefs.WantRunning() || prefs.NetfilterMode() != preftype.NetfilterOn {
+		return nil
+	}
+	r, ok := b.sys.Router.GetOK()
+	if !ok {
+		return nil
+	}
+	// Only the Linux OS router implements this action. It checks for DSM
+	// and serializes the operation with its normal configuration and close.
+	if r, ok := r.(interface{ ReconcileSynologyNetfilter(context.Context) error }); ok {
+		err := r.ReconcileSynologyNetfilter(ctx)
+		if err != nil && ctx.Err() == nil {
+			b.logf("Synology netfilter reconciliation failed: %v", err)
+		}
+		return err
+	}
 	return nil
 }
 

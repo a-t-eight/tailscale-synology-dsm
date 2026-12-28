@@ -6,6 +6,7 @@
 package linuxfw
 
 import (
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -57,6 +58,61 @@ func TestAddAndDeleteChains(t *testing.T) {
 		}
 	}
 
+}
+
+type iptablesListFailure struct {
+	iptablesInterface
+	table, chain string
+	err          error
+}
+
+func (i iptablesListFailure) List(table, chain string) ([]string, error) {
+	if table == i.table && chain == i.chain {
+		return nil, i.err
+	}
+	return i.iptablesInterface.List(table, chain)
+}
+
+func TestHasTailscaleHooks(t *testing.T) {
+	iptr := newFakeIPTablesRunner()
+	if err := iptr.AddChains(); err != nil {
+		t.Fatal(err)
+	}
+	if err := iptr.AddHooks(); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool, wantErr error) {
+		t.Helper()
+		got, err := iptr.HasTailscaleHooks()
+		if got != want || !errors.Is(err, wantErr) {
+			t.Fatalf("HasTailscaleHooks = (%t, %v), want (%t, %v)", got, err, want, wantErr)
+		}
+	}
+	check(true, nil)
+
+	if err := iptr.ipt6.Delete("nat", "POSTROUTING", "-j", "ts-postrouting"); err != nil {
+		t.Fatal(err)
+	}
+	// A conditional jump does not replace the unconditional Tailscale hook.
+	if err := iptr.ipt6.Append("nat", "POSTROUTING", "-o", "eth0", "-j", "ts-postrouting"); err != nil {
+		t.Fatal(err)
+	}
+	check(false, nil)
+
+	if err := iptr.ipt4.Delete("filter", "INPUT", "-j", "ts-input"); err != nil {
+		t.Fatal(err)
+	}
+	ip6 := iptr.ipt6
+	probeErr := errors.New("iptables: failed to initialize nat table")
+	iptr.ipt6 = iptablesListFailure{ip6, "nat", "POSTROUTING", probeErr}
+	check(false, probeErr)
+
+	iptr.ipt6 = ip6
+	iptr.v6NATAvailable = false
+	if err := iptr.ipt4.Insert("filter", "INPUT", 1, "-j", "ts-input"); err != nil {
+		t.Fatal(err)
+	}
+	check(true, nil)
 }
 
 func TestAddAndDeleteHooks(t *testing.T) {
@@ -409,7 +465,17 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
 			}
 		}
 
-		// Test idempotency - calling AddConnmarkSaveRule again should not fail or duplicate
+		// A failed install or firewall reload can leave just some of the
+		// connmark rules. In particular, a restore rule may already exist
+		// while the save rule or another family's restore rule is missing.
+		if err := iptr.ipt6.Delete("mangle", "PREROUTING", preroutingArgs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := iptr.ipt4.Delete("mangle", "OUTPUT", outputArgs...); err != nil {
+			t.Fatal(err)
+		}
+
+		// Test idempotency by restoring only the missing rules.
 		if err := iptr.AddConnmarkSaveRule(); err != nil {
 			t.Fatalf("AddConnmarkSaveRule (second call) failed: %v", err)
 		}
@@ -428,6 +494,13 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
 			}
 			if connmarkCount != 1 {
 				t.Errorf("expected 1 PREROUTING connmark rule, got %d", connmarkCount)
+			}
+			outputRules, err := proto.List("mangle", "OUTPUT")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(outputRules) != 1 || !strings.Contains(outputRules[0], "CONNMARK --save-mark") {
+				t.Errorf("expected 1 OUTPUT connmark rule, got %q", outputRules)
 			}
 		}
 
