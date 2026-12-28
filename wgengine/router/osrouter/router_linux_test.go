@@ -809,16 +809,16 @@ func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
 		reapply  bool
 		postErr  bool
 	}{
-		{name: "periodic after base failure", failRule: "base", nextMode: netfilterOn},
-		{name: "periodic after loopback failure", failRule: "loopback", nextMode: netfilterOn},
-		{name: "periodic after SNAT failure", failRule: "snat", nextMode: netfilterOn},
-		{name: "periodic after stateful failure", failRule: "stateful", nextMode: netfilterOn},
-		{name: "periodic after CGNAT failure", failRule: "cgnat", nextMode: netfilterOn},
-		{name: "periodic after connmark failure", failRule: "connmark", nextMode: netfilterOn},
-		{name: "post-write hook read fails", failRule: "base", nextMode: netfilterOn, postErr: true},
-		{name: "same-mode Set retry", failRule: "base", nextMode: netfilterOn, reapply: true},
-		{name: "explicit off", failRule: "base", nextMode: netfilterOff, reapply: true},
-		{name: "explicit nodivert", failRule: "base", nextMode: netfilterNoDivert, reapply: true},
+		{name: "periodic_after_base_failure", failRule: "base", nextMode: netfilterOn},
+		{name: "periodic_after_loopback_failure", failRule: "loopback", nextMode: netfilterOn},
+		{name: "periodic_after_SNAT_failure", failRule: "snat", nextMode: netfilterOn},
+		{name: "periodic_after_stateful_failure", failRule: "stateful", nextMode: netfilterOn},
+		{name: "periodic_after_CGNAT_failure", failRule: "cgnat", nextMode: netfilterOn},
+		{name: "periodic_after_connmark_failure", failRule: "connmark", nextMode: netfilterOn},
+		{name: "post-write_hook_read_fails", failRule: "base", nextMode: netfilterOn, postErr: true},
+		{name: "same-mode_Set_retry", failRule: "base", nextMode: netfilterOn, reapply: true},
+		{name: "explicit_off", failRule: "base", nextMode: netfilterOff, reapply: true},
+		{name: "explicit_nodivert", failRule: "base", nextMode: netfilterNoDivert, reapply: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
