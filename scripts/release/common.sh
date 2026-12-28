@@ -531,16 +531,16 @@ release_apply_patch_series() (
         printf 'Applying aggregate raw diff: %s\n' "$(basename "$patch_file")"
 
         if [ "$application_mode" = "round-trip" ]; then
-          release_clean_git -C "$target_worktree" apply --check --index "$patch_file" || exit 1
-          release_clean_git -C "$target_worktree" apply --index "$patch_file" || exit 1
+          release_replay_git -C "$target_worktree" apply --check --index "$patch_file" || exit 1
+          release_replay_git -C "$target_worktree" apply --index "$patch_file" || exit 1
         else
-          release_clean_git -C "$target_worktree" apply --check "$patch_file" || exit 1
-          release_clean_git -C "$target_worktree" apply "$patch_file" || exit 1
+          release_replay_git -C "$target_worktree" apply --check "$patch_file" || exit 1
+          release_replay_git -C "$target_worktree" apply "$patch_file" || exit 1
         fi
       done
       ;;
     mail)
-      release_clean_git \
+      release_replay_git \
         -c \
         commit.gpgsign=false \
         -c \
@@ -553,7 +553,7 @@ release_apply_patch_series() (
         "${patch_files[@]}"
       apply_rc=$?
       if [ "$apply_rc" -ne 0 ]; then
-        release_clean_git -C "$target_worktree" am --abort > /dev/null 2>&1 || true
+        release_replay_git -C "$target_worktree" am --abort > /dev/null 2>&1 || true
         exit "$apply_rc"
       fi
       ;;
@@ -619,5 +619,128 @@ try:
         raise ValueError("candidate requires safe Go package patterns")
 except (OSError, KeyError, TypeError, ValueError) as error:
     raise SystemExit(f"FAIL: candidate inputs: {error}") from None
+PY
+}
+
+release_validate_candidate_result() {
+  candidate_result="$1"
+  candidate_control="$2"
+  candidate_tag="$(release_manifest_get "$candidate_result" upstream.tag)" || return 1
+  candidate_revision="$(release_manifest_get "$candidate_result" downstream.revision)" || return 1
+  candidate_input="$candidate_control/release/candidates/$candidate_tag-$candidate_revision.yaml"
+  accepted_input="$candidate_control/release/manifest.yaml"
+
+  release_validate_candidate_input "$candidate_input" "$accepted_input" || return 1
+
+  python3 - "$candidate_result" "$candidate_input" "$accepted_input" << 'PY'
+import json
+import sys
+from pathlib import Path
+
+result, candidate, accepted = [json.loads(Path(path).read_text()) for path in sys.argv[1:]]
+if result.get("status") != "unaccepted":
+    raise SystemExit("FAIL: candidate result must have unaccepted status")
+for field in ("repository", "tag", "commit"):
+    if result["upstream"][field] != candidate["upstream"][field]:
+        raise SystemExit(f"FAIL: candidate result upstream {field} differs from the pinned input")
+if result["branches"] != candidate["branches"]:
+    raise SystemExit("FAIL: candidate result branches differ from the pinned input")
+for field in ("patch_series", "evidence"):
+    if result["paths"][field] != candidate["paths"][field]:
+        raise SystemExit(f"FAIL: candidate result {field} differs from the pinned input")
+if result["validation"]["go_packages"] != candidate["validation"]["go_packages"]:
+    raise SystemExit("FAIL: candidate Go package list differs from the pinned input")
+if result["control"] != accepted["control"]:
+    raise SystemExit("FAIL: candidate control identity differs from the accepted baseline")
+for field, expected in accepted["validation"].items():
+    if field.startswith("ssh_") and result["validation"].get(field) != expected:
+        raise SystemExit(f"FAIL: candidate may not replace the accepted signer trust: {field}")
+validation = result["validation"]
+if (validation["patch_series_format"] != "mail"
+    or validation["accepted_legacy_no_signoff_commits"]
+    or validation["patch_reference_files"]):
+    raise SystemExit("FAIL: candidate requires generated mail patches with no legacy exceptions")
+print("PASS: candidate release identity matches pinned inputs and accepted signer trust.")
+PY
+}
+
+release_validate_candidate_patch_commits() {
+  local manifest="$1" patch_root="$2" source="$3" upstream="$4" head="$5"
+  local expected_commits
+  expected_commits="$(release_clean_git -C "$source" rev-list --reverse "$upstream..$head")" || return 1
+  python3 - "$manifest" "$patch_root" "$expected_commits" << 'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+patch_root = Path(sys.argv[2])
+commits = sys.argv[3].splitlines()
+patch_names = manifest["validation"]["patch_apply_files"]
+series = (patch_root / "series").read_text().splitlines()
+
+if series != patch_names or len(series) != len(commits):
+    raise SystemExit("FAIL: candidate series and source commit counts or order differ")
+
+checksums = []
+for filename, commit in zip(series, commits, strict=True):
+    patch = (patch_root / filename).read_bytes()
+    if patch.split(b"\n", 1)[0] != f"From {commit} Mon Sep 17 00:00:00 2001".encode():
+        raise SystemExit(f"FAIL: patch {filename} does not identify source commit {commit}")
+    checksums.append(f"{hashlib.sha256(patch).hexdigest()}  {filename}")
+
+# A leading ./ is equivalent to the direct filename under the patch directory.
+actual = [(line.replace("  ./", "  ", 1)) for line in (patch_root / "SHA256SUMS").read_text().splitlines()]
+if actual != checksums:
+    raise SystemExit("FAIL: candidate patch checksum manifest differs from signed patch inventory")
+
+print("PASS: candidate patch series and checksums match the ordered source commits.")
+PY
+}
+
+release_replay_git() {
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    release_clean_git \
+    -c core.hooksPath=/dev/null \
+    -c core.autocrlf=false \
+    -c rerere.enabled=false \
+    "$@"
+}
+
+release_validate_candidate_evidence() {
+  python3 - "$1" << 'PY'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+checksum_file = root / "SHA256SUMS"
+files = {}
+for path in root.rglob("*"):
+    if path.is_symlink():
+        raise SystemExit("FAIL: candidate evidence contains a symbolic link")
+    if path.is_file() and path != checksum_file:
+        relative = path.relative_to(root).as_posix()
+        files[relative] = path
+
+entries = {}
+for line in checksum_file.read_text().splitlines():
+    match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(.+)", line)
+    if match is None:
+        raise SystemExit("FAIL: invalid candidate evidence SHA256SUMS entry")
+    digest, relative = match.groups()
+    if relative not in files or relative in entries:
+        raise SystemExit(f"FAIL: unexpected or duplicate candidate evidence path: {relative}")
+    entries[relative] = digest
+
+if entries.keys() != files.keys() or not entries:
+    raise SystemExit("FAIL: SHA256SUMS does not cover the complete candidate evidence tree")
+for relative, digest in entries.items():
+    with files[relative].open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise SystemExit(f"FAIL: candidate evidence checksum differs: {relative}")
+print("PASS: candidate evidence matches SHA256SUMS.")
 PY
 }

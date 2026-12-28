@@ -21,6 +21,7 @@ ROLE="accepted"
 FAST=0
 ROUND_TRIP=0
 FAILURES=0
+TEMP_ROOT=""
 TEMP_WORKTREE=""
 TEMP_ALLOWED_SIGNERS=""
 
@@ -31,24 +32,18 @@ Usage:
     --source-worktree PATH \
     [--control-worktree PATH] \
     [--manifest PATH] \
-    [--role upstream|work|release|accepted] \
+    [--role upstream|work|release|candidate|accepted] \
     [--fast] \
     [--round-trip]
 USAGE
 }
 
 cleanup() {
-  if [ -n "$TEMP_WORKTREE" ] &&
-    [ -e "$TEMP_WORKTREE" ]; then
-    release_clean_git \
-      -C "$SOURCE_WORKTREE" \
-      worktree \
-      remove \
-      --force \
-      "$TEMP_WORKTREE" \
-      > /dev/null \
-      2>&1 ||
-      true
+  local status=$?
+
+  if [ -n "$TEMP_ROOT" ] && ! rm -rf -- "$TEMP_ROOT"; then
+    release_fail "round-trip scratch could not be removed"
+    status=1
   fi
 
   if [ -n "$TEMP_ALLOWED_SIGNERS" ] &&
@@ -56,8 +51,10 @@ cleanup() {
     rm \
       -f \
       -- \
-      "$TEMP_ALLOWED_SIGNERS"
+      "$TEMP_ALLOWED_SIGNERS" || status=1
   fi
+
+  exit "$status"
 }
 
 trap cleanup EXIT
@@ -100,7 +97,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$ROLE" in
-  upstream | work | release | accepted)
+  upstream | work | release | candidate | accepted)
     ;;
   *)
     release_fail "unsupported release role: ${ROLE}"
@@ -114,6 +111,10 @@ if [ -z "$SOURCE_WORKTREE" ]; then
 fi
 
 if [ -z "$MANIFEST" ]; then
+  if [ "$ROLE" = candidate ]; then
+    release_fail "candidate validation requires an explicit --manifest"
+    exit 2
+  fi
   MANIFEST="${CONTROL_WORKTREE}/release/manifest.yaml"
 fi
 
@@ -121,7 +122,29 @@ release_require_worktree "$CONTROL_WORKTREE" || exit 1
 release_require_worktree "$SOURCE_WORKTREE" || exit 1
 release_validate_manifest "$MANIFEST" || exit 1
 
+if [ "$ROLE" = candidate ]; then
+  release_validate_candidate_result "$MANIFEST" "$CONTROL_WORKTREE" || exit 1
+elif [ "$(release_manifest_get "$MANIFEST" status 2> /dev/null || true)" = unaccepted ]; then
+  release_fail "unaccepted candidate must use the candidate role"
+  exit 1
+fi
+
 UPSTREAM_COMMIT="$(release_manifest_get "$MANIFEST" upstream.commit)"
+
+if [ "$ROLE" = candidate ]; then
+  upstream_tag="$(release_manifest_get "$MANIFEST" upstream.tag)"
+  upstream_tag_object="$(release_manifest_get "$MANIFEST" upstream.tag_object 2> /dev/null || true)"
+  pinned_tag="refs/tags/$upstream_tag"
+  if [ "$(release_clean_git -C "$SOURCE_WORKTREE" rev-parse --verify "$pinned_tag^{commit}")" != "$UPSTREAM_COMMIT" ]; then
+    release_fail "candidate upstream tag does not resolve to the pinned commit"
+    exit 1
+  fi
+  if [ -n "$upstream_tag_object" ] &&
+    [ "$(release_clean_git -C "$SOURCE_WORKTREE" rev-parse --verify "$pinned_tag^{tag}")" != "$upstream_tag_object" ]; then
+    release_fail "candidate annotated tag object differs from the release identity"
+    exit 1
+  fi
+fi
 RELEASE_COMMIT="$(release_manifest_get "$MANIFEST" downstream.release_commit)"
 RELEASE_TREE="$(release_manifest_get "$MANIFEST" downstream.release_tree)"
 WORK_BRANCH="$(release_manifest_get "$MANIFEST" branches.work)"
@@ -325,19 +348,18 @@ case "$ROLE" in
       release_pass "upstream role HEAD matches."
     fi
     ;;
-  accepted)
-    if [ "$HEAD_COMMIT" != "$RELEASE_COMMIT" ]; then
-      release_fail "accepted role HEAD differs from the release commit"
+  accepted | candidate)
+    if [ "$HEAD_COMMIT" != "$RELEASE_COMMIT" ] || [ "$HEAD_TREE" != "$RELEASE_TREE" ]; then
+      release_fail "$ROLE role HEAD commit or tree differs from the release identity"
       FAILURES=$((FAILURES + 1))
     else
-      release_pass "accepted role HEAD matches."
+      release_pass "$ROLE role HEAD commit and tree match."
     fi
 
-    if [ "$HEAD_TREE" != "$RELEASE_TREE" ]; then
-      release_fail "accepted role tree differs from the release tree"
+    if [ "$ROLE" = candidate ] && [ -n "$HEAD_BRANCH" ] &&
+      [ "$HEAD_BRANCH" != "$WORK_BRANCH" ] && [ "$HEAD_BRANCH" != "$RELEASE_BRANCH" ]; then
+      release_fail "candidate role branch differs from the pinned candidate branches"
       FAILURES=$((FAILURES + 1))
-    else
-      release_pass "accepted role tree matches."
     fi
     ;;
   work)
@@ -354,6 +376,11 @@ case "$ROLE" in
       FAILURES=$((FAILURES + 1))
     else
       release_pass "release role branch matches."
+    fi
+
+    if [ "$HEAD_COMMIT" != "$RELEASE_COMMIT" ] || [ "$HEAD_TREE" != "$RELEASE_TREE" ]; then
+      release_fail "release role HEAD commit or tree differs from the release identity"
+      FAILURES=$((FAILURES + 1))
     fi
     ;;
 esac
@@ -407,8 +434,7 @@ mapfile -t LEGACY_NO_SIGNOFF_COMMITS < <(
     validation.accepted_legacy_no_signoff_commits
 )
 
-if [ "$ROLE" = "accepted" ] ||
-  [ "$ROLE" = "release" ]; then
+if [ "$ROLE" = accepted ] || [ "$ROLE" = release ] || [ "$ROLE" = candidate ]; then
   signature_failures=0
   signoff_failures=0
   OBSERVED_LEGACY_NO_SIGNOFF=()
@@ -441,6 +467,12 @@ if [ "$ROLE" = "accepted" ] ||
         "$commit"
     )"
 
+    total_signoffs="$(
+      release_clean_git -C "$SOURCE_WORKTREE" show -s --format=%B "$commit" |
+        release_clean_git interpret-trailers --parse |
+        awk 'tolower($0) ~ /^signed-off-by:/ {count++} END {print count+0}'
+    )"
+
     if [ "$signature" != "G" ]; then
       release_fail "downstream commit has signature status ${signature}: ${commit}"
       signature_failures=$((signature_failures + 1))
@@ -464,12 +496,12 @@ if [ "$ROLE" = "accepted" ] ||
       OBSERVED_SSH_PRINCIPALS+=("$signature_principal")
     fi
 
-    if [ "$signoff_count" -eq 1 ]; then
+    if [ "$signoff_count" -eq 1 ] && [ "$total_signoffs" -eq 1 ]; then
       continue
     fi
 
     if [ "$ROLE" = "accepted" ] &&
-      [ "$signoff_count" -eq 0 ] &&
+      [ "$total_signoffs" -eq 0 ] &&
       is_legacy_no_signoff_commit "$commit"; then
       OBSERVED_LEGACY_NO_SIGNOFF+=("$commit")
       release_notice \
@@ -478,7 +510,7 @@ if [ "$ROLE" = "accepted" ] ||
     fi
 
     release_fail \
-      "downstream commit has ${signoff_count} matching sign-offs: ${commit}"
+      "downstream commit has ${signoff_count} matching of ${total_signoffs} total sign-offs: ${commit}"
     signoff_failures=$((signoff_failures + 1))
     FAILURES=$((FAILURES + 1))
   done < <(
@@ -567,7 +599,7 @@ if [ "$ROLE" = "accepted" ] ||
   fi
 
   if [ "$signoff_failures" -eq 0 ] &&
-    [ "$ROLE" = "release" ]; then
+    [ "$ROLE" != "accepted" ]; then
     release_pass "all release commits contain exactly one matching sign-off."
   fi
 else
@@ -666,32 +698,19 @@ fi
 if [ "$ROUND_TRIP" -eq 1 ]; then
   printf '\n=== Patch round-trip ===\n'
 
-  if ! release_validate_patch_inventory \
-    "$MANIFEST" \
-    "$PATCH_ROOT"; then
+  if ! release_validate_patch_inventory "$MANIFEST" "$PATCH_ROOT"; then
     release_fail "patch round-trip inventory differs"
     FAILURES=$((FAILURES + 1))
+  elif [ "$ROLE" = candidate ] &&
+    ! release_validate_candidate_patch_commits "$MANIFEST" "$PATCH_ROOT" "$SOURCE_WORKTREE" "$UPSTREAM_COMMIT" "$HEAD_COMMIT"; then
+    FAILURES=$((FAILURES + 1))
   else
-    TEMP_WORKTREE="$(
-      mktemp \
-        -d \
-        "${TMPDIR:-/tmp}/tailscale-release-round-trip.XXXXXX"
-    )"
+    TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/tailscale-release-round-trip.XXXXXX")" || exit 1
+    TEMP_WORKTREE="$TEMP_ROOT/source"
 
-    rmdir "$TEMP_WORKTREE"
-
-    release_clean_git \
-      -C "$SOURCE_WORKTREE" \
-      worktree \
-      add \
-      --detach \
-      "$TEMP_WORKTREE" \
-      "$UPSTREAM_COMMIT"
-
-    add_rc=$?
-
-    if [ "$add_rc" -ne 0 ]; then
-      release_fail "round-trip worktree creation failed"
+    if ! release_replay_git clone --quiet --shared --no-checkout --template= -- "$SOURCE_WORKTREE" "$TEMP_WORKTREE" ||
+      ! release_replay_git -C "$TEMP_WORKTREE" switch --quiet --detach "$UPSTREAM_COMMIT"; then
+      release_fail "round-trip checkout at the upstream pin failed"
       FAILURES=$((FAILURES + 1))
     elif ! release_check_reference_patches_forward \
       "$TEMP_WORKTREE" \

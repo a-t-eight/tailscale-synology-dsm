@@ -141,6 +141,12 @@ if [ ! -s "$CANDIDATE_ROOT/candidate-SHA256SUMS" ] ||
   exit 1
 fi
 
+# Reserve a fresh staging root. Existing closed or sealed evidence is immutable.
+if ! mkdir -- "$EVIDENCE_ROOT"; then
+  release_fail "evidence root must be a new directory with an existing parent"
+  exit 1
+fi
+
 mkdir -p \
   "$EVIDENCE_ROOT/source-validation" \
   "$EVIDENCE_ROOT/shell-regression" \

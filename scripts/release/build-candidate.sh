@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -u
+set -euo pipefail
 
 SCRIPT_DIR="$(
   cd \
@@ -29,11 +29,13 @@ Usage:
     --source-worktree PATH \
     [--control-worktree PATH] \
     [--manifest PATH] \
-    [--output-root PATH] \
-    [--role release|accepted] \
+    --output-root ABSOLUTE_PATH \
+    [--role release|candidate|accepted] \
     [--confirm-build]
 
-Use --dry-run to validate and print the exact build command without building.
+Use --dry-run to validate the build plan. The output root must be a new
+directory outside the registered worktrees. For a new version, use an explicit
+result manifest from the first build and --role candidate to reproduce it.
 USAGE
 }
 
@@ -78,14 +80,21 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "$ROLE" != "release" ] &&
-  [ "$ROLE" != "accepted" ]; then
-  release_fail "--role must be release or accepted"
+case "$ROLE" in
+  release | candidate | accepted) ;;
+  *)
+    release_fail "--role must be release, candidate or accepted"
+    exit 2
+    ;;
+esac
+
+if [ -z "$SOURCE_WORKTREE" ] || [[ "$OUTPUT_ROOT" != /* ]]; then
+  release_fail "--source-worktree and an absolute --output-root are required"
   exit 2
 fi
 
-if [ -z "$SOURCE_WORKTREE" ]; then
-  release_fail "--source-worktree is required"
+if [ "$ROLE" = candidate ] && [ -z "$MANIFEST" ]; then
+  release_fail "candidate reproduction requires an explicit --manifest"
   exit 2
 fi
 
@@ -106,24 +115,30 @@ fi
 
 PACKAGE_VERSION="$(release_manifest_get "$MANIFEST" package.version)"
 BUILD_RELATIVE="$(release_manifest_get "$MANIFEST" paths.build_entrypoint)"
-OUTPUT_RELATIVE="$(release_manifest_get "$MANIFEST" paths.build_output)"
 INSPECTOR_RELATIVE="$(release_manifest_get "$MANIFEST" paths.spk_inspector)"
 BUILD_ENTRYPOINT="$(release_resolve_path "$SOURCE_WORKTREE" "$BUILD_RELATIVE")"
 SPK_INSPECTOR="$(release_resolve_path "$CONTROL_WORKTREE" "$INSPECTOR_RELATIVE")"
 
-if [ -z "$OUTPUT_ROOT" ]; then
-  OUTPUT_ROOT="$(release_resolve_path "$SOURCE_WORKTREE" "$OUTPUT_RELATIVE")"
-else
-  OUTPUT_ROOT="$(
-    python3 \
-      - "$OUTPUT_ROOT" << 'PY'
-import sys
-from pathlib import Path
-
-print(Path(sys.argv[1]).expanduser().resolve())
-PY
-  )"
+if [ -e "$OUTPUT_ROOT" ] || [ -L "$OUTPUT_ROOT" ]; then
+  release_fail "output root already exists: $OUTPUT_ROOT"
+  exit 1
 fi
+OUTPUT_ROOT="$(realpath -m -- "$OUTPUT_ROOT")"
+if [ ! -d "$(dirname "$OUTPUT_ROOT")" ]; then
+  release_fail "output root parent directory must exist"
+  exit 1
+fi
+for repo in "$SOURCE_WORKTREE" "$CONTROL_WORKTREE"; do
+  registered_worktrees="$(release_clean_git -C "$repo" worktree list --porcelain)"
+  while IFS= read -r line; do
+    [[ "$line" == 'worktree '* ]] || continue
+    registered="${line#worktree }"
+    if [[ "$OUTPUT_ROOT" == "$registered" || "$OUTPUT_ROOT" == "$registered"/* ]]; then
+      release_fail "candidate output must be outside registered worktrees"
+      exit 1
+    fi
+  done <<< "$registered_worktrees"
+done
 
 if [ ! -x "$BUILD_ENTRYPOINT" ]; then
   release_fail "build entrypoint is missing or not executable: ${BUILD_ENTRYPOINT}"
@@ -143,33 +158,16 @@ printf 'Package version:  %s\n' "$PACKAGE_VERSION"
 printf 'Build entrypoint: %s\n' "$BUILD_ENTRYPOINT"
 printf 'Output root:      %s\n' "$OUTPUT_ROOT"
 printf 'Pinned Go:        %s\n' "$SOURCE_WORKTREE/tool/go"
-printf 'Pinned Go version:%s\n' " $(
-  "$SOURCE_WORKTREE/tool/go" \
-    version
-)"
 
+validation=(
+  --control-worktree "$CONTROL_WORKTREE"
+  --source-worktree "$SOURCE_WORKTREE"
+  --manifest "$MANIFEST"
+  --role "$ROLE"
+)
 if [ "$DRY_RUN" -eq 1 ]; then
-  bash \
-    "$CONTROL_WORKTREE/scripts/release/validate-release.sh" \
-    --control-worktree \
-    "$CONTROL_WORKTREE" \
-    --source-worktree \
-    "$SOURCE_WORKTREE" \
-    --manifest \
-    "$MANIFEST" \
-    --role \
-    "$ROLE" \
-    --fast
-
-  validate_rc=$?
-
-  if [ "$validate_rc" -ne 0 ]; then
-    echo "STOP: candidate build plan validation failed."
-    exit "$validate_rc"
-  fi
-
+  bash "$CONTROL_WORKTREE/scripts/release/validate-release.sh" "${validation[@]}" --fast
   release_pass "candidate build plan is valid."
-  release_notice "no build command was executed."
   exit 0
 fi
 
@@ -178,76 +176,63 @@ if [ "$CONFIRM_BUILD" -ne 1 ]; then
   exit 2
 fi
 
-bash \
-  "$CONTROL_WORKTREE/scripts/release/validate-release.sh" \
-  --control-worktree \
-  "$CONTROL_WORKTREE" \
-  --source-worktree \
-  "$SOURCE_WORKTREE" \
-  --manifest \
-  "$MANIFEST" \
-  --role \
-  "$ROLE" \
-  --round-trip
+bash "$CONTROL_WORKTREE/scripts/release/validate-release.sh" "${validation[@]}" --round-trip
 
-validate_rc=$?
-
-if [ "$validate_rc" -ne 0 ]; then
-  echo "STOP: candidate build validation failed."
-  exit "$validate_rc"
+# Reserve an owner-only directory atomically before passing a fresh child path
+# to either build helper, including the immutable r2 helper that clears its
+# supplied output argument.
+mkdir -m 0700 -- "$OUTPUT_ROOT"
+BUILD_ROOT="$OUTPUT_ROOT/.build"
+if [ "$ROLE" = candidate ]; then
+  bash "$BUILD_ENTRYPOINT" "$BUILD_ROOT"
+else
+  TS_VERSION_OVERRIDE="$PACKAGE_VERSION" bash "$BUILD_ENTRYPOINT" "$BUILD_ROOT"
 fi
 
-mkdir -p \
-  "$OUTPUT_ROOT"
+shopt -s nullglob dotglob
+mv -- "$BUILD_ROOT"/* "$OUTPUT_ROOT/"
+rmdir -- "$BUILD_ROOT"
 
-TS_VERSION_OVERRIDE="$PACKAGE_VERSION" \
-  bash \
-  "$BUILD_ENTRYPOINT" \
-  "$OUTPUT_ROOT"
-
-build_rc=$?
-
-printf 'Candidate build status: %s\n' "$build_rc"
-
-if [ "$build_rc" -ne 0 ]; then
-  echo "STOP: candidate build failed."
-  exit "$build_rc"
-fi
-
-mapfile -t spk_files < <(
-  find \
-    "$OUTPUT_ROOT" \
-    -type f \
-    -name '*.spk' \
-    -print |
-    sort
-)
-
-if [ "${#spk_files[@]}" -eq 0 ]; then
-  release_fail "candidate build produced no SPK files"
+printf '\n=== Static candidate SPK inspection ===\n'
+sideload_spks=("$OUTPUT_ROOT/sideload/"*.spk)
+reference_spks=("$OUTPUT_ROOT/package-center-reference/"*.spk)
+if [ "${#sideload_spks[@]}" -ne 1 ] || [ "${#reference_spks[@]}" -ne 1 ]; then
+  release_fail "expected one SPK in each package role directory"
   exit 1
 fi
 
-printf '\n=== Static candidate SPK inspection ===\n'
-
-for spk_file in "${spk_files[@]}"; do
-  bash \
-    "$SPK_INSPECTOR" \
-    --control-worktree \
-    "$CONTROL_WORKTREE" \
-    --manifest \
-    "$MANIFEST" \
-    --spk \
-    "$spk_file"
-
-  inspect_rc=$?
-
-  if [ "$inspect_rc" -ne 0 ]; then
-    release_fail "candidate SPK inspection failed: ${spk_file}"
-    exit "$inspect_rc"
+for spk in "${sideload_spks[0]}" "${reference_spks[0]}"; do
+  if [ ! -f "$spk" ] || [ -L "$spk" ]; then
+    release_fail "SPK is not a regular file: $spk"
+    exit 1
   fi
 done
 
+inspect_args=(--control-worktree "$CONTROL_WORKTREE" --manifest "$MANIFEST")
+bash "$SPK_INSPECTOR" "${inspect_args[@]}" --spk "${sideload_spks[0]}"
+
+if [ "$ROLE" = candidate ]; then
+  bash "$SPK_INSPECTOR" "${inspect_args[@]}" --spk "${reference_spks[0]}" \
+    --artifact-role package-center-reference
+else
+  # Historical accepted manifests bind the sideload directly. The companion
+  # reference is independently pinned in the retained release asset ledger.
+  evidence="$(release_manifest_get "$MANIFEST" paths.evidence)"
+  ledger="$(release_resolve_path "$CONTROL_WORKTREE" "$evidence/release-assets.tsv")"
+  reference_name="$(basename "${reference_spks[0]}")"
+  reference_sha="$(awk -F '\t' -v name="$reference_name" \
+    '$1 == "package-center-reference" && $2 == name {print $3}' "$ledger")"
+  if [[ ! "$reference_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    release_fail "reference filename is absent or ambiguous in the release asset ledger"
+    exit 1
+  fi
+  (
+    cd "$OUTPUT_ROOT/package-center-reference"
+    printf '%s  %s\n' "$reference_sha" "$reference_name" | sha256sum -c -
+  )
+fi
+
+spk_files=("${sideload_spks[0]}" "${reference_spks[0]}")
 CHECKSUM_FILE="${OUTPUT_ROOT}/candidate-SHA256SUMS"
 
 (

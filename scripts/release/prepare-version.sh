@@ -28,6 +28,7 @@ SOURCE_REPO=""
 CANDIDATE_MANIFEST=""
 TARGET_WORKTREE=""
 CONFIRM_CREATE=0
+PLAN_ONLY=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -44,7 +45,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --plan-only)
-      CONFIRM_CREATE=0
+      PLAN_ONLY=1
       ;;
     --confirm-create)
       CONFIRM_CREATE=1
@@ -60,6 +61,11 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$CONFIRM_CREATE" -eq 1 ] && [ "$PLAN_ONLY" -eq 1 ]; then
+  release_fail "--plan-only and --confirm-create are mutually exclusive"
+  exit 2
+fi
 
 if [ -z "$SOURCE_REPO" ] || [ -z "$CANDIDATE_MANIFEST" ] || [[ "$TARGET_WORKTREE" != /* ]]; then
   usage >&2
@@ -117,7 +123,7 @@ for branch in "$WORK_BRANCH" "$RELEASE_BRANCH"; do
   fi
 
   remote_rc=0
-  release_clean_git -C "$SOURCE_REPO" ls-remote --exit-code --branches origin "refs/heads/$branch" > /dev/null ||
+  release_clean_git -C "$SOURCE_REPO" ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null ||
     remote_rc=$?
   case "$remote_rc" in
     2) ;;

@@ -20,6 +20,7 @@ python3 \
   "$MANIFEST" \
   "$VALIDATOR" \
   "$WORKFLOW" << 'PY' || exit 1
+import hashlib
 import json
 import re
 import sys
@@ -46,6 +47,8 @@ expected = {
     "paths.evidence": "tests/releases/v1.98.9-r2",
     "paths.release_record": "docs/releases/v1.98.96-r2/README.md",
     "validation.patch_series_format": "mail",
+    "validation.ssh_allowed_signers_path": ".github/allowed_signers",
+    "validation.ssh_allowed_signers_sha256": "7f6e0b0e70dd002171512380426103ca322c28a30ed2bde5815395f3c7e329c8",
 }
 
 
@@ -65,6 +68,10 @@ for expression, want in expected.items():
 for field, value in manifest["safety"].items():
     if value is not False:
         failures.append(f"safety.{field}: got={value!r} want=False")
+
+signers_file = Path(sys.argv[1]).parent.parent / expected["validation.ssh_allowed_signers_path"]
+if hashlib.sha256(signers_file.read_bytes()).hexdigest() != expected["validation.ssh_allowed_signers_sha256"]:
+    failures.append("accepted r2 signer fixture differs from the pinned SHA-256")
 
 release_commit = expected["downstream.release_commit"]
 release_tree = expected["downstream.release_tree"]
