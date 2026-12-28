@@ -50,8 +50,14 @@ TAILSCALE_BIN="${SYNOPKG_PKGDEST}/bin/tailscale"
 
 NETFILTER_LOCALAPI_ATTEMPTS="${TAILSCALE_SYNOLOGY_LOCALAPI_ATTEMPTS:-30}"
 
-TUN_DEVICE="${TAILSCALE_SYNOLOGY_TUN_DEVICE:-/dev/net/tun}"
-TUN_PROC_MISC="${TAILSCALE_SYNOLOGY_TUN_PROC_MISC:-/proc/misc}"
+TUN_DEVICE="/dev/net/tun"
+TUN_PROC_MISC="/proc/misc"
+
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+    TUN_DEVICE="${TAILSCALE_SYNOLOGY_TUN_DEVICE:-${TUN_DEVICE}}"
+    TUN_PROC_MISC="${TAILSCALE_SYNOLOGY_TUN_PROC_MISC:-${TUN_PROC_MISC}}"
+fi
+
 TUN_WAIT_ATTEMPTS="${TAILSCALE_SYNOLOGY_TUN_WAIT_ATTEMPTS:-10}"
 TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
 
@@ -848,15 +854,23 @@ tun_device_is_ready() {
 tun_directory_path_is_safe() {
     local directory="$1"
 
-    while [ -n "${directory}" ]; do
-        [ ! -L "${directory}" ] || return 1
-        if [ -e "${directory}" ] && [ ! -d "${directory}" ]; then
-            return 1
+    while :; do
+        if [ -e "${directory}" ] || [ -L "${directory}" ]; then
+            if [ ! -d "${directory}" ] || ! secure_root_path "${directory}"; then
+                log_message ERROR \
+                    "unsafe TUN device directory path ${directory}" \
+                    "(expected a root:root directory without group or other write permission)"
+                return 1
+            fi
         fi
 
         case "${directory}" in
-        */*) directory="${directory%/*}" ;;
-        *) break ;;
+        /) break ;;
+        */*)
+            directory="${directory%/*}"
+            directory="${directory:-/}"
+            ;;
+        *) directory="$(pwd -P)" || return 1 ;;
         esac
     done
 
@@ -916,11 +930,7 @@ ensure_tun_created() {
     esac
 
     while [ "${attempt}" -le "${TUN_WAIT_ATTEMPTS}" ]; do
-        if ! tun_directory_path_is_safe "${tun_directory}"; then
-            log_message ERROR \
-                "unsafe TUN device directory path ${tun_directory}"
-            return 1
-        fi
+        tun_directory_path_is_safe "${tun_directory}" || return 1
 
         if tun_device_is_ready; then
             return 0
@@ -947,11 +957,7 @@ ensure_tun_created() {
                 return 1
             fi
 
-            if ! tun_directory_path_is_safe "${tun_directory}"; then
-                log_message ERROR \
-                    "unsafe TUN device directory path ${tun_directory}"
-                return 1
-            fi
+            tun_directory_path_is_safe "${tun_directory}" || return 1
 
             # Create with mode 0666 directly. Leave any existing node alone.
             (
@@ -959,6 +965,7 @@ ensure_tun_created() {
                 mknod "${TUN_DEVICE}" c 10 200
             ) >/dev/null 2>&1 || true
 
+            tun_directory_path_is_safe "${tun_directory}" || return 1
             if tun_device_is_ready; then
                 log_message INFO \
                     "kernel TUN device is ready at ${TUN_DEVICE}"
