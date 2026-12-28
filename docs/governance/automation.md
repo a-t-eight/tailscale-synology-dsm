@@ -51,20 +51,26 @@ validated offline by `tests/governance/automation-contract.sh`.
 
 ## Branch protection and merge policy
 
-`synology/main` requires the `repository-governance` check. Downstream release
-branches are covered by two deliberately layered rulesets:
+`synology/main` requires the `repository-governance` check. Its signed
+protected integration procedure covers a single reviewed direct child of the
+control branch. [Control branch integration](../runbooks/signed-protected-integration.md)
 
-- a structural ruleset requires signed commits, linear history, pull requests,
-  and the `synology-product` check, with an owner-only break-glass bypass for
-  the repository's exact signed fast-forward integration procedure;
-- a product-validation ruleset independently requires `synology-product` and
-  has no bypass actors.
+Existing and future `release/*-synology` branches use separate rulesets:
 
-For ordinary pull-request integration, the structural ruleset permits squash
-or rebase and rejects merge commits. The repository's protected-integration
-procedure is separate: it may use the explicit owner bypass only after binding
-the exact reviewed signed commit, required checks, changed paths, and expected
-base. The no-bypass product rule remains effective.
+- Workflow ruleset `21299880` requires a pull request and the
+  `synology-product` check. The approval minimum is zero. The sole maintainer,
+  `a-t-eight` (GitHub user ID `169643290`), has a named `User` bypass entry
+  with mode `always` on this ruleset.
+- Mandatory ruleset `21244761` requires verified commit signatures and linear
+  history, and blocks deletion and non-fast-forward updates. Its bypass list is
+  empty.
+
+The owner personally reviews and records the exact signed source, evidence, and
+passing checks before authorizing an exact fast-forward. Use the hosted source
+PR and resolve its review threads. Record any workflow-rule exception separately
+from the owner review and the validation results. Failed or missing required
+validation blocks promotion for everyone, including the owner and automation.
+[Source release integration](../runbooks/source-release-integration.md)
 
 Required job names are protection interfaces. A workflow or job rename must be
 coordinated with its ruleset and verified from an emitted check run before the

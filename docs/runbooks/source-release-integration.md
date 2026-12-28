@@ -46,38 +46,65 @@ bash tests/governance/rehearse-source-integration.sh \
   /path/to/candidate-source tests/releases/RELEASE_ID/release-identity.yaml
 ```
 
-## Future owner decision
+## Owner-authorized source release integration
 
-1. Obtain authorization for the exact repository, release ref, upstream base
-   and reviewed head. Inspect the effective branch protection and all applicable
-   GitHub rulesets, including inherited policies and configured check sources.
-   Require a permitted writer with no applicable bypass for the change. If
-   the current actor or applicable policy is uncertain, stop.
-2. Start the release PR with the release ref at the exact pinned upstream
-   commit and the head on the published, reviewed candidate work branch.
-   Confirm both refs, the exact ordered signed commit stack, latest approvals
-   for the current head, required review resolution and every applicable rule.
-   Stop if the base is missing, ahead, behind or otherwise differs.
-3. Record the current PR head, test merge result and mergeability. Require
-   successful `synology-product` checks from the configured source for the exact
-   work-branch push and associated PR run. Check the current test merge SHA and
-   its result alongside the current PR head. GitHub evaluates a status it has on
-   the test merge commit, and otherwise evaluates the head. Confirm all required
-   checks, workflows and reviews at the revisions GitHub is evaluating. A check
-   for a prior head, a different PR, or a workflow-dispatch run cannot satisfy
-   this evidence requirement.
+Use this procedure for a separately authorized hosted operation on a
+`release/*-synology` branch. The rehearsal command above operates only on
+temporary local refs.
+
+1. Verify the effective rules and the owner's authority for the exact ref. The designated
+   sole owner is `a-t-eight` (GitHub user ID `169643290`). Confirm that the
+   owner is listed as `User` with bypass mode `always` for workflow ruleset
+   `21299880`, covering the PR and `synology-product` check. Verify that
+   ruleset `21244761` requires verified signatures and linear history, blocks
+   deletion and non-fast-forward updates, and has an empty bypass list.
+   Check any other applicable protection, including a closed-branch freeze.
+   Stop if the effective rules or intended actor differ.
+2. Establish the release PR from the correct base. Before creating the release
+   branch, verify that the reviewed work branch is already hosted at the
+   exact signed candidate tip and that its history reaches the pinned upstream
+   commit. GitHub checks newly reachable commits for signatures when a ruleset
+   applies to branch creation. For v1.106.7, the upstream base
+   `d2641f8fb86254fe12d145ff57e6846603ef0257` is unsigned and is outside the
+   history of the upstream mirror `main`. Verify its reachability through the
+   hosted work branch before seeding the release ref. Seed the release ref at
+   the pinned upstream commit, or verify that an existing target is exactly at
+   that base. Open the source PR from the exact work tip to that release ref.
+   The approved offline tag verification establishes the pinned upstream
+   provenance. Verify the downstream commit signatures separately.
+   [Upstream tag evidence](../../release/upstream/v1.106.7/README.md)
+   · [GitHub signature rules at branch creation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-signed-commits)
+3. Obtain the owner's recorded review of that PR. The configured minimum is
+   zero GitHub approving reviews. The owner records a personal authorization
+   tied to the PR, exact base, reviewed head and tree, ordered signed commits,
+   sealed evidence checksum, and exact required check results. Resolve review
+   threads and any requests for changes. GitHub authors cannot approve their
+   own PRs. Keep the owner's record separate from GitHub approving reviews.
+   [GitHub approving reviews](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/approving-a-pull-request-with-required-reviews)
+4. Verify successful `synology-product` checks from the configured source for
+   the exact work-branch push and associated PR run. Record the PR head,
+   mergeability and current test merge SHA. GitHub evaluates a status on the
+   test merge commit when present and otherwise evaluates the head. Verify all
+   required checks at the revisions GitHub evaluates. Failed, missing, stale
+   or misattributed results block promotion, including results supplied only by
+   a workflow dispatch.
    [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
-4. Re-read the base, head, test merge result, checks and reviews immediately
-   before a separately authorized, non-forced expected-old fast-forward to the
-   exact reviewed head. Apply every active rule through the ordinary protected
-   PR workflow. If GitHub rejects the update, an applicable rule cannot be
-   satisfied, or the inputs move, stop and preserve the PR and signed commits
-   for owner review. Cancel the attempt without rewriting the source history.
-5. Read back the hosted release ref, commit signatures and exact terminal PR
-   state. Record the rule suite for the actor, ref, old SHA and new SHA, with
-   passing evaluations for every applicable rule source and no bypass. Preserve
-   the PR, check and rule suite identifiers in the release evidence. If any
-   result differs or is missing, stop before further release actions.
+5. Re-read the base, head, applicable rules, current test merge, checks and
+   review disposition immediately before the owner's separately authorized,
+   non-forced expected-old fast-forward. Preserve the exact reviewed signed
+   tip, including every commit ID. If using the workflow exception, the owner
+   records its scope and reason for this update under ruleset `21299880`.
+   Passing validation remains a release requirement and the mandatory
+   ruleset continues to apply.
+   Automation may prepare evidence and rehearse the operation. The owner makes
+   the decision and performs any authorized live exception. Stop if a check
+   fails or disappears, the inputs move, or GitHub rejects the update.
+6. Read back the exact release ref, signatures and terminal PR state. Archive
+   the rule suite for the actor, ref, old SHA and new SHA with the PR and
+   check-run IDs. Require passing evaluations for the mandatory ruleset and
+   any other mandatory protections. Record the ordinary pass or the documented
+   owner bypass of workflow ruleset `21299880` only. Missing, mismatched or
+   bypassed mandatory results block further release actions.
    [GitHub rule suite API](https://docs.github.com/en/rest/repos/rule-suites)
 
 Historical [release PR #8](https://github.com/a-t-eight/tailscale-synology-dsm/pull/8)

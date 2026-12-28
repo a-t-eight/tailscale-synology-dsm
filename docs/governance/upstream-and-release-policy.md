@@ -65,16 +65,22 @@ before acceptance.
 
 ## Exact signed integration
 
-GitHub documents local PR merge handling under required status checks. Its hosted squash and rebase methods create new commit IDs. The fork's PR #8 preserved an exact 58-commit stack under the rules in effect at that time. Community reports and the Sequoia fast-forward integration practice show why preserving commit identity can matter. The current overlapping rules and zero-bypass requirement need fresh repository evidence. [GitHub status-check troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) · [GitHub merge methods](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github) · [Fork PR #8](https://github.com/a-t-eight/tailscale-synology-dsm/pull/8) · [Community discussion](https://github.com/orgs/community/discussions/4618) · [Sequoia fast-forward practice](https://github.com/sequoia-pgp/fast-forward)
+GitHub documents local PR merge handling under required status checks. Its hosted squash and rebase methods create new commit IDs. The fork's PR #8 preserved an exact 58-commit stack under the rules in effect at that time. Community reports and the Sequoia fast-forward integration practice show why preserving commit identity can matter. Each new integration requires evidence from the effective rulesets at the time of the update. [GitHub status-check troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) · [GitHub merge methods](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github) · [Fork PR #8](https://github.com/a-t-eight/tailscale-synology-dsm/pull/8) · [Community discussion](https://github.com/orgs/community/discussions/4618) · [Sequoia fast-forward practice](https://github.com/sequoia-pgp/fast-forward)
 
 **Local rehearsal verified.** The rehearsal checks the sealed candidate
 identity and evidence, exact source ancestry, original signatures and
 patch replay. It moves a scratch ref with the expected old SHA, reads
-back the exact signed head and rejects a stale retry. A live update requires
-an independently reviewed hosted source PR, a permitted actor without
-applicable bypass, passing exact-commit hosted checks, and proof from the
-applicable rule suites. The candidate branches remain local, so these
-production integration requirements remain open.
+back the exact signed head and rejects a stale retry.
+
+The owner may personally authorize the exact signed fast-forward after reviewing
+the hosted source PR, source identities, sealed evidence and passing checks.
+The workflow ruleset `21299880` covers the PR and CI exception available to
+`a-t-eight` (GitHub user ID `169643290`). The mandatory signature, linear
+history, deletion and fast-forward protections in ruleset `21244761` have an
+empty bypass list. Record the owner's decision and the hosted rule-suite
+outcome. Keep required validation current and passing even when the owner uses
+the workflow exception. The candidate branches remain local, so the hosted PR,
+checks and integration have yet to run.
 [Source integration runbook](../runbooks/source-release-integration.md)
 · [GitHub rule-suite evidence](https://docs.github.com/en/rest/repos/rule-suites)
 · [SLSA source requirements](https://slsa.dev/spec/v1.2/source-requirements)

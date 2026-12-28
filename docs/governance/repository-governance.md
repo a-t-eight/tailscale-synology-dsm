@@ -149,11 +149,11 @@ repository variable immediately after the bootstrap commit is integrated.
 
 ## Signed protected integration
 
-GitHub merge, squash and rebase execution are not accepted as the integration
-primitive when reviewed commit identity must be preserved. A repository-owned
-entrypoint performs the protected ref update only after the pull request,
-reviewed signed commit, changed-path allowlist, immutable review evidence,
-discussions and required checks are exact.
+The signed control-branch integration entrypoint advances `synology/main`
+to one reviewed signed direct child. It verifies the pull request, commit,
+changed-path allowlist, immutable review evidence, discussions and required
+checks before updating the protected ref.
+[Multi-commit source release integration](../runbooks/source-release-integration.md)
 
 The update must:
 
@@ -167,8 +167,8 @@ The update must:
 - run repository and accepted-release validation before exact temporary-state
   cleanup.
 
-The bypass required by the ruleset is an explicit governed authority, not a
-replacement for pull-request review or validation.
+An authorized exception for this control-branch update still requires
+pull-request review and passing validation.
 
 <!-- END SIGNED PROTECTED INTEGRATION -->
 
