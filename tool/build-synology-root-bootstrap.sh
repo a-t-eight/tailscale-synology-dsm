@@ -3,8 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PACKAGE_VERSION="1.106.7"
-SIDELOAD_VERSION="${PACKAGE_VERSION}-700106007"
-PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106007"
+SIDELOAD_VERSION="${PACKAGE_VERSION}-700106164"
+PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106164"
 
 if [[ "$#" -ne 1 || "$1" != /* ]]; then
     printf 'Usage: %s /absolute/path/to/new-output-directory\n' "$0" >&2

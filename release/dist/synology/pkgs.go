@@ -95,9 +95,10 @@ func (t *target) dsmVersionString() string {
 }
 
 func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
-	synoVersion := synologyPackageBuildNumber(
-		b.Version.Synology[t.dsmVersionInt()],
-	)
+	synoVersion, err := synologyPackageBuildNumber(b.Version, t.dsmVersionInt(), synologyPackageRevision)
+	if err != nil {
+		return nil, err
+	}
 	filename := fmt.Sprintf("tailscale-%s-%s-%d-dsm%s.spk", t.filenameArch, b.Version.Short, synoVersion, t.dsmVersionString())
 	out := filepath.Join(b.Out, filename)
 	if t.packageCenter {
@@ -120,7 +121,6 @@ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
 	}
 
 	var rootPayloadManifest []byte
-	var err error
 	if t.dsmMajorVersion == 7 {
 		rootPayloadManifest, err = buildRootPayloadManifest(inner.path, t.dsmMajorVersion, privFile)
 		if err != nil {
@@ -137,7 +137,7 @@ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
 	defer tw.Close()
 
 	entries := []tarEntry{
-		memFile("INFO", t.mkInfo(b, inner.uncompressedSz), 0644),
+		memFile("INFO", t.mkInfo(b, inner.uncompressedSz, synoVersion), 0644),
 		static("PACKAGE_ICON.PNG", "PACKAGE_ICON.PNG", 0644),
 		static("PACKAGE_ICON_256.PNG", "PACKAGE_ICON_256.PNG", 0644),
 		static("Tailscale.sc", "Tailscale.sc", 0644),
@@ -297,10 +297,7 @@ func buildRootPayloadManifest(innerPath string, dsmVersion int, packagePrivilege
 	return manifest.Bytes(), nil
 }
 
-func (t *target) mkInfo(b *dist.Build, uncompressedSz int64) []byte {
-	synoVersion := synologyPackageBuildNumber(
-		b.Version.Synology[t.dsmVersionInt()],
-	)
+func (t *target) mkInfo(b *dist.Build, uncompressedSz, synoVersion int64) []byte {
 	var ret bytes.Buffer
 	f := func(k, v string) {
 		fmt.Fprintf(&ret, "%s=%q\n", k, v)

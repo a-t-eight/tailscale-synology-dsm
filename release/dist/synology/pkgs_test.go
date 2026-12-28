@@ -361,6 +361,9 @@ func containsString(values []string, want string) bool {
 
 func testBuild() *dist.Build {
 	return &dist.Build{Version: mkversion.VersionInfo{
+		Major: 1,
+		Minor: 106,
+		Patch: 7,
 		Short: "1.106.7",
 		Synology: map[int]int64{
 			60: 600106007,
@@ -370,22 +373,14 @@ func testBuild() *dist.Build {
 	}}
 }
 
-func TestSynologyPackageRevision(t *testing.T) {
-	if synologyPackageRevision != 1 {
-		t.Fatalf("revision=%d, want 1", synologyPackageRevision)
+func testPackageInfo(t *testing.T, target target) string {
+	t.Helper()
+	build := testBuild()
+	version, err := synologyPackageBuildNumber(build.Version, target.dsmVersionInt(), synologyPackageRevision)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for base, want := range map[int64]int64{
-		600106007: 600106007,
-		700106007: 700106007,
-		720106007: 720106007,
-	} {
-		if got := synologyPackageBuildNumber(base); got != want {
-			t.Fatalf("build(%d)=%d, want %d", base, got, want)
-		}
-		if want <= base/10_000_000*10_000_000+98_098 {
-			t.Fatalf("v1.106.7 build %d did not advance past v1.98.9-r3", want)
-		}
-	}
+	return string(target.mkInfo(build, 0, version))
 }
 
 func TestDSM7Info(t *testing.T) {
@@ -394,12 +389,12 @@ func TestDSM7Info(t *testing.T) {
 		target target
 		want   string
 	}{
-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106007"`},
-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106007"`},
+		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106164"`},
+		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106164"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info := string(tt.target.mkInfo(testBuild(), 0))
+			info := testPackageInfo(t, tt.target)
 			for _, want := range []string{tt.want, `os_min_ver="7.3-86009"`} {
 				if !strings.Contains(info, want+"\n") {
 					t.Fatalf("INFO missing %q:\n%s", want, info)
@@ -421,12 +416,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
 		{
 			"sideload",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
-			"tailscale-x86_64-1.106.7-700106007-dsm7.spk",
+			"tailscale-x86_64-1.106.7-700106164-dsm7.spk",
 		},
 		{
 			"package-center",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
-			"tailscale-x86_64-1.106.7-720106007-dsm7-2.spk",
+			"tailscale-x86_64-1.106.7-720106164-dsm7-2.spk",
 		},
 	}
 	previousLogOutput := log.Writer()
@@ -475,12 +470,12 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
 			target:      target{dsmMajorVersion: 7, packageCenter: true},
 			wantMin:     `os_min_ver="7.0-40000"`,
 			wantMax:     `os_max_ver="7.2-60000"`,
-			wantVersion: `version="1.106.7-700106007"`,
+			wantVersion: `version="1.106.7-700106164"`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info := string(tt.target.mkInfo(testBuild(), 0))
+			info := testPackageInfo(t, tt.target)
 			for prefix, want := range map[string]string{
 				"os_min_ver=": tt.wantMin,
 				"os_max_ver=": tt.wantMax,
