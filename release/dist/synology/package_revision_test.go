@@ -12,15 +12,23 @@ import (
 )
 
 func TestSynologyPackageRevision(t *testing.T) {
-	if synologyPackageRevision != 2 {
-		t.Fatalf("revision=%d, want 2", synologyPackageRevision)
+	if synologyPackageRevision != 3 {
+		t.Fatalf("revision=%d, want 3", synologyPackageRevision)
 	}
 	version := testBuild().Version
-	for dsm, want := range map[int]int64{60: 600106007, 70: 700106164, 72: 720106164} {
+	for dsm, want := range map[int]int64{70: 700106165, 72: 720106165} {
 		got, err := synologyPackageBuildNumber(version, dsm, synologyPackageRevision)
 		if err != nil || got != want {
 			t.Errorf("DSM track %d build=(%d, %v), want (%d, nil)", dsm, got, err, want)
 		}
+	}
+}
+
+func TestDSM6StockBuildNumber(t *testing.T) {
+	const want = 600106007
+	got, err := synologyPackageBuildNumber(testBuild().Version, 60, synologyPackageRevision)
+	if err != nil || got != want {
+		t.Errorf("DSM track 60 build=(%d, %v), want (%d, nil)", got, err, want)
 	}
 }
 

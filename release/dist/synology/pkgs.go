@@ -63,7 +63,17 @@ func (t *target) String() string {
 	return fmt.Sprintf("synology/dsm%s/%s", t.dsmVersionString(), t.filenameArch)
 }
 
+func (t *target) validateDSMTrack() error {
+	if t.dsmMajorVersion == 7 && (t.dsmMinorVersion == 2 || t.dsmMinorVersion == 0 && !t.packageCenter) {
+		return nil
+	}
+	return fmt.Errorf("unsupported Synology package target %s (Package Center: %t)", t, t.packageCenter)
+}
+
 func (t *target) Build(b *dist.Build) ([]string, error) {
+	if err := t.validateDSMTrack(); err != nil {
+		return nil, err
+	}
 	inner, err := getSynologyBuilds(b).buildInnerPackage(b, t.dsmMajorVersion, t.goenv)
 	if err != nil {
 		return nil, err
@@ -95,6 +105,9 @@ func (t *target) dsmVersionString() string {
 }
 
 func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
+	if err := t.validateDSMTrack(); err != nil {
+		return nil, err
+	}
 	synoVersion, err := synologyPackageBuildNumber(b.Version, t.dsmVersionInt(), synologyPackageRevision)
 	if err != nil {
 		return nil, err
@@ -313,31 +326,9 @@ func (t *target) mkInfo(b *dist.Build, uncompressedSz, synoVersion int64) []byte
 	f("dsmuidir", "ui")
 	f("dsmappname", "SYNO.SDS.Tailscale")
 	f("startstop_restart_services", "nginx")
-	switch t.dsmMajorVersion {
-	case 6:
-		f("os_min_ver", "6.0.1-7445")
-		f("os_max_ver", "7.0-40000")
-	case 7:
-		if t.packageCenter {
-			switch t.dsmMinorVersion {
-			case 0:
-				f("os_min_ver", "7.0-40000")
-				f("os_max_ver", "7.2-60000")
-			case 2:
-				// This custom package depends on the DSM 7.3 netfilter
-				// module package and root-runtime integration.
-				f("os_min_ver", "7.3-86009")
-			default:
-				panic(fmt.Sprintf("unsupported DSM major.minor version %s", t.dsmVersionString()))
-			}
-		} else {
-			// This custom package depends on the DSM 7.3 netfilter
-			// module package and root-runtime integration.
-			f("os_min_ver", "7.3-86009")
-		}
-	default:
-		panic(fmt.Sprintf("unsupported DSM major version %d", t.dsmMajorVersion))
-	}
+	// The supported tracks require the DSM 7.3 netfilter module package
+	// and root-runtime integration.
+	f("os_min_ver", "7.3-86009")
 	f("extractsize", fmt.Sprintf("%v", uncompressedSz>>10)) // in KiB
 	return ret.Bytes()
 }

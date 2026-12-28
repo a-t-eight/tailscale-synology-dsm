@@ -31,22 +31,17 @@ var v7SoftModels = []string{
 
 func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 	var ret []dist.Target
-	for _, dsmVersion := range []struct {
-		major int
-		minor int
-	}{
-		// DSM6
-		{major: 6},
-		// DSM7
-		{major: 7},
-		// DSM7.2
-		{major: 7, minor: 2},
-	} {
+	// This fork requires DSM 7.3. Retain the DSM 7 sideload track and
+	// the DSM 7.2 track, which also supplies the Package Center reference.
+	for _, dsmMinorVersion := range []int{0, 2} {
+		if forPackageCenter && dsmMinorVersion == 0 {
+			continue
+		}
 		ret = append(ret,
 			&target{
 				filenameArch:    "x86_64",
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "amd64",
@@ -56,8 +51,8 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 			},
 			&target{
 				filenameArch:    "i686",
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "386",
@@ -67,8 +62,8 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 			},
 			&target{
 				filenameArch:    "armv8",
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "arm64",
@@ -83,8 +78,8 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 		for _, v5Arch := range v5Models {
 			ret = append(ret, &target{
 				filenameArch:    v5Arch,
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "arm",
@@ -97,8 +92,8 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 		for _, v7Arch := range v7Models {
 			ret = append(ret, &target{
 				filenameArch:    v7Arch,
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "arm",
@@ -111,8 +106,8 @@ func Targets(forPackageCenter bool, signer dist.Signer) []dist.Target {
 		for _, v7SoftArch := range v7SoftModels {
 			ret = append(ret, &target{
 				filenameArch:    v7SoftArch,
-				dsmMajorVersion: dsmVersion.major,
-				dsmMinorVersion: dsmVersion.minor,
+				dsmMajorVersion: 7,
+				dsmMinorVersion: dsmMinorVersion,
 				goenv: map[string]string{
 					"GOOS":   "linux",
 					"GOARCH": "arm",

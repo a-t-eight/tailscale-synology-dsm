@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -389,8 +390,9 @@ func TestDSM7Info(t *testing.T) {
 		target target
 		want   string
 	}{
-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106164"`},
-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106164"`},
+		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106165"`},
+		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106165"`},
+		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106165"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -416,12 +418,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
 		{
 			"sideload",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
-			"tailscale-x86_64-1.106.7-700106164-dsm7.spk",
+			"tailscale-x86_64-1.106.7-700106165-dsm7.spk",
 		},
 		{
 			"package-center",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
-			"tailscale-x86_64-1.106.7-720106164-dsm7-2.spk",
+			"tailscale-x86_64-1.106.7-720106165-dsm7-2.spk",
 		},
 	}
 	previousLogOutput := log.Writer()
@@ -450,52 +452,59 @@ func TestDSM7SPKFilenames(t *testing.T) {
 	}
 }
 
-func TestLegacyDSMInfoRanges(t *testing.T) {
-	tests := []struct {
-		name        string
-		target      target
-		wantMin     string
-		wantMax     string
-		wantVersion string
+func TestSynologyTargets(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		packageCenter bool
+		wantX8664     []string
 	}{
-		{
-			name:        "dsm6-package-center",
-			target:      target{dsmMajorVersion: 6, packageCenter: true},
-			wantMin:     `os_min_ver="6.0.1-7445"`,
-			wantMax:     `os_max_ver="7.0-40000"`,
-			wantVersion: `version="1.106.7-600106007"`,
-		},
-		{
-			name:        "dsm7-package-center",
-			target:      target{dsmMajorVersion: 7, packageCenter: true},
-			wantMin:     `os_min_ver="7.0-40000"`,
-			wantMax:     `os_max_ver="7.2-60000"`,
-			wantVersion: `version="1.106.7-700106164"`,
-		},
-	}
-	for _, tt := range tests {
+		{"sideload", false, []string{"synology/dsm7/x86_64", "synology/dsm7-2/x86_64"}},
+		{"package-center", true, []string{"synology/dsm7-2/x86_64"}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			info := testPackageInfo(t, tt.target)
-			for prefix, want := range map[string]string{
-				"os_min_ver=": tt.wantMin,
-				"os_max_ver=": tt.wantMax,
-				"version=":    tt.wantVersion,
-			} {
-				var matches []string
-				for _, line := range strings.Split(info, "\n") {
-					if strings.HasPrefix(line, prefix) {
-						matches = append(matches, line)
-					}
+			var x8664Targets []string
+			for _, entry := range Targets(tt.packageCenter, nil) {
+				target := entry.(*target)
+				if err := target.validateDSMTrack(); err != nil {
+					t.Error(err)
 				}
-				if len(matches) != 1 || matches[0] != want {
-					t.Fatalf("INFO %s entries=%q, want [%q]:\n%s", prefix, matches, want, info)
+				if target.packageCenter != tt.packageCenter {
+					t.Errorf("%s: Package Center = %t, want %t", target, target.packageCenter, tt.packageCenter)
 				}
+				if target.filenameArch == "x86_64" {
+					x8664Targets = append(x8664Targets, target.String())
+				}
+			}
+			if !slices.Equal(x8664Targets, tt.wantX8664) {
+				t.Errorf("x86_64 targets = %q, want %q", x8664Targets, tt.wantX8664)
 			}
 		})
 	}
 }
 
-func TestR2PKGDeps(t *testing.T) {
+func TestUnsupportedDSMTargetsRejectBuild(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		target target
+	}{
+		{"dsm6-sideload", target{filenameArch: "x86_64", dsmMajorVersion: 6}},
+		{"dsm6-package-center", target{filenameArch: "x86_64", dsmMajorVersion: 6, packageCenter: true}},
+		{"dsm7-package-center", target{filenameArch: "x86_64", dsmMajorVersion: 7, packageCenter: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The target must be rejected before either build path uses its inputs.
+			const want = "unsupported Synology package target"
+			if _, err := tt.target.Build(nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Build error=%v, want %q", err, want)
+			}
+			if _, err := tt.target.buildSPK(nil, nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("buildSPK error=%v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestDSM7PKGDeps(t *testing.T) {
 	got, err := files.ReadFile("files/PKG_DEPS")
 	if err != nil {
 		t.Fatal(err)
