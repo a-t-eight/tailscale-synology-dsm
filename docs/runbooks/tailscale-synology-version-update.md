@@ -3,10 +3,9 @@
 ## Purpose
 
 This runbook adapts the downstream Synology patch stack to one explicitly
-selected Tailscale release. It starts from `release/manifest.yaml` and finishes
-at the existing release-closeout process.
-
-It does not select the latest release automatically.
+selected Tailscale release. Start from an explicit candidate input under
+`release/candidates/`. Use `release/manifest.yaml` to identify the accepted
+baseline. Promote the candidate only after acceptance closeout.
 
 ## Safety boundary
 
@@ -21,114 +20,105 @@ Automation may inspect, adapt, test and build candidate artefacts. It must not:
 
 ## Phase 1 — select and pin
 
-1. Create a release tracking issue from the repository template.
-2. Select an explicit upstream tag.
-3. Resolve and verify its full commit SHA.
-4. Update `release/manifest.yaml`.
-5. Assign a new downstream revision.
-6. Set `validation.patch_series_format` to `mail` for the new generated
-   `git format-patch` series.
-7. List the ordered mail patches in `validation.patch_apply_files`.
-8. Empty `validation.patch_reference_files` unless a separately reviewed
-   non-applied reference artefact is intentionally retained.
-9. Empty `validation.accepted_legacy_no_signoff_commits`; historical exceptions
-   do not transfer to a new release.
-10. Choose new work and release branches.
-11. Choose new patch, build-output, evidence and release-record paths.
-12. Review every manifest change before creating a worktree.
+1. Record the task in a durable release issue, pull request or release record.
+2. Fetch the explicit upstream release tag from the declared upstream
+   repository. Verify that its peeled commit matches the full candidate pin.
+3. Record the verified upstream identity, accepted baseline, downstream
+   revision, branches, patch and evidence paths, and Go package list in the
+   candidate input. The current example is
+   [v1.106.7-r1](../../release/candidates/v1.106.7-r1.yaml).
+4. Review the input before creating a source worktree. Preserve
+   `release/manifest.yaml` and all closed records during preparation.
 
-Do not use a floating `latest` reference in committed release metadata.
+## Phase 2 — audit the accepted baseline
 
-## Phase 2 — audit inputs
+Run from the control worktree with the accepted source checked out separately.
 
-Run:
-
-```text
-bash scripts/release/audit-inputs.sh \
-  --source-repo /path/to/persistent-source-worktree
+```bash
+bash scripts/release/audit-inputs.sh --source-repo "$accepted_source"
 ```
-
-The audit must pass before a branch or worktree is created.
 
 ## Phase 3 — prepare the adaptation worktree
 
-Review the plan:
+Set `source_repo`, `candidate_input` and `worktree` to the existing source
+repository, reviewed candidate input and a new absolute sibling worktree path.
+Run on the designated Linux build host. Measure checkout and cache space and
+retain a 5 GiB free-space reserve.
 
-```text
-bash scripts/release/prepare-worktree.sh \
-  --source-repo /path/to/persistent-source-worktree \
-  --role work \
+```bash
+bash scripts/release/prepare-version.sh \
+  --source-repo "$source_repo" \
+  --candidate-manifest "$candidate_input" \
+  --target-worktree "$worktree" \
   --plan-only
 ```
 
-Create the worktree only after verifying every printed value:
+Repeat with `--confirm-create` after checking the exact printed identities.
+The worktree starts at the pinned upstream commit and receives the staged
+source hook and signing configuration. If the worktree was created separately,
+run `scripts/setup-worktree.sh --role work` with its exact paths and
+`--candidate-manifest` before committing.
 
-```text
-bash scripts/release/prepare-worktree.sh \
-  --source-repo /path/to/persistent-source-worktree \
-  --role work \
-  --target-worktree /path/to/worktree \
-  --apply-patches \
-  --confirm-create
-```
+## Phase 4 — adapt the signed source stack
 
-A failed patch application is not a reason to edit generated patches manually.
+1. Review the previous changes before adapting them. Record any omitted
+   historical changes and their rationale. The r3 delta and evidence are
+   retained in the [historical record](../releases/v1.98.96-r3/README.md).
+2. Resolve conflicts in source, preserving logical changes in separate signed
+   and signed-off commits. Run the focused product shell and Go tests using
+   the source worktree and `./tool/go`.
+3. Review `git range-diff` between the accepted downstream range and the
+   candidate range.
+4. Export the signed source commits in order with `git format-patch` from the
+   pinned upstream commit through the exact candidate tip. Retain the patch
+   filenames in `series` and digest each file in `SHA256SUMS` in that order.
+   Regenerate the export after any source correction.
+5. Retain access to the signature-bearing commit objects. Mail patches omit
+   the Git commit signatures. The candidate validator checks original commits
+   individually against the pinned signer trust and replays patches in a
+   disposable checkout with hooks and signing disabled.
 
-## Phase 4 — adapt the signed commit stack
+## Phase 5 — intake and inspect the first build
 
-1. Resolve conflicts in the source commits.
-2. Keep each logical downstream change in a separate commit.
-3. Sign and sign off every downstream commit.
-4. Use `git range-diff` against the previous downstream stack.
-5. Run targeted tests after each logical adaptation.
-6. Regenerate the complete patch series with `git format-patch`.
-7. Replace the canonical patch export only after the source stack is final.
+Use the source revision's `tool/build-synology-root-bootstrap.sh` from the clean
+candidate worktree. Pass a new absolute output directory outside all
+worktrees. Use the repository-pinned Go toolchain and the source helper's
+version and timestamp policy. The resulting sideload and Package Center
+reference each need their own filename, full package version and SHA-256.
 
-The signed commit stack remains authoritative.
+Record the exact source commit and tree, signed patch order, package identities
+and checksums in `tests/releases/<candidate>/release-identity.yaml`. Set
+`status` to `unaccepted` and verify each artifact with
+`scripts/release/inspect-spk.sh --manifest "$candidate_result" --spk "$spk"`
+using its explicit `--artifact-role`. Capture checksums from the first build
+for independent comparison. The stock upstream and downstream display versions
+can match. Use the full package filename, reviewed SHA-256, source commit and
+binary identity to distinguish builds.
 
-## Phase 5 — validate source and patches
+## Phase 6 — validate source and reproduce candidates
 
-Run the full validator:
+Use the full candidate identity manifest as `candidate_result`, with the
+source at its recorded commit and tree.
 
-```text
+```bash
 bash scripts/release/validate-release.sh \
-  --source-worktree /path/to/release-worktree \
-  --role release \
+  --source-worktree "$worktree" \
+  --manifest "$candidate_result" \
+  --role candidate \
   --round-trip
-```
 
-Require:
-
-- exact upstream ancestry;
-- clean release worktree;
-- valid downstream signatures and sign-offs;
-- Synology shell syntax;
-- repository-pinned Go tests;
-- a patch round-trip tree identical to the release source tree.
-
-## Phase 6 — build candidates
-
-Review the build plan:
-
-```text
 bash scripts/release/build-candidate.sh \
-  --source-worktree /path/to/release-worktree \
-  --role release \
+  --source-worktree "$worktree" \
+  --manifest "$candidate_result" \
+  --role candidate \
+  --output-root "$rebuild_output" \
   --dry-run
 ```
 
-Build only after the plan and validation are accepted:
-
-```text
-bash scripts/release/build-candidate.sh \
-  --source-worktree /path/to/release-worktree \
-  --role release \
-  --output-root /path/to/candidate-output \
-  --confirm-build
-```
-
-The command records candidate checksums and build metadata. It does not publish
-or install the package.
+Replace `--dry-run` with `--confirm-build` for the independent build. Use a new
+absolute `rebuild_output` outside all worktrees. The wrapper verifies the exact
+signed source and patch tree, checks both output roles against the captured
+identities, and records build metadata and checksums.
 
 ## Phase 7 — reproducibility and package inspection
 
@@ -158,25 +148,11 @@ A successful build is not DSM acceptance.
 
 ## Phase 9 — collect reviewed evidence
 
-Review the plan:
-
-```text
-bash scripts/release/collect-evidence.sh \
-  --source-worktree /path/to/release-worktree \
-  --candidate-root /path/to/candidate-output \
-  --dry-run
-```
-
-Create the evidence skeleton only after candidate evidence is complete:
-
-```text
-bash scripts/release/collect-evidence.sh \
-  --source-worktree /path/to/release-worktree \
-  --candidate-root /path/to/candidate-output \
-  --confirm-collect
-```
-
-Runtime evidence must be sanitised manually before it enters Git.
+Keep the full source and build receipts, the two package hashes, and the
+reviewed `release-identity.yaml` under the candidate evidence path. Seal the
+sanitised files with a candidate `SHA256SUMS`. Use a fresh staging directory
+when collecting from a reproduction run. Review any DSM evidence before
+including it in the candidate record.
 
 ## Phase 10 — close out, publish, and record publication
 

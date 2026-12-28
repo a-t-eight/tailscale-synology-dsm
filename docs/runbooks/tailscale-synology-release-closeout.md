@@ -553,8 +553,9 @@ post-closeout invariants have passed.
 
 ## Release manifest relationship
 
-Future releases begin with `release/manifest.yaml` and the version-update
-runbook. At closeout, treat the manifest as an input index rather than proof.
+Future releases begin with a candidate input under `release/candidates/` and
+the version-update runbook. At closeout, verify the candidate identity against
+the accepted evidence before updating `release/manifest.yaml`.
 
 Every closeout value must still be verified against the accepted package bytes,
 signed release commit and tree, canonical patches, checksums and retained
@@ -573,3 +574,17 @@ A closed release record is immutable even after `release/manifest.yaml` moves
 to the next release.
 
 <!-- END RELEASE MANIFEST RELATIONSHIP -->
+
+## Freeze future closed release branches
+
+After the approved release-branch pull request is integrated, record the
+effective branch rules for its exact `refs/heads/release/<candidate>-synology`
+ref. An approved future closeout must verify that the complete ref is covered
+by update and deletion restrictions with no routine bypass. Record the exact
+ref, final commit, effective rule identities and verification date alongside
+the immutable tag and evidence. Existing closed-branch protections are
+managed separately.
+
+The control-branch signed integration tool handles a single direct child of
+`synology/main`. Source promotion preserves an ordered signed stack and uses
+the required release-branch pull request and `synology-product` check.

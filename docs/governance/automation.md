@@ -19,7 +19,8 @@ The automation is organised into four lanes:
    manifests, release tooling, shell quality, secret scanning, and governance
    contracts.
 2. **Release operations** validates release-manifest and source coherence and
-   can build an explicitly requested non-production candidate.
+   can reproduce the accepted packages on explicit dispatch. The job emits
+   on every control pull request and selects source checks by changed paths.
 3. **Synology product validation** tests the downstream source changes that
    implement and package the DSM runtime.
 4. **Upstream compatibility validation** retains selected upstream workflows

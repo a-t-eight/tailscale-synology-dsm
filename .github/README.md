@@ -1,4 +1,5 @@
 # GitHub configuration
 
-Remote validation may be added later. Production deployment and DSM reboot
-testing are intentionally not automated.
+See the [automation catalogue](../docs/governance/automation.md) for control
+and source checks. Production deployment and DSM reboot acceptance are
+human-controlled.

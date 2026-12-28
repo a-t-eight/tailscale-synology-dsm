@@ -34,7 +34,7 @@ work/*                                  temporary source adaptation
 | --- | --- | --- |
 | `main` | Fast-forward mirror of upstream Tailscale | Contains no downstream commits or control files |
 | `synology/main` | Default branch containing manifests, patch exports, validation, release evidence indexes, governance, and documentation | Updated through reviewed, signed commits |
-| `release/<version>-synology` | Pinned upstream source with the accepted downstream commit stack applied | Retained without functional changes after release acceptance |
+| `release/<version>-synology` | Pinned upstream source with the reviewed downstream commit stack applied | Future closeouts verify exact-ref update and deletion protection |
 | `work/*` | Source adaptation, validation, or release preparation | Removed after integration and retention checks |
 | Temporary control branches | Documentation, governance, and release-control changes based on `synology/main` | Removed after protected integration |
 | `release/synology-*` | Signed identity for an accepted release commit | Permanent; tags are not moved or reused |
@@ -48,7 +48,19 @@ an upstream source mirror and is not the project landing branch.
 The current operational release is defined by
 [`release/manifest.yaml`](../release/manifest.yaml). The manifest records the
 upstream source, downstream revision, accepted commit and tree, package
-identity, branch and tag names, validation inputs, and evidence locations.
+identity, branch and tag names, validation inputs, and evidence locations. Candidate inputs live
+under `release/candidates/`. Candidate results stay under their own evidence
+path through preparation and review.
+
+For r1 source identity, use the permanent signed tag
+`release/synology-v1.98.96-r1` (commit
+`20c86229955a3d03de01901aee1499cab87c571d`). The legacy
+`release/v1.98.9-synology` branch advanced separately.
+
+[PR #14](https://github.com/a-t-eight/tailscale-synology-dsm/pull/14) retains
+the root-runtime design discussion at `87863ff505451954bb891b0b0218ca3418ea8a16`.
+[PR #15](https://github.com/a-t-eight/tailscale-synology-dsm/pull/15) retains
+the [historical r3 candidate](releases/v1.98.96-r3/README.md).
 
 Release-specific acceptance and publication information is maintained under
 [`docs/releases/`](releases/). The root [README](../README.md) provides a
@@ -92,8 +104,8 @@ Downstream control files are never merged into `main`.
 
 ### Source development
 
-Source development uses a separate worktree based on the upstream commit or
-work branch declared by the manifest. Each logical downstream change is
+Source development uses a separate worktree based on the upstream commit
+and work branch declared by the candidate input. Each logical downstream change is
 recorded as a signed and signed-off commit.
 
 The release patch series is generated from the final commit stack with

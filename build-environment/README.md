@@ -33,8 +33,9 @@ tree:   33f5c5927ae4db54b9d582650ed31cc6a2eb7161
 ```
 
 The earlier r1 identity is retained in its release record and historical
-manifest. A future release must replace the current manifest values with its
-own reviewed identity; it must not silently reuse r2.
+manifest. Candidate inputs under `release/candidates/` plan a new release.
+The exact result manifest under the candidate evidence path pins its first
+build for verification. Update the accepted manifest at acceptance closeout.
 
 ## DSM netfilter-module environment
 

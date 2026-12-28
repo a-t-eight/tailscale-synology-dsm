@@ -12,7 +12,9 @@
 
 ## Release manifest contract
 
-- `release/manifest.yaml` is the canonical operational release identity.
+- `release/manifest.yaml` is the canonical accepted operational release identity.
+- Prepare new versions from an explicit `release/candidates/` input. Record
+  unaccepted build results separately under the candidate evidence path.
 - Never select an upstream version from an implicit `latest` reference.
 - Require an explicit upstream tag and full commit SHA.
 - Derive branch names, build paths, evidence paths and package identity from the
@@ -35,7 +37,7 @@
 - The signed commit stack is authoritative.
 - The manifest declares the canonical patch-series format and exact applied
   patch filenames.
-- The accepted baseline uses `release-tree.patch` as its aggregate raw diff.
+- The historical r1 baseline uses `release-tree.patch` as its aggregate raw diff.
   `maintenance.patch` is a separately validated contained reference subset and
   must not be applied sequentially before or after the aggregate.
 - New release series must be generated as signed-commit mail patches with
@@ -62,6 +64,7 @@
 - Do not rely on a branch-relative `.githooks` path that is absent from source
   branches.
 - Use `scripts/setup-worktree.sh` for worktree-specific configuration.
+  Supply the explicit candidate manifest with the `work` role.
 - Stop when more than one worktree could satisfy a source-environment
   selection.
 

@@ -110,19 +110,21 @@ Rules must preserve the existing guarded exact fast-forward integration model.
 
 ## Manifest-driven release operations
 
-`release/manifest.yaml` is the single operational source for a downstream
-release's upstream identity, downstream revision, package identity, branch
-names, build entrypoint and evidence paths.
+`release/manifest.yaml` is the operational source for the accepted release's
+source, packages and evidence. Release preparation reads explicit inputs
+under `release/candidates/`. The sealed candidate identity and exact package
+hashes are recorded under its evidence path.
 
 Release operations use three branch classes:
 
 - `operations/*` changes control-plane release tooling;
-- `work/<upstream>-synology` adapts the downstream source stack;
-- `release/<upstream>-synology` contains the validated signed source stack.
+- `work/<candidate>-synology` adapts the downstream source stack;
+- `release/<candidate>-synology` contains the validated signed source stack.
 
-The `release-operations` CI check validates manifest and source coherence. It
-does not replace the required `repository-governance` check and is not
-authorised to publish a stable release.
+The `release-operations` CI check runs on every pull request targeting
+`synology/main`. Manifest checks always run. Source checkout, tests and
+patch replay run for applicable release changes. `repository-governance`
+remains the required control-branch check.
 
 Candidate automation may build artefacts only after exact source, patch and
 toolchain validation. Production DSM installation, root bootstrap, firewall

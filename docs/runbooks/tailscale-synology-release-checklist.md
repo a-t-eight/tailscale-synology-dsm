@@ -7,7 +7,7 @@
 - [ ] Upstream commit is a full verified SHA.
 - [ ] Downstream revision is new.
 - [ ] Work and release branch names are unique.
-- [ ] `release/manifest.yaml` passes audit.
+- [ ] Accepted `release/manifest.yaml` passes audit and the separate candidate input is pinned.
 - [ ] New release patch format is `mail`.
 - [ ] Applied patch filenames are explicitly ordered in the manifest.
 - [ ] Reference-only patch list is empty or separately justified.
@@ -48,6 +48,7 @@
 ## Acceptance closeout
 
 - [ ] Permanent release record was reviewed.
+- [ ] Future closed release branch has exact-ref update and deletion protection with no routine bypass.
 - [ ] Release closeout runbook completed.
 - [ ] Acceptance closeout was integrated without changing accepted source or package bytes.
 
@@ -70,7 +71,7 @@
 - [ ] Exact cleanup targets received separate maintainer approval.
 - [ ] Temporary branches and worktrees were cleaned up.
 
-## Signed protected integration
+## Signed control-branch integration
 
 - [ ] Checksum-pinned review evidence authorises the exact base, head, paths and required checks.
 - [ ] Reviewed head is the signed and signed-off direct child of the protected base.
