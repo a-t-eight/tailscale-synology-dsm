@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "release_commit": "73e01ac9e07bd2495521894d915cedc286b0f8e2",
+  "release_tree": "c291723239335bb9501b3d4cffabcbf1559b454c",
+  "source_base": {
+    "candidate": "v1.106.7-r1",
+    "commit": "ed24adec8fda1f8381b26209d8bffc3de54b467a",
+    "tree": "e60b83eb5bac806ccec43d6a3dc9fca2f4289ba0"
+  },
+  "build_count": 2,
+  "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
+  "method": "invoke the signed source entrypoint with one fresh absolute output directory per run",
+  "scope": "same host, same pinned Go toolchain and module sources; fresh Go compilation cache for build B",
+  "recipe": {
+    "working_directory": "clean worktree at release_commit and release_tree",
+    "launcher": [
+      "env",
+      "-i"
+    ],
+    "shared_environment": {
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "TZ": "UTC",
+      "HOME": "$BUILD_ROOT/home",
+      "TMPDIR": "$BUILD_ROOT/tmp",
+      "GOTOOLCHAIN": "local",
+      "GOMAXPROCS": "4",
+      "GOFLAGS": "-p=4",
+      "GOMODCACHE": "$BUILD_ROOT/home/go/pkg/mod",
+      "SOURCE_DATE_EPOCH": "1798455435"
+    },
+    "build_a": {
+      "GOCACHE": "$BUILD_ROOT/home/.cache/go-build",
+      "argv": [
+        "bash",
+        "tool/build-synology-root-bootstrap.sh",
+        "$BUILD_ROOT/build-a"
+      ]
+    },
+    "build_b": {
+      "GOCACHE": "$BUILD_ROOT/gocache-b",
+      "argv": [
+        "bash",
+        "tool/build-synology-root-bootstrap.sh",
+        "$BUILD_ROOT/build-b"
+      ]
+    }
+  },
+  "source_date_epoch_method": "final signed commit committer timestamp",
+  "go_version": "go1.27.4 linux/amd64",
+  "toolchain": {
+    "go_version": "go1.27.4 linux/amd64",
+    "go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+    "official_archive": "https://github.com/tailscale/go/releases/download/build-ee691292343f9e120054d09de48b27f42af2af6c/linux-amd64.tar.gz",
+    "official_archive_sha256": "6bf82cdfc71598d1ef4babe8b37b478a2b2e0c4aff6a18e70b34d7e47860680e",
+    "official_archive_bytes": 60272558,
+    "archive_checksum": "PASS",
+    "cached_inventory_and_file_contents": "PASS",
+    "cached_regular_files": 9609,
+    "cached_symbolic_links": 0
+  },
+  "package_numbering": {
+    "scope": "Synology DSM 7 package tracks",
+    "stock_suffix_first": 0,
+    "stock_suffix_last": 99,
+    "reserved_suffix_first": 100,
+    "reserved_suffix_last": 999,
+    "upstream_patch_first": 0,
+    "upstream_patch_last": 99,
+    "downstream_slots_per_patch": 9,
+    "downstream_revision_first": 1,
+    "downstream_revision_last": 9,
+    "suffix_formula": "100 + (9 * upstream_patch) + (downstream_revision - 1)",
+    "track_prefix_formula": "dsm_track * 10000000 + (upstream_major - 1) * 1000000 + upstream_minor * 1000",
+    "allowed_upstream_major": {
+      "first": 1,
+      "last": 10
+    },
+    "allowed_upstream_minor": {
+      "first": 0,
+      "last": 999,
+      "even": true
+    },
+    "stock_mapping_guard": "requires the upstream build number to equal track prefix plus upstream patch",
+    "upstream_patch": 7,
+    "downstream_revision": 2,
+    "evaluated_suffix": 164,
+    "track_build_numbers": {
+      "sideload": {
+        "stock_or_predecessor": 700106007,
+        "candidate": 700106164
+      },
+      "package_center_reference": {
+        "stock_or_predecessor": 720106007,
+        "candidate": 720106164
+      }
+    },
+    "legacy_dsm6": "stock package numbering",
+    "dsm7_package_center_dsm7_0": "shares track 70; validated in Go package tests; not built for this candidate",
+    "upgrade_ordering": "build numbers increase for the same upstream version and matching role",
+    "dsm_upgrade_and_downgrade_behavior": "pending on hardware"
+  },
+  "sideload": {
+    "filename": "tailscale-x86_64-1.106.7-700106164-dsm7.spk",
+    "sha256": "e0c47cf36678d7bf50996d7930265f265296c90ad2128eac80c9cf33ccf68229",
+    "bytes": 41941504,
+    "build_number": "700106164",
+    "full_version": "1.106.7-700106164",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "6ab3768cac8284815fee95cfc434c9e9840ec4d84ee7300dd6ff126d79d9d6c3",
+    "static_spk_inspection": "PASS",
+    "dependency_metadata": "PASS",
+    "root_payload_manifest": "PASS",
+    "outer_member_count": 19,
+    "inner_member_count": 11,
+    "root_payload_record_count": 16,
+    "lifecycle_shell_script_count": 5
+  },
+  "package_center_reference": {
+    "filename": "tailscale-x86_64-1.106.7-720106164-dsm7-2.spk",
+    "sha256": "05209c0d498f2b7e122ec9870b59dd17c80b8fd1842be23221b5f100a8dc456b",
+    "bytes": 41941504,
+    "build_number": "720106164",
+    "full_version": "1.106.7-720106164",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "6ab3768cac8284815fee95cfc434c9e9840ec4d84ee7300dd6ff126d79d9d6c3",
+    "static_spk_inspection": "PASS",
+    "dependency_metadata": "PASS",
+    "root_payload_manifest": "PASS",
+    "outer_member_count": 19,
+    "inner_member_count": 11,
+    "root_payload_record_count": 16,
+    "lifecycle_shell_script_count": 5
+  },
+  "build_runs": {
+    "build_a": {
+      "sha256_of_external_log": "77ea3e293ba1855927cde41fa9e411f961561738eaaf2d09a82147f8818d7cb1",
+      "source_date_epoch": 1798455435,
+      "binary_versions": {
+        "tailscale": "1.106.7-6-t73e01ac9e",
+        "tailscaled": "1.106.7-6-t73e01ac9e"
+      },
+      "package_sha256": {
+        "sideload": "e0c47cf36678d7bf50996d7930265f265296c90ad2128eac80c9cf33ccf68229",
+        "package_center_reference": "05209c0d498f2b7e122ec9870b59dd17c80b8fd1842be23221b5f100a8dc456b"
+      }
+    },
+    "build_b": {
+      "sha256_of_external_log": "c0c2069ae9263723fcb4b29beb0926c5dbddb56b5fc8a1307386e0d55f74d07c",
+      "source_date_epoch": 1798455435,
+      "binary_versions": {
+        "tailscale": "1.106.7-6-t73e01ac9e",
+        "tailscaled": "1.106.7-6-t73e01ac9e"
+      },
+      "package_sha256": {
+        "sideload": "e0c47cf36678d7bf50996d7930265f265296c90ad2128eac80c9cf33ccf68229",
+        "package_center_reference": "05209c0d498f2b7e122ec9870b59dd17c80b8fd1842be23221b5f100a8dc456b"
+      }
+    }
+  },
+  "package_inventory_and_checksums": "PASS",
+  "source_gate_evidence": "source-validation/summary.json",
+  "package_roles_inner_archive_sha256_match": "6ab3768cac8284815fee95cfc434c9e9840ec4d84ee7300dd6ff126d79d9d6c3",
+  "packaged_binary_source_stamps": "PASS",
+  "minimum_dsm": "7.3-86009",
+  "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+  "signed_source_bundle": {
+    "filename": "tailscale-synology-v1.106.7-r2-signed-source.bundle",
+    "sha256": "c713947e51db9ee011be598f76cd7bba3d0ebd59e0cde3d132b19cf054a8981d",
+    "bytes": 64890,
+    "prerequisite_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "source_ref": "refs/heads/work/v1.106.7-r2-synology",
+    "release_commit": "73e01ac9e07bd2495521894d915cedc286b0f8e2",
+    "release_tree": "c291723239335bb9501b3d4cffabcbf1559b454c",
+    "restore_scope": "standalone shallow repository seeded with the pinned upstream commit",
+    "restored_signature_count": 6,
+    "restore": "PASS",
+    "git_fsck": "PASS"
+  },
+  "verdict": "PASS"
+}

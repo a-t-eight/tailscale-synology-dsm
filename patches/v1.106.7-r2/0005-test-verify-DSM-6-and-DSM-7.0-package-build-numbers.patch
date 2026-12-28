@@ -1,0 +1,51 @@
+From ed24adec8fda1f8381b26209d8bffc3de54b467a Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Mon, 28 Dec 2026 20:48:04 +1100
+Subject: [PATCH 5/6] test: verify DSM 6 and DSM 7.0 package build numbers
+
+Complete the legacy DSM test cases with explicit expected INFO versions and preserve the existing OS range assertions.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ release/dist/synology/pkgs_test.go | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/release/dist/synology/pkgs_test.go b/release/dist/synology/pkgs_test.go
+index 8f04be1a9fcd04eb0da9cfbb00bbaa9ea7e11d74..6d1054318af8aa530644dd8247a13ca18609f7c0 100644
+--- a/release/dist/synology/pkgs_test.go
++++ b/release/dist/synology/pkgs_test.go
+@@ -464,16 +464,18 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
+ 		wantVersion string
+ 	}{
+ 		{
+-			"dsm6-package-center",
+-			target{dsmMajorVersion: 6, packageCenter: true},
+-			`os_min_ver="6.0.1-7445"`,
+-			`os_max_ver="7.0-40000"`,
++			name:        "dsm6-package-center",
++			target:      target{dsmMajorVersion: 6, packageCenter: true},
++			wantMin:     `os_min_ver="6.0.1-7445"`,
++			wantMax:     `os_max_ver="7.0-40000"`,
++			wantVersion: `version="1.106.7-600106007"`,
+ 		},
+ 		{
+-			"dsm7-package-center",
+-			target{dsmMajorVersion: 7, packageCenter: true},
+-			`os_min_ver="7.0-40000"`,
+-			`os_max_ver="7.2-60000"`,
++			name:        "dsm7-package-center",
++			target:      target{dsmMajorVersion: 7, packageCenter: true},
++			wantMin:     `os_min_ver="7.0-40000"`,
++			wantMax:     `os_max_ver="7.2-60000"`,
++			wantVersion: `version="1.106.7-700106007"`,
+ 		},
+ 	}
+ 	for _, tt := range tests {
+@@ -482,6 +484,7 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
+ 			for prefix, want := range map[string]string{
+ 				"os_min_ver=": tt.wantMin,
+ 				"os_max_ver=": tt.wantMax,
++				"version=":    tt.wantVersion,
+ 			} {
+ 				var matches []string
+ 				for _, line := range strings.Split(info, "\n") {

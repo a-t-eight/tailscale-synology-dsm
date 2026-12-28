@@ -1,0 +1,3 @@
+role	filename	sha256	retention
+candidate-sideload	tailscale-x86_64-1.106.7-700106164-dsm7.spk	e0c47cf36678d7bf50996d7930265f265296c90ad2128eac80c9cf33ccf68229	external-build-evidence
+package-center-reference	tailscale-x86_64-1.106.7-720106164-dsm7-2.spk	05209c0d498f2b7e122ec9870b59dd17c80b8fd1842be23221b5f100a8dc456b	external-build-evidence

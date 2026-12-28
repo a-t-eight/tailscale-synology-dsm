@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "upstream_tag": "v1.106.7",
+  "upstream_tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d",
+  "upstream_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+  "upstream_verification": {
+    "scope": "exact annotated tag object only",
+    "annotated_tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d",
+    "peeled_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "upstream_tree": "7bd330d8483b8377290c47d0d68bc25aad60faeb",
+    "ssh_key_fingerprint": "SHA256:4X7QKZpmXLkns4z0XcXcUmifM/jruCmFyJnJIVmdUNo",
+    "local_tag_matches": true,
+    "scoped_ssh_signature": "PASS",
+    "control_verifier_commit": "333511275800c434adef0b7297af9b91a8bce2a5",
+    "control_evidence": "release/upstream/v1.106.7",
+    "receipt_sha256": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
+    "github_verified": false,
+    "github_verification_reason": "unknown_key",
+    "formal_release_signing_authorization": "unconfirmed"
+  },
+  "release_commit": "73e01ac9e07bd2495521894d915cedc286b0f8e2",
+  "release_tree": "c291723239335bb9501b3d4cffabcbf1559b454c",
+  "source_base": {
+    "candidate": "v1.106.7-r1",
+    "commit": "ed24adec8fda1f8381b26209d8bffc3de54b467a",
+    "tree": "e60b83eb5bac806ccec43d6a3dc9fca2f4289ba0"
+  },
+  "downstream_commit_count": 6,
+  "valid_signature_count": 6,
+  "matching_single_signoff_count": 6,
+  "patch_format": "mail",
+  "patch_count": 6,
+  "patch_checksum": "PASS",
+  "patch_round_trip_tree": "c291723239335bb9501b3d4cffabcbf1559b454c",
+  "patch_round_trip": "PASS",
+  "patch_intermediate_tree_match": "PASS",
+  "new_signed_commits": [
+    "73e01ac9e07bd2495521894d915cedc286b0f8e2"
+  ],
+  "predecessor_range_diff_sha256": "993ed8c1ed74ead88c5bb266a7daf2408516b6077e635020e0630d844faf3fb6",
+  "package_numbering": {
+    "scope": "Synology DSM 7 package tracks",
+    "stock_suffix_first": 0,
+    "stock_suffix_last": 99,
+    "reserved_suffix_first": 100,
+    "reserved_suffix_last": 999,
+    "upstream_patch_first": 0,
+    "upstream_patch_last": 99,
+    "downstream_slots_per_patch": 9,
+    "downstream_revision_first": 1,
+    "downstream_revision_last": 9,
+    "suffix_formula": "100 + (9 * upstream_patch) + (downstream_revision - 1)",
+    "track_prefix_formula": "dsm_track * 10000000 + (upstream_major - 1) * 1000000 + upstream_minor * 1000",
+    "allowed_upstream_major": {
+      "first": 1,
+      "last": 10
+    },
+    "allowed_upstream_minor": {
+      "first": 0,
+      "last": 999,
+      "even": true
+    },
+    "stock_mapping_guard": "requires the upstream build number to equal track prefix plus upstream patch",
+    "upstream_patch": 7,
+    "downstream_revision": 2,
+    "evaluated_suffix": 164,
+    "track_build_numbers": {
+      "sideload": {
+        "stock_or_predecessor": 700106007,
+        "candidate": 700106164
+      },
+      "package_center_reference": {
+        "stock_or_predecessor": 720106007,
+        "candidate": 720106164
+      }
+    },
+    "legacy_dsm6": "stock package numbering",
+    "dsm7_package_center_dsm7_0": "shares track 70; validated in Go package tests; not built for this candidate",
+    "upgrade_ordering": "build numbers increase for the same upstream version and matching role",
+    "dsm_upgrade_and_downgrade_behavior": "pending on hardware"
+  },
+  "pinned_go_version": "go1.27.4 linux/amd64",
+  "declared_go_patterns": [
+    "./release/dist",
+    "./release/dist/synology",
+    "./cmd/tailscale/cli",
+    "./cmd/tailscaled",
+    "./ipn/ipnlocal",
+    "./util/linuxfw",
+    "./wgengine/router/..."
+  ],
+  "go_passed_packages": [
+    "tailscale.com/cmd/tailscale/cli",
+    "tailscale.com/cmd/tailscaled",
+    "tailscale.com/ipn/ipnlocal",
+    "tailscale.com/release/dist",
+    "tailscale.com/release/dist/synology",
+    "tailscale.com/util/linuxfw",
+    "tailscale.com/wgengine/router",
+    "tailscale.com/wgengine/router/osrouter"
+  ],
+  "go_tests": "PASS",
+  "shell_syntax": "PASS",
+  "shell_syntax_files": [
+    "tool/build-synology-root-bootstrap.sh",
+    "release/dist/synology/files/scripts/start-stop-status",
+    "release/dist/synology/files/scripts/tailscale-netfilter-reconciler",
+    "release/dist/synology/files/scripts/tailscale-synology-bootstrap",
+    "release/dist/synology/tests/bootstrap-synopkg-path-test.sh",
+    "release/dist/synology/tests/netfilter-preflight-test.sh",
+    "release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh",
+    "release/dist/synology/tests/netfilter-reconciler-test.sh",
+    "release/dist/synology/tests/netfilter-rule-support-test.sh",
+    "release/dist/synology/tests/root-bootstrap-test.sh",
+    "release/dist/synology/tests/start-stop-definitions-test.sh",
+    "release/dist/synology/tests/tun-device-test.sh"
+  ],
+  "shellcheck": "PASS",
+  "shellcheck_version": "0.11.0",
+  "shellcheck_severity": "style",
+  "shell_regression": "PASS",
+  "shell_regression_suites": [
+    "release/dist/synology/tests/bootstrap-synopkg-path-test.sh",
+    "release/dist/synology/tests/netfilter-preflight-test.sh",
+    "release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh",
+    "release/dist/synology/tests/netfilter-reconciler-test.sh",
+    "release/dist/synology/tests/netfilter-rule-support-test.sh",
+    "release/dist/synology/tests/root-bootstrap-test.sh",
+    "release/dist/synology/tests/start-stop-definitions-test.sh",
+    "release/dist/synology/tests/tun-device-test.sh"
+  ],
+  "shell_regression_assertions": 61,
+  "build_input_guards": "PASS",
+  "shell_retry": {
+    "initial_failure": "root-bootstrap lifecycle start deadline assertion",
+    "elapsed_seconds": 6,
+    "asserted_maximum_seconds": 5,
+    "initial_context": "concurrent fresh Go suite",
+    "retry_context": "same shell suite run after the Go suite completed",
+    "retry": "PASS"
+  },
+  "external_receipt_sha256": {
+    "go_tests": "220444bbe40f265b26346ba2cbcd262d02683f2719734bfcde0dbcb4a20d0dbe",
+    "full_source_gate": "88bbcb35a41ec2e174225134f09f49acd95ba78a71bd3e6541bc017d6b38734c",
+    "shell_syntax": "89346ad7619ae7118bc8696391a90a140077e2bc3bc9b622d8294a391df8c994",
+    "shellcheck": "20859bbe7c2f83f1dcf69cdcda67e6531fc7b57e7421aff9b9588bff5677c978",
+    "shell_regression": "ca709dbccbb47cea1701e3fb5d120ff40221c88c9220d1fcdbb0a3db037b5e3f",
+    "shell_regression_initial_timing_failure": "8acb5ca8a7863db2b4ccfdf4b8c82c872ed96950a4c99f32f63f62767783bde8",
+    "build_input_guards": "d2562618abd88e8a2ccfd16f41407711b7f3453f94d7d6148d0527f65839d4ae"
+  },
+  "github_checks": "not run",
+  "dsm_runtime": "pending",
+  "verdict": "PASS"
+}
