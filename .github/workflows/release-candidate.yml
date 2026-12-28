@@ -2,19 +2,12 @@ name: Validate release candidate
 
 on:
   pull_request:
-    paths:
-      - "release/**"
-      - "scripts/release/**"
-      - "scripts/setup-worktree.sh"
-      - "patches/**"
-      - "build-environment/**"
-      - "docs/runbooks/tailscale-synology-*.md"
-      - ".github/allowed_signers"
-      - ".github/workflows/release-candidate.yml"
+    branches:
+      - synology/main
   workflow_dispatch:
     inputs:
       run_candidate_build:
-        description: Build an unpublished candidate after full validation
+        description: Reproduce the accepted release packages after full validation
         required: true
         default: false
         type: boolean
@@ -32,7 +25,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      GH_TOKEN: ${{ github.token }}
       RELEASE_PROTECTED_BASE_WORKTREE: ${{ github.workspace }}/.build-environment/protected-base
       RELEASE_ALLOWED_SIGNERS_SHA256: ${{ vars.RELEASE_ALLOWED_SIGNERS_SHA256 }}
     steps:
@@ -42,7 +34,84 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Validate manifests and select applicable checks
+        id: scope
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          source scripts/release/common.sh
+          accepted=release/manifest.yaml
+          release_validate_manifest "$accepted"
+          : > "$RUNNER_TEMP/release-candidates"
+
+          changed() {
+            if [ -z "$BASE_SHA" ]; then
+              return 0
+            fi
+            local status=0
+            git diff --quiet "$BASE_SHA" HEAD -- "$@" || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) exit "$status" ;;
+            esac
+          }
+
+          validate_accepted=false
+          if changed "$accepted" .github/allowed_signers scripts/release scripts/setup-worktree.sh \
+            .github/workflows/release-candidate.yml build-environment \
+            ':(glob)docs/runbooks/tailscale-synology-*.md' \
+            "$(release_manifest_get "$accepted" paths.patch_series)" \
+            "$(release_manifest_get "$accepted" paths.evidence)"; then
+            validate_accepted=true
+          fi
+
+          shopt -s nullglob
+          for input in release/candidates/*.yaml; do
+            release_validate_candidate_input "$input" "$accepted"
+            evidence="$(release_manifest_get "$input" paths.evidence)"
+            patches="$(release_manifest_get "$input" paths.patch_series)"
+            result="$evidence/release-identity.yaml"
+            if [ -e "$evidence" ] || [ -e "$patches" ]; then
+              release_validate_manifest "$result"
+              release_validate_candidate_result "$result" "$GITHUB_WORKSPACE"
+              release_validate_candidate_evidence "$evidence"
+              if changed "$input" "$evidence" "$patches" scripts/release .github/allowed_signers \
+                .github/workflows/release-candidate.yml; then
+                printf '%s\n' "$result" >> "$RUNNER_TEMP/release-candidates"
+              fi
+            fi
+          done
+
+          for tree in patches/v*-r* tests/releases/v*-r*; do
+            case "$tree" in
+              "$(release_manifest_get "$accepted" paths.patch_series)" | \
+              "$(release_manifest_get "$accepted" paths.evidence)") continue ;;
+            esac
+            identity="${tree##*/}"
+            if [ ! -f "release/candidates/$identity.yaml" ]; then
+              echo "FAIL: $tree has no corresponding candidate input." >&2
+              exit 1
+            fi
+          done
+
+          validate_source="$validate_accepted"
+          if [ -s "$RUNNER_TEMP/release-candidates" ]; then
+            validate_source=true
+          fi
+          {
+            printf 'validate_accepted=%s\n' "$validate_accepted"
+            printf 'validate_source=%s\n' "$validate_source"
+            printf 'release_commit=%s\n' "$(release_manifest_get "$accepted" downstream.release_commit)"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$validate_source" = false ]; then
+            echo 'Manifest checks passed. This change does not require source validation.'
+          fi
+
       - name: Check out protected control base
+        if: steps.scope.outputs.validate_source == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.base.sha || 'synology/main' }}
@@ -50,31 +119,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Read pinned source identity
-        id: manifest
-        shell: bash
-        run: |
-          printf 'release_commit=%s\n' \
-            "$(jq -r '.downstream.release_commit' release/manifest.yaml)" \
-            >>"$GITHUB_OUTPUT"
-
       - name: Check out exact downstream source
+        if: steps.scope.outputs.validate_source == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ steps.manifest.outputs.release_commit }}
+          ref: ${{ steps.scope.outputs.release_commit }}
           path: .build-environment/tailscale-source
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate repository governance
-        shell: bash
-        run: |
-          bash scripts/validate-repository.sh \
-            --source-environment \
-            "$GITHUB_WORKSPACE/.build-environment/tailscale-source" \
-            --bootstrap
-
       - name: Audit release inputs
+        if: steps.scope.outputs.validate_accepted == 'true'
         shell: bash
         run: |
           bash scripts/release/audit-inputs.sh \
@@ -84,6 +139,7 @@ jobs:
             "$GITHUB_WORKSPACE/.build-environment/tailscale-source"
 
       - name: Validate accepted release baseline
+        if: steps.scope.outputs.validate_accepted == 'true'
         shell: bash
         run: |
           bash scripts/release/validate-release.sh \
@@ -95,7 +151,24 @@ jobs:
             accepted \
             --round-trip
 
-      - name: Build non-production candidate
+      - name: Validate changed candidate identities and source
+        if: steps.scope.outputs.validate_source == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/release/common.sh
+          source_repo="$GITHUB_WORKSPACE/.build-environment/tailscale-source"
+          while IFS= read -r result; do
+            commit="$(release_manifest_get "$result" downstream.release_commit)"
+            tag="$(release_manifest_get "$result" upstream.tag)"
+            revision="$(release_manifest_get "$result" downstream.revision)"
+            candidate="$RUNNER_TEMP/tailscale-source-$tag-$revision"
+            git -C "$source_repo" worktree add --detach "$candidate" "$commit"
+            bash scripts/release/validate-release.sh \
+              --source-worktree "$candidate" --manifest "$result" --role candidate --round-trip
+          done < "$RUNNER_TEMP/release-candidates"
+
+      - name: Reproduce accepted release packages
         if: github.event_name == 'workflow_dispatch' && inputs.run_candidate_build
         shell: bash
         run: |
@@ -107,7 +180,7 @@ jobs:
             --role \
             accepted \
             --output-root \
-            "$RUNNER_TEMP/tailscale-candidate" \
+            "$RUNNER_TEMP/tailscale-reproduction" \
             --confirm-build
 
       - name: Summarise candidate checksums
@@ -116,4 +189,4 @@ jobs:
         run: |
           sed -n \
             '1,200p' \
-            "$RUNNER_TEMP/tailscale-candidate/candidate-SHA256SUMS"
+            "$RUNNER_TEMP/tailscale-reproduction/candidate-SHA256SUMS"
