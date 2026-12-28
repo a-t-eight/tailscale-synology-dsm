@@ -1,0 +1,12 @@
+0001-synology-enable-kernel-routing-and-restore-firewall-.patch
+0002-synology-port-DSM-startup-root-bootstrap-and-package.patch
+0003-synology-build-new-candidates-reproducibly-and-verif.patch
+0004-ci-validate-the-pinned-Synology-product-source.patch
+0005-test-verify-DSM-6-and-DSM-7.0-package-build-numbers.patch
+0006-synology-reserve-DSM7-build-numbers-for-downstream-r.patch
+0007-synology-gate-legacy-package-targets-for-r3.patch
+0008-ci-validate-the-Synology-r3-work-branch.patch
+0009-synology-report-DSM-service-health-and-guard-TUN-set.patch
+0010-synology-reconcile-firewall-hooks-through-tailscaled.patch
+0011-synology-require-trusted-TUN-directory-ancestors.patch
+0012-synology-retry-incomplete-netfilter-setup.patch

@@ -66,7 +66,7 @@ directory][fhs] can be package-owned. Avoid adding trusted recovery state
 there, consistent with [ADR 0002](../../adr/0002-privileged-bootstrap-trust-boundary.md).
 
 [Linux TUN][tun] is a character device with major 10 and minor 200
-([`stat`][stat] hex `a:c`). Validate a trusted, non-symlink parent and
+([`stat`][stat] hex `a:c8`). Validate a trusted, non-symlink parent and
 device identity. Create only a missing node after driver readiness. On
 [concurrent creation][mknod], revalidate it. Preserve unexpected paths and
 their permissions. The [stock boot task][stock] runs a [separate command][configure]
@@ -80,9 +80,20 @@ Retest startup and reboot on the target model.
 The r2 builder selects x86_64 DSM 7 sideload and DSM 7.2 Package Center
 reference targets. The broader target list admits DSM 6 without the
 bootstrap payload and a Package Center 7.0 target capped below the
-dependency floor. Restrict generation to the [candidate roles][candidate]
-before writing archives. Verify [INFO][info] on both for `7.3-86009`
-and [PKG_DEPS][deps] for `iptables-netfilter-extensions >= 1.1.0-2`.
+dependency floor. Use the release wrapper with the [candidate input][candidate]
+to produce the two pinned x86_64 artifacts. The generic `cmd/dist` inventory
+retains other DSM 7 architectures. The r3 legacy gate excludes DSM 6 and
+DSM 7.0 Package Center targets. Verify [INFO][info] for `7.3-86009` and
+[PKG_DEPS][deps] for `iptables-netfilter-extensions >= 1.1.0-2` in both SPKs.
+
+A direct `cmd/dist` build of the x86_64 DSM 7.2 sideload target uses build
+`720106165` and the basename `tailscale-x86_64-1.106.7-720106165-dsm7-2.spk`,
+which the Package Center reference also uses. The sideload uses
+`privilege-dsm7` for `conf/privilege`. The Package Center reference uses
+`privilege-dsm7.for-package-center`. Give direct builds a separate output
+directory outside the candidate role outputs. Identify the Package Center
+reference by its sealed role and SHA-256.
+
 [SynoCommunity #4713][modules] concerns other hardware and DSM versions.
 The [companion record](../v1.106.7-r1/README.md#companion-dependency)
 and [support matrix](../../../support-matrix.yaml) bound local claims.

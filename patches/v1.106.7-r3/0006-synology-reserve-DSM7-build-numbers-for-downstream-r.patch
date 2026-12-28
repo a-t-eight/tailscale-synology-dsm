@@ -1,0 +1,365 @@
+From 73e01ac9e07bd2495521894d915cedc286b0f8e2 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Mon, 28 Dec 2026 21:57:15 +1100
+Subject: [PATCH 06/12] synology: reserve DSM7 build numbers for downstream
+ revisions
+
+Use the pinned stock DSM prefix with 100 + 9*patch + revision - 1 for stable DSM7 and DSM7.2 candidates. Verify the upstream numbering before packaging, share the result between INFO and the filename, and keep DSM6 stock numbering.
+
+Exercise all 900 reserved suffixes on each DSM7 track and verify the exact r2 build identities. Run the focused product workflow on the r2 work branch.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .github/workflows/synology-product.yml        |   2 +-
+ release/dist/synology/package_revision.go     |  34 ++++-
+ .../dist/synology/package_revision_test.go    | 128 ++++++++++++++++++
+ release/dist/synology/pkgs.go                 |  15 +-
+ release/dist/synology/pkgs_test.go            |  39 +++---
+ tool/build-synology-root-bootstrap.sh         |   4 +-
+ 6 files changed, 183 insertions(+), 39 deletions(-)
+ create mode 100644 release/dist/synology/package_revision_test.go
+
+diff --git a/.github/workflows/synology-product.yml b/.github/workflows/synology-product.yml
+index e3eb55e6d..d45bf14f7 100644
+--- a/.github/workflows/synology-product.yml
++++ b/.github/workflows/synology-product.yml
+@@ -3,7 +3,7 @@ name: Synology product
+ on:
+   push:
+     branches:
+-      - "work/v1.106.7-r1-synology"
++      - "work/v1.106.7-r2-synology"
+   pull_request:
+     branches:
+       - "release/*-synology"
+diff --git a/release/dist/synology/package_revision.go b/release/dist/synology/package_revision.go
+index 5bc81eb2d..41af1aedc 100644
+--- a/release/dist/synology/package_revision.go
++++ b/release/dist/synology/package_revision.go
+@@ -3,11 +3,35 @@
+ 
+ package synology
+ 
+-const synologyPackageRevision int64 = 1
++import (
++	"fmt"
+ 
+-func synologyPackageBuildNumber(base int64) int64 {
+-	if synologyPackageRevision < 1 {
+-		panic("Synology package revision must be positive")
++	"tailscale.com/version/mkversion"
++)
++
++const synologyPackageRevision = 2
++
++func synologyPackageBuildNumber(v mkversion.VersionInfo, dsmVersion, revision int) (int64, error) {
++	stock := v.Synology[dsmVersion]
++	if dsmVersion == 60 {
++		return stock, nil
++	}
++	if dsmVersion != 70 && dsmVersion != 72 {
++		return 0, fmt.Errorf("unsupported Synology DSM build track %d", dsmVersion)
++	}
++	if v.Major < 1 || v.Major > 10 || v.Minor < 0 || v.Minor > 999 || v.Minor%2 != 0 || v.Patch < 0 || v.Patch > 99 {
++		return 0, fmt.Errorf("unsupported Tailscale version %d.%d.%d for Synology package numbering", v.Major, v.Minor, v.Patch)
++	}
++	if revision < 1 || revision > 9 {
++		return 0, fmt.Errorf("unsupported Synology package revision %d", revision)
++	}
++
++	// Reserve suffixes 000–099 for stock packages and 100–999 for
++	// downstream packages. Check the stock mapping before reusing its prefix.
++	prefix := int64(dsmVersion)*10_000_000 + int64(v.Major-1)*1_000_000 + int64(v.Minor)*1_000
++	expectedStock := prefix + int64(v.Patch)
++	if stock != expectedStock {
++		return 0, fmt.Errorf("Synology DSM track %d stock build number is %d, expected %d", dsmVersion, stock, expectedStock)
+ 	}
+-	return base + synologyPackageRevision - 1
++	return prefix + int64(100+9*v.Patch+revision-1), nil
+ }
+diff --git a/release/dist/synology/package_revision_test.go b/release/dist/synology/package_revision_test.go
+new file mode 100644
+index 000000000..7012b4a68
+--- /dev/null
++++ b/release/dist/synology/package_revision_test.go
+@@ -0,0 +1,128 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package synology
++
++import (
++	"os"
++	"strings"
++	"testing"
++
++	"tailscale.com/version/mkversion"
++)
++
++func TestSynologyPackageRevision(t *testing.T) {
++	if synologyPackageRevision != 2 {
++		t.Fatalf("revision=%d, want 2", synologyPackageRevision)
++	}
++	version := testBuild().Version
++	for dsm, want := range map[int]int64{60: 600106007, 70: 700106164, 72: 720106164} {
++		got, err := synologyPackageBuildNumber(version, dsm, synologyPackageRevision)
++		if err != nil || got != want {
++			t.Errorf("DSM track %d build=(%d, %v), want (%d, nil)", dsm, got, err, want)
++		}
++	}
++}
++
++func TestDSM7RevisionSlots(t *testing.T) {
++	for _, dsm := range []int{70, 72} {
++		bucket := int64(dsm)*10_000_000 + 106_000
++		previous := bucket + 99
++		for patch := range 100 {
++			version := mkversion.VersionInfo{
++				Major: 1, Minor: 106, Patch: patch,
++				Synology: map[int]int64{dsm: bucket + int64(patch)},
++			}
++			for revision := 1; revision <= 9; revision++ {
++				got, err := synologyPackageBuildNumber(version, dsm, revision)
++				if err != nil || got != previous+1 {
++					t.Fatalf("DSM track %d, patch %d, revision %d: build=(%d, %v), want (%d, nil)",
++						dsm, patch, revision, got, err, previous+1)
++				}
++				previous = got
++			}
++		}
++		if previous != bucket+999 {
++			t.Fatalf("DSM track %d ended at %d, want %d", dsm, previous, bucket+999)
++		}
++	}
++}
++
++func TestDSM7BuildNumberBoundaries(t *testing.T) {
++	for _, tt := range []struct {
++		major, minor, patch int
++		dsm, revision       int
++		stock, want         int64
++	}{
++		{1, 0, 0, 70, 1, 700000000, 700000100},
++		{1, 106, 7, 70, 9, 700106007, 700106171},
++		{1, 106, 8, 70, 1, 700106008, 700106172},
++		{1, 106, 99, 70, 9, 700106099, 700106999},
++		{1, 108, 0, 70, 1, 700108000, 700108100},
++		{10, 998, 99, 72, 9, 729998099, 729998999},
++	} {
++		version := mkversion.VersionInfo{
++			Major: tt.major, Minor: tt.minor, Patch: tt.patch,
++			Synology: map[int]int64{tt.dsm: tt.stock},
++		}
++		got, err := synologyPackageBuildNumber(version, tt.dsm, tt.revision)
++		if err != nil || got != tt.want {
++			t.Errorf("DSM track %d, Tailscale %d.%d.%d-r%d: build=(%d, %v), want (%d, nil)",
++				tt.dsm, tt.major, tt.minor, tt.patch, tt.revision, got, err, tt.want)
++		}
++	}
++}
++
++func TestDSM7BuildNumberRejectsUnsupportedInputs(t *testing.T) {
++	for _, tt := range []struct {
++		name  string
++		alter func(*mkversion.VersionInfo)
++	}{
++		{"major below range", func(v *mkversion.VersionInfo) { v.Major = 0 }},
++		{"major above range", func(v *mkversion.VersionInfo) { v.Major = 11 }},
++		{"negative minor", func(v *mkversion.VersionInfo) { v.Minor = -2 }},
++		{"minor above range", func(v *mkversion.VersionInfo) { v.Minor = 1000 }},
++		{"unstable minor", func(v *mkversion.VersionInfo) { v.Minor = 107 }},
++		{"negative patch", func(v *mkversion.VersionInfo) { v.Patch = -1 }},
++		{"patch above range", func(v *mkversion.VersionInfo) { v.Patch = 100 }},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			version := testBuild().Version
++			tt.alter(&version)
++			if _, err := synologyPackageBuildNumber(version, 70, 2); err == nil || !strings.Contains(err.Error(), "unsupported Tailscale version") {
++				t.Fatalf("error=%v, want unsupported Tailscale version", err)
++			}
++		})
++	}
++	for _, revision := range []int{0, 10} {
++		if _, err := synologyPackageBuildNumber(testBuild().Version, 70, revision); err == nil {
++			t.Errorf("unsupported revision %d accepted", revision)
++		}
++	}
++	if _, err := synologyPackageBuildNumber(testBuild().Version, 71, 2); err == nil {
++		t.Error("unsupported DSM build track 71 accepted")
++	}
++	version := testBuild().Version
++	delete(version.Synology, 72)
++	if _, err := synologyPackageBuildNumber(version, 72, 2); err == nil {
++		t.Error("missing stock build number accepted")
++	}
++}
++
++func TestDSM7StockBuildNumberDriftPreventsSPK(t *testing.T) {
++	build := testBuild()
++	build.Version.Synology[70]++
++	build.Out = t.TempDir()
++
++	target := target{dsmMajorVersion: 7, filenameArch: "x86_64"}
++	if _, err := target.buildSPK(build, nil); err == nil || !strings.Contains(err.Error(), "stock build number") {
++		t.Fatalf("buildSPK error=%v, want stock build number mismatch", err)
++	}
++	entries, err := os.ReadDir(build.Out)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(entries) != 0 {
++		t.Fatalf("drift left %d files in the output directory", len(entries))
++	}
++}
+diff --git a/release/dist/synology/pkgs.go b/release/dist/synology/pkgs.go
+index 66c9ae31b..9293ceeac 100644
+--- a/release/dist/synology/pkgs.go
++++ b/release/dist/synology/pkgs.go
+@@ -95,9 +95,10 @@ func (t *target) dsmVersionString() string {
+ }
+ 
+ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
+-	synoVersion := synologyPackageBuildNumber(
+-		b.Version.Synology[t.dsmVersionInt()],
+-	)
++	synoVersion, err := synologyPackageBuildNumber(b.Version, t.dsmVersionInt(), synologyPackageRevision)
++	if err != nil {
++		return nil, err
++	}
+ 	filename := fmt.Sprintf("tailscale-%s-%s-%d-dsm%s.spk", t.filenameArch, b.Version.Short, synoVersion, t.dsmVersionString())
+ 	out := filepath.Join(b.Out, filename)
+ 	if t.packageCenter {
+@@ -120,7 +121,6 @@ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
+ 	}
+ 
+ 	var rootPayloadManifest []byte
+-	var err error
+ 	if t.dsmMajorVersion == 7 {
+ 		rootPayloadManifest, err = buildRootPayloadManifest(inner.path, t.dsmMajorVersion, privFile)
+ 		if err != nil {
+@@ -137,7 +137,7 @@ func (t *target) buildSPK(b *dist.Build, inner *innerPkg) ([]string, error) {
+ 	defer tw.Close()
+ 
+ 	entries := []tarEntry{
+-		memFile("INFO", t.mkInfo(b, inner.uncompressedSz), 0644),
++		memFile("INFO", t.mkInfo(b, inner.uncompressedSz, synoVersion), 0644),
+ 		static("PACKAGE_ICON.PNG", "PACKAGE_ICON.PNG", 0644),
+ 		static("PACKAGE_ICON_256.PNG", "PACKAGE_ICON_256.PNG", 0644),
+ 		static("Tailscale.sc", "Tailscale.sc", 0644),
+@@ -297,10 +297,7 @@ func buildRootPayloadManifest(innerPath string, dsmVersion int, packagePrivilege
+ 	return manifest.Bytes(), nil
+ }
+ 
+-func (t *target) mkInfo(b *dist.Build, uncompressedSz int64) []byte {
+-	synoVersion := synologyPackageBuildNumber(
+-		b.Version.Synology[t.dsmVersionInt()],
+-	)
++func (t *target) mkInfo(b *dist.Build, uncompressedSz, synoVersion int64) []byte {
+ 	var ret bytes.Buffer
+ 	f := func(k, v string) {
+ 		fmt.Fprintf(&ret, "%s=%q\n", k, v)
+diff --git a/release/dist/synology/pkgs_test.go b/release/dist/synology/pkgs_test.go
+index 6d1054318..2619962fa 100644
+--- a/release/dist/synology/pkgs_test.go
++++ b/release/dist/synology/pkgs_test.go
+@@ -361,6 +361,9 @@ func containsString(values []string, want string) bool {
+ 
+ func testBuild() *dist.Build {
+ 	return &dist.Build{Version: mkversion.VersionInfo{
++		Major: 1,
++		Minor: 106,
++		Patch: 7,
+ 		Short: "1.106.7",
+ 		Synology: map[int]int64{
+ 			60: 600106007,
+@@ -370,22 +373,14 @@ func testBuild() *dist.Build {
+ 	}}
+ }
+ 
+-func TestSynologyPackageRevision(t *testing.T) {
+-	if synologyPackageRevision != 1 {
+-		t.Fatalf("revision=%d, want 1", synologyPackageRevision)
+-	}
+-	for base, want := range map[int64]int64{
+-		600106007: 600106007,
+-		700106007: 700106007,
+-		720106007: 720106007,
+-	} {
+-		if got := synologyPackageBuildNumber(base); got != want {
+-			t.Fatalf("build(%d)=%d, want %d", base, got, want)
+-		}
+-		if want <= base/10_000_000*10_000_000+98_098 {
+-			t.Fatalf("v1.106.7 build %d did not advance past v1.98.9-r3", want)
+-		}
++func testPackageInfo(t *testing.T, target target) string {
++	t.Helper()
++	build := testBuild()
++	version, err := synologyPackageBuildNumber(build.Version, target.dsmVersionInt(), synologyPackageRevision)
++	if err != nil {
++		t.Fatal(err)
+ 	}
++	return string(target.mkInfo(build, 0, version))
+ }
+ 
+ func TestDSM7Info(t *testing.T) {
+@@ -394,12 +389,12 @@ func TestDSM7Info(t *testing.T) {
+ 		target target
+ 		want   string
+ 	}{
+-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106007"`},
+-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106007"`},
++		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106164"`},
++		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106164"`},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			info := string(tt.target.mkInfo(testBuild(), 0))
++			info := testPackageInfo(t, tt.target)
+ 			for _, want := range []string{tt.want, `os_min_ver="7.3-86009"`} {
+ 				if !strings.Contains(info, want+"\n") {
+ 					t.Fatalf("INFO missing %q:\n%s", want, info)
+@@ -421,12 +416,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
+ 		{
+ 			"sideload",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
+-			"tailscale-x86_64-1.106.7-700106007-dsm7.spk",
++			"tailscale-x86_64-1.106.7-700106164-dsm7.spk",
+ 		},
+ 		{
+ 			"package-center",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
+-			"tailscale-x86_64-1.106.7-720106007-dsm7-2.spk",
++			"tailscale-x86_64-1.106.7-720106164-dsm7-2.spk",
+ 		},
+ 	}
+ 	previousLogOutput := log.Writer()
+@@ -475,12 +470,12 @@ func TestLegacyDSMInfoRanges(t *testing.T) {
+ 			target:      target{dsmMajorVersion: 7, packageCenter: true},
+ 			wantMin:     `os_min_ver="7.0-40000"`,
+ 			wantMax:     `os_max_ver="7.2-60000"`,
+-			wantVersion: `version="1.106.7-700106007"`,
++			wantVersion: `version="1.106.7-700106164"`,
+ 		},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			info := string(tt.target.mkInfo(testBuild(), 0))
++			info := testPackageInfo(t, tt.target)
+ 			for prefix, want := range map[string]string{
+ 				"os_min_ver=": tt.wantMin,
+ 				"os_max_ver=": tt.wantMax,
+diff --git a/tool/build-synology-root-bootstrap.sh b/tool/build-synology-root-bootstrap.sh
+index 93c5572b0..939cff8dd 100755
+--- a/tool/build-synology-root-bootstrap.sh
++++ b/tool/build-synology-root-bootstrap.sh
+@@ -3,8 +3,8 @@ set -euo pipefail
+ 
+ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ PACKAGE_VERSION="1.106.7"
+-SIDELOAD_VERSION="${PACKAGE_VERSION}-700106007"
+-PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106007"
++SIDELOAD_VERSION="${PACKAGE_VERSION}-700106164"
++PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106164"
+ 
+ if [[ "$#" -ne 1 || "$1" != /* ]]; then
+     printf 'Usage: %s /absolute/path/to/new-output-directory\n' "$0" >&2

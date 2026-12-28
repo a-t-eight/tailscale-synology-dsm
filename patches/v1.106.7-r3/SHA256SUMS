@@ -1,0 +1,12 @@
+f6ce20c3f132a2aad705b979da00e5f79ad2a4bd041620c19ab92fe94eccab16  0001-synology-enable-kernel-routing-and-restore-firewall-.patch
+8ad4819cb00c67cd456c8e6b01626e750512cda56fd95881c6682f92682797b9  0002-synology-port-DSM-startup-root-bootstrap-and-package.patch
+af2e395b04e32513f0c80b1cf397e0ef8cc76e927e53810af57f19545f6e291d  0003-synology-build-new-candidates-reproducibly-and-verif.patch
+6fdf7628bad3dd108e7848975e6cc2eb84df136b670063fb6b554e83b36b1ce4  0004-ci-validate-the-pinned-Synology-product-source.patch
+93abbae6210f0c910ae3b80de35992f50541c48e8da44308f0aed9fc6c467b0f  0005-test-verify-DSM-6-and-DSM-7.0-package-build-numbers.patch
+d9844f98450774b2cf868a4996b80a25946bbcda71d3e85cd5d41c569ef56df0  0006-synology-reserve-DSM7-build-numbers-for-downstream-r.patch
+2c3511ea7e2d1620ce06b2a625521fe920cd17db648b76d2e4d044a756f65821  0007-synology-gate-legacy-package-targets-for-r3.patch
+726ef915e13e7cfe9a6a457ff313395a9706453cbdffeeed32b0704938a8c323  0008-ci-validate-the-Synology-r3-work-branch.patch
+83a952080d857702c41200d37b68602a1fa418236e16b8e8645f3e7bd66d42fe  0009-synology-report-DSM-service-health-and-guard-TUN-set.patch
+42198a4a98702f821b8aa0ea1f75f3da962d83b6beefda3081100d567c93e30b  0010-synology-reconcile-firewall-hooks-through-tailscaled.patch
+10a37eee9afac99b806d10bbd22fb17ba8434f809a8926685ffd7be1d8a8238d  0011-synology-require-trusted-TUN-directory-ancestors.patch
+4400d1d68c00593503701d8757bd5b37ea8aa7d5c2132c738531288040b276f2  0012-synology-retry-incomplete-netfilter-setup.patch

@@ -1,0 +1,20 @@
+[
+  {
+    "filename": "tailscale-x86_64-1.106.7-700106165-dsm7.spk",
+    "packaged_cli_debug_action": "reconcile-synology-netfilter",
+    "mock_localapi_method": "POST",
+    "mock_localapi_uri": "/localapi/v0/debug?action=reconcile-synology-netfilter",
+    "mock_localapi_response": 200,
+    "packaged_cli_exit_status": 0,
+    "compiled_daemon_elf_action_string": "PASS"
+  },
+  {
+    "filename": "tailscale-x86_64-1.106.7-720106165-dsm7-2.spk",
+    "packaged_cli_debug_action": "reconcile-synology-netfilter",
+    "mock_localapi_method": "POST",
+    "mock_localapi_uri": "/localapi/v0/debug?action=reconcile-synology-netfilter",
+    "mock_localapi_response": 200,
+    "packaged_cli_exit_status": 0,
+    "compiled_daemon_elf_action_string": "PASS"
+  }
+]
