@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# The generated definitions consume the fixture variables and mocked functions.
+# shellcheck disable=SC2034,SC2329
+
 set -euo pipefail
 
 SCRIPT_DIR="$(
@@ -44,6 +47,7 @@ export SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar"
 export SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest"
 export SYNOPKG_PKGNAME=Tailscale
 
+# shellcheck source=/dev/null
 source "${DEFINITIONS}"
 
 

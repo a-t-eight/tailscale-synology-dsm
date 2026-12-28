@@ -106,8 +106,7 @@ bash "${RUNNER}" \
 
 RUNNER_PID=$!
 
-for ATTEMPT in $(seq 1 50)
-do
+for ((attempt = 0; attempt < 50; attempt++)); do
     [ -e "${READY_FILE}" ] &&
         break
 
@@ -119,8 +118,7 @@ done
 
 CHILDREN_FILE="/proc/${RUNNER_PID}/task/${RUNNER_PID}/children"
 
-for ATTEMPT in $(seq 1 50)
-do
+for ((attempt = 0; attempt < 50; attempt++)); do
     if [ -r "${CHILDREN_FILE}" ]; then
         SLEEP_PID="$(
             awk '
@@ -164,8 +162,7 @@ kill -TERM "${RUNNER_PID}"
 
 EXITED=0
 
-for ATTEMPT in $(seq 1 30)
-do
+for ((attempt = 0; attempt < 30; attempt++)); do
     if ! kill -0 "${RUNNER_PID}" >/dev/null 2>&1; then
         EXITED=1
         break

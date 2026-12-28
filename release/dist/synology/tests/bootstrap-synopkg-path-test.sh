@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Each command substitution isolates that case's path overrides.
+# shellcheck disable=SC2030,SC2031
+
 set -euo pipefail
 
 SCRIPT_DIR="$(

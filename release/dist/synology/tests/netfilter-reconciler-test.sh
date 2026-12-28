@@ -264,6 +264,8 @@ awk '
     }
 ' "${RECONCILER}" >"${DEFINITIONS}"
 
+# The child shell resolves its own positional argument.
+# shellcheck disable=SC2016
 env \
     MOCK_STATE="${STATE}" \
     TAILSCALE_RECONCILER_LOGGER_BIN="${MOCK_BIN}/logger" \

@@ -828,6 +828,8 @@ test_concurrent_target_mutation_is_detected() {
     setup_fixture
     load_bootstrap
 
+    # The sourced bootstrap invokes this checkpoint.
+    # shellcheck disable=SC2329
     tailscale_synology_bootstrap_test_checkpoint() {
       local stage="$1"
       local relative="$2"
@@ -866,6 +868,8 @@ test_promotion_failures_roll_back_each_stage() {
     setup_fixture
     load_bootstrap
 
+    # The sourced bootstrap invokes this checkpoint.
+    # shellcheck disable=SC2329
     tailscale_synology_bootstrap_test_checkpoint() {
       [ "$1" != "${checkpoint}" ]
     }
@@ -886,6 +890,8 @@ test_failed_rollback_retains_one_blocking_transaction() {
   setup_fixture
   load_bootstrap
 
+  # The sourced bootstrap invokes this checkpoint.
+  # shellcheck disable=SC2329
   tailscale_synology_bootstrap_test_checkpoint() {
     case "$1" in
     after-transaction-create)
@@ -916,6 +922,8 @@ test_transaction_backup_substitution_is_retained_for_recovery() {
   setup_fixture
   load_bootstrap
 
+  # The sourced bootstrap invokes this checkpoint.
+  # shellcheck disable=SC2329
   tailscale_synology_bootstrap_test_checkpoint() {
     local transaction
 
@@ -940,6 +948,8 @@ test_privilege_is_installed_after_final_target_verification() {
   setup_fixture
   load_bootstrap
 
+  # Invoked by the sourced bootstrap during promotion.
+  # shellcheck disable=SC2329
   verify_promoted_target_payload() {
     assert_files_equal \
       "${PACKAGE_ROOT}/conf/privilege" \

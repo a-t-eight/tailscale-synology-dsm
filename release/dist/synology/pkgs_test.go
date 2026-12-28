@@ -363,6 +363,7 @@ func testBuild() *dist.Build {
 	return &dist.Build{Version: mkversion.VersionInfo{
 		Short: "1.106.7",
 		Synology: map[int]int64{
+			60: 600106007,
 			70: 700106007,
 			72: 720106007,
 		},
@@ -374,6 +375,7 @@ func TestSynologyPackageRevision(t *testing.T) {
 		t.Fatalf("revision=%d, want 1", synologyPackageRevision)
 	}
 	for base, want := range map[int64]int64{
+		600106007: 600106007,
 		700106007: 700106007,
 		720106007: 720106007,
 	} {
@@ -455,10 +457,11 @@ func TestDSM7SPKFilenames(t *testing.T) {
 
 func TestLegacyDSMInfoRanges(t *testing.T) {
 	tests := []struct {
-		name    string
-		target  target
-		wantMin string
-		wantMax string
+		name        string
+		target      target
+		wantMin     string
+		wantMax     string
+		wantVersion string
 	}{
 		{
 			"dsm6-package-center",
