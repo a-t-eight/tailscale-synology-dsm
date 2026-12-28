@@ -60,105 +60,46 @@ fail() {
 reset_case() {
     CASE_ROOT="${TEST_ROOT}/$1"
 
-    rm -rf -- "${CASE_ROOT}"
-
-    mkdir -p \
-        "${CASE_ROOT}/dev" \
-        "${CASE_ROOT}/pkgvar"
+    mkdir -p -- "${CASE_ROOT}/dev"
 
     TUN_DEVICE="${CASE_ROOT}/dev/net/tun"
     TUN_PROC_MISC="${CASE_ROOT}/proc-misc"
     TUN_WAIT_ATTEMPTS=2
     TUN_WAIT_SECONDS=0
+    TUN_DEVICE_NUMBERS=a:c8
 
+    printf '200 tun\n' >"${TUN_PROC_MISC}"
     : >"${CASE_ROOT}/mknod.log"
-    : >"${CASE_ROOT}/output.log"
+    : >"${CASE_ROOT}/chmod.log"
 }
 
-
-printf 'TEST: existing TUN device is accepted ... '
-
-reset_case existing
-
-tun_device_is_ready() {
-    return 0
+# Keep real file-type and symlink checks except for the simulated character
+# device. No test needs to open or create a kernel device.
+function [ {
+    if [[ "$1" == -c && "$2" == "${TUN_DEVICE}" ]]; then
+        [[ -n "${TUN_DEVICE_NUMBERS}" && -f "${TUN_DEVICE}" ]]
+    else
+        builtin [ "$@"
+    fi
 }
 
-tun_driver_available() {
-    return 0
-}
-
-mknod() {
-    printf '%s\n' "$*" >>"${CASE_ROOT}/mknod.log"
-    return 1
-}
-
-chmod() {
-    return 0
-}
-
-ensure_tun_created \
-    >"${CASE_ROOT}/output.log" \
-    2>&1 ||
-    fail "existing TUN device was rejected"
-
-[ ! -s "${CASE_ROOT}/mknod.log" ] ||
-    fail "existing TUN device unexpectedly triggered mknod"
-
-printf 'PASS\n'
-PASS_COUNT=$((PASS_COUNT + 1))
-
-
-printf 'TEST: missing TUN node is created with major 10 minor 200 ... '
-
-reset_case create
-
-tun_device_is_ready() {
-    [ -e "${CASE_ROOT}/ready" ]
-}
-
-tun_driver_available() {
-    return 0
+stat() {
+    if [[ "$*" == "-c %t:%T -- ${TUN_DEVICE}" ]]; then
+        printf '%s\n' "${TUN_DEVICE_NUMBERS}"
+    else
+        command stat "$@"
+    fi
 }
 
 mknod() {
     printf '%s\n' "$*" >>"${CASE_ROOT}/mknod.log"
-    touch "${CASE_ROOT}/ready"
-    return 0
+    umask >"${CASE_ROOT}/mknod.umask"
+    [[ ! -e "${TUN_DEVICE}" && ! -L "${TUN_DEVICE}" ]] || return 1
+    touch -- "${TUN_DEVICE}"
 }
 
 chmod() {
-    return 0
-}
-
-ensure_tun_created \
-    >"${CASE_ROOT}/output.log" \
-    2>&1 ||
-    fail "missing TUN device was not created"
-
-grep -Fq -- \
-    "${TUN_DEVICE} c 10 200" \
-    "${CASE_ROOT}/mknod.log" ||
-    fail "mknod did not receive character-device major/minor 10:200"
-
-grep -Fq -- \
-    "created kernel TUN device ${TUN_DEVICE}" \
-    "${CASE_ROOT}/output.log" ||
-    fail "successful TUN creation was not logged"
-
-printf 'PASS\n'
-PASS_COUNT=$((PASS_COUNT + 1))
-
-
-printf 'TEST: unavailable TUN driver fails clearly ... '
-
-reset_case unavailable
-
-tun_device_is_ready() {
-    return 1
-}
-
-tun_driver_available() {
+    printf '%s\n' "$*" >>"${CASE_ROOT}/chmod.log"
     return 1
 }
 
@@ -166,25 +107,127 @@ try_load_tun_driver() {
     return 1
 }
 
-chmod() {
-    return 0
+run_tun_attempt() {
+    (
+        umask 077
+        ensure_tun_created
+    ) >"${CASE_ROOT}/output.log" 2>&1
 }
 
-if ensure_tun_created \
-    >"${CASE_ROOT}/output.log" \
-    2>&1
-then
-    fail "unavailable TUN driver unexpectedly passed"
-fi
+expect_no_node_changes() {
+    [ ! -s "${CASE_ROOT}/mknod.log" ] || fail "existing path triggered mknod"
+    [ ! -s "${CASE_ROOT}/chmod.log" ] || fail "existing path triggered chmod"
+}
 
-grep -Fq -- \
-    'kernel TUN driver is unavailable' \
-    "${CASE_ROOT}/output.log" ||
-    fail "missing-driver error was not reported"
+expect_rejection() {
+    if run_tun_attempt; then
+        fail "unsafe path was accepted: ${TUN_DEVICE}"
+    fi
 
-printf 'PASS\n'
-PASS_COUNT=$((PASS_COUNT + 1))
+    grep -Fq -- "$1" "${CASE_ROOT}/output.log" ||
+        fail "expected diagnostic not reported: $1"
 
+    expect_no_node_changes
+}
 
-printf '\nResults: %d passed, 0 failed\n' \
-    "${PASS_COUNT}"
+pass_case() {
+    printf 'PASS\n'
+    PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+printf 'TEST: existing TUN device is accepted and left alone ... '
+reset_case existing
+mkdir -m 0700 -- "${TUN_DEVICE%/*}"
+printf 'existing device\n' >"${TUN_DEVICE}"
+
+run_tun_attempt || fail "existing TUN device was rejected"
+expect_no_node_changes
+grep -Fxq 'existing device' "${TUN_DEVICE}" || fail "existing TUN device changed"
+pass_case
+
+printf 'TEST: missing TUN node is created with major 10 minor 200 ... '
+reset_case create
+
+run_tun_attempt || fail "missing TUN device was not created"
+
+grep -Fxq -- "${TUN_DEVICE} c 10 200" "${CASE_ROOT}/mknod.log" ||
+    fail "mknod did not receive character-device major/minor 10:200"
+grep -Fxq '0000' "${CASE_ROOT}/mknod.umask" ||
+    fail "mknod did not create the node with mode 0666"
+[ "$(stat -c %a -- "${TUN_DEVICE%/*}")" = 755 ] ||
+    fail "new device directory is not mode 0755"
+[ ! -s "${CASE_ROOT}/chmod.log" ] || fail "node creation triggered chmod"
+grep -Fq -- "kernel TUN device is ready at ${TUN_DEVICE}" "${CASE_ROOT}/output.log" ||
+    fail "successful TUN creation was not logged"
+pass_case
+
+printf 'TEST: existing TUN directory mode is preserved during creation ... '
+reset_case existing-directory
+mkdir -m 0700 -- "${TUN_DEVICE%/*}"
+
+run_tun_attempt || fail "TUN device was not created in existing directory"
+[ "$(stat -c %a -- "${TUN_DEVICE%/*}")" = 700 ] ||
+    fail "existing directory permissions changed"
+[ ! -s "${CASE_ROOT}/chmod.log" ] || fail "directory triggered chmod"
+pass_case
+
+printf 'TEST: regular files and wrong character devices are refused ... '
+for entry in regular wrong-device; do
+    reset_case "${entry}"
+    if [ "${entry}" = regular ]; then
+        TUN_DEVICE_NUMBERS=""
+    else
+        TUN_DEVICE_NUMBERS=1:3
+    fi
+    mkdir -- "${TUN_DEVICE%/*}"
+    printf 'original path\n' >"${TUN_DEVICE}"
+
+    expect_rejection "unexpected TUN device path"
+    grep -Fxq 'original path' "${TUN_DEVICE}" || fail "existing path changed"
+done
+pass_case
+
+printf 'TEST: symlinks are refused even when the target looks valid ... '
+for entry in valid-target missing-target; do
+    reset_case "${entry}"
+    mkdir -- "${TUN_DEVICE%/*}"
+    target="${CASE_ROOT}/target"
+    if [ "${entry}" = valid-target ]; then
+        printf 'original target\n' >"${target}"
+    fi
+    ln -s -- "${target}" "${TUN_DEVICE}"
+
+    expect_rejection "unexpected TUN device path"
+    [ "$(readlink -- "${TUN_DEVICE}")" = "${target}" ] || fail "existing symlink changed"
+    if [ "${entry}" = valid-target ]; then
+        grep -Fxq 'original target' "${target}" || fail "symlink target changed"
+    fi
+done
+pass_case
+
+printf 'TEST: symlink parents are refused before directory creation ... '
+for entry in symlink-parent symlink-ancestor; do
+    reset_case "${entry}"
+    target="${CASE_ROOT}/target"
+    mkdir -m 0700 -- "${target}"
+    if [ "${entry}" = symlink-parent ]; then
+        ln -s -- "${target}" "${TUN_DEVICE%/*}"
+    else
+        ln -s -- "${target}" "${CASE_ROOT}/dev/linked"
+        TUN_DEVICE="${CASE_ROOT}/dev/linked/net/tun"
+    fi
+
+    expect_rejection "unsafe TUN device directory path"
+    [ "$(stat -c %a -- "${target}")" = 700 ] || fail "symlink target mode changed"
+    [ -z "$(ls -A -- "${target}")" ] || fail "symlink target contents changed"
+done
+pass_case
+
+printf 'TEST: unavailable TUN driver fails clearly ... '
+reset_case unavailable
+printf '42 other\n' >"${TUN_PROC_MISC}"
+
+expect_rejection "kernel TUN driver is unavailable"
+pass_case
+
+printf '\nResults: %d passed, 0 failed\n' "${PASS_COUNT}"

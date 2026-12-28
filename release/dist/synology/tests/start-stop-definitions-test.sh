@@ -219,6 +219,10 @@ env \
             command id "$@"
         }
 
+        chown() {
+            [ "$*" = "root:root $RECONCILER_PID_FILE" ]
+        }
+
         if start_reconciler 2>/dev/null; then
             printf "ERROR: short-lived reconciler passed startup stability check\n" >&2
             exit 45
@@ -303,7 +307,7 @@ env \
             command id "$@"
         }
 
-        daemon_status() {
+        daemon_pid() {
             return 1
         }
 
@@ -314,15 +318,15 @@ env \
         service_status >/dev/null 2>&1
         bootstrap_pending_status=$?
 
-        if [ "${bootstrap_pending_status}" -ne 0 ]; then
-            printf "ERROR: bootstrap-pending service status returned %s, expected 0\n" \
+        if [ "${bootstrap_pending_status}" -ne 3 ]; then
+            printf "ERROR: bootstrap-pending service status returned %s, expected 3\n" \
                 "${bootstrap_pending_status}" >&2
             exit 46
         fi
 
         printf "bootstrap-pending-status-check-pass\n"
 
-        daemon_status() {
+        daemon_pid() {
             return 0
         }
 
@@ -333,8 +337,8 @@ env \
         service_status >/dev/null 2>&1
         privileged_status=$?
 
-        if [ "${privileged_status}" -ne 0 ]; then
-            printf "ERROR: non-root service status returned %s, expected 0\n" \
+        if [ "${privileged_status}" -ne 4 ]; then
+            printf "ERROR: non-root service status returned %s, expected 4\n" \
                 "${privileged_status}" >&2
             exit 47
         fi
@@ -400,6 +404,11 @@ env \
         chmod 0700 "$RECONCILER_RUNTIME_DIR"
         ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_PENDING_FILE"
 
+        if ! ensure_reconciler_runtime_dir; then
+            printf "ERROR: obsolete pending marker blocked startup\n" >&2
+            exit 63
+        fi
+
         if cleanup_reconciler_runtime_dir; then
             printf "ERROR: root lifecycle accepted a pending-marker symlink\n" >&2
             exit 56
@@ -418,13 +427,127 @@ env \
         service_status >/dev/null 2>&1
         degraded_status=$?
 
-        if [ "${degraded_status}" -ne 1 ]; then
-            printf "ERROR: root degraded service status returned %s, expected 1\n" \
+        if [ "${degraded_status}" -ne 4 ]; then
+            printf "ERROR: root degraded service status returned %s, expected 4\n" \
                 "${degraded_status}" >&2
             exit 49
         fi
 
         printf "degraded-status-check-pass\n"
+
+        daemon_running=0
+        reconciler_running=0
+        bootstrap_current=0
+        localapi_ready=1
+        reconciler_start_result=0
+        actions=""
+
+        daemon_pid() {
+            [ "$daemon_running" -eq 1 ]
+        }
+
+        reconciler_status() {
+            [ "$reconciler_running" -eq 1 ]
+        }
+
+        bootstrap_is_current() {
+            [ "$bootstrap_current" -eq 1 ]
+        }
+
+        ensure_reconciler_runtime_dir() {
+            return 0
+        }
+
+        ensure_tun_created() {
+            actions+=" tun"
+        }
+
+        apply_routing_sysctls() {
+            return 0
+        }
+
+        check_netfilter_prerequisites() {
+            return 0
+        }
+
+        start_daemon() {
+            actions+=" start-daemon"
+        }
+
+        wait_for_status() {
+            return 0
+        }
+
+        wait_for_localapi() {
+            actions+=" localapi"
+            [ "$localapi_ready" -eq 1 ]
+        }
+
+        start_reconciler() {
+            actions+=" start-reconciler"
+            [ "$reconciler_start_result" -eq 0 ] || return "$reconciler_start_result"
+            reconciler_running=1
+        }
+
+        stop_daemon() {
+            actions+=" stop-daemon"
+        }
+
+        check_service_status() {
+            local actual=0
+            service_status >"$2" 2>&1 || actual=$?
+            if [ "$actual" -ne "$1" ]; then
+                printf "ERROR: service status returned %s, expected %s\n" "$actual" "$1" >&2
+                cat "$2" >&2
+                exit 64
+            fi
+        }
+
+        check_start() {
+            local actual=0
+            actions=""
+            start_service >"$3" 2>&1 || actual=$?
+            if [ "$actual" -ne "$1" ] || [ "$actions" != "$2" ]; then
+                printf "ERROR: start returned %s and ran [%s], expected %s and [%s]\n" \
+                    "$actual" "$actions" "$1" "$2" >&2
+                cat "$3" >&2
+                exit 65
+            fi
+        }
+
+        check_start 0 "" "$2/start-result"
+        grep -q "requires administrator bootstrap" "$2/start-result" || exit 66
+        bootstrap_current=1
+        check_service_status 3 "$2/status-result"
+
+        reconciler_running=1
+        check_service_status 4 "$2/status-result"
+        daemon_running=1
+        check_service_status 0 "$2/status-result"
+        check_start 0 "" "$2/start-result"
+
+        reconciler_running=0
+        check_start 0 " localapi start-reconciler" "$2/start-result"
+        check_service_status 0 "$2/status-result"
+
+        reconciler_running=0
+        reconciler_start_result=1
+        check_start 1 " localapi start-reconciler" "$2/start-result"
+        check_service_status 4 "$2/status-result"
+
+        localapi_ready=0
+        check_start 1 " localapi" "$2/start-result"
+        localapi_ready=1
+
+        bootstrap_current=0
+        check_start 1 "" "$2/start-result"
+        grep -q "requires administrator bootstrap" "$2/start-result" || exit 67
+        bootstrap_current=1
+
+        daemon_running=0
+        check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
+
+        printf "repeat-start-checks-pass\n"
     ' bash "${DEFINITIONS}" \
     "${TEST_ROOT}" \
     >"${STDOUT_FILE}" \
@@ -472,6 +595,7 @@ printf '%s\n' \
     privileged-status-check-pass \
     runtime-contract-check-pass \
     degraded-status-check-pass \
+    repeat-start-checks-pass \
     >"${EXPECTED}"
 
 if ! cmp -s \

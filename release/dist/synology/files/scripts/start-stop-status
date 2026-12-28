@@ -58,6 +58,7 @@ TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
 RECONCILER_SCRIPT="${PKG_ROOT}/scripts/tailscale-netfilter-reconciler"
 RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-/run/tailscale-synology}"
 RECONCILER_PID_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.pid"
+# Used only for safe cleanup of state left by older releases.
 RECONCILER_PENDING_FILE="${RECONCILER_RUNTIME_DIR}/repair.pending"
 
 RECONCILER_START_ATTEMPTS="${TAILSCALE_SYNOLOGY_RECONCILER_START_ATTEMPTS:-10}"
@@ -838,7 +839,28 @@ check_netfilter_prerequisites() {
 }
 
 tun_device_is_ready() {
-    [ -c "${TUN_DEVICE}" ]
+    [ ! -L "${TUN_DEVICE}" ] &&
+        [ -c "${TUN_DEVICE}" ] &&
+        [ "$(stat -c %t:%T -- "${TUN_DEVICE}")" = "a:c8" ]
+}
+
+
+tun_directory_path_is_safe() {
+    local directory="$1"
+
+    while [ -n "${directory}" ]; do
+        [ ! -L "${directory}" ] || return 1
+        if [ -e "${directory}" ] && [ ! -d "${directory}" ]; then
+            return 1
+        fi
+
+        case "${directory}" in
+        */*) directory="${directory%/*}" ;;
+        *) break ;;
+        esac
+    done
+
+    return 0
 }
 
 
@@ -873,7 +895,9 @@ try_load_tun_driver() {
 
 ensure_tun_created() {
     local attempt=1
-    local tun_directory="${TUN_DEVICE%/*}"
+    local tun_directory
+
+    tun_directory="$(dirname -- "${TUN_DEVICE}")" || return 1
 
     case "${TUN_WAIT_ATTEMPTS}" in
     ''|*[!0-9]*|0)
@@ -892,14 +916,20 @@ ensure_tun_created() {
     esac
 
     while [ "${attempt}" -le "${TUN_WAIT_ATTEMPTS}" ]; do
-        if tun_device_is_ready; then
-            if ! chmod 0666 "${TUN_DEVICE}"; then
-                log_message ERROR \
-                    "cannot set permissions on ${TUN_DEVICE}"
-                return 1
-            fi
+        if ! tun_directory_path_is_safe "${tun_directory}"; then
+            log_message ERROR \
+                "unsafe TUN device directory path ${tun_directory}"
+            return 1
+        fi
 
+        if tun_device_is_ready; then
             return 0
+        fi
+
+        if [ -e "${TUN_DEVICE}" ] || [ -L "${TUN_DEVICE}" ]; then
+            log_message ERROR \
+                "unexpected TUN device path ${TUN_DEVICE}; expected a 10:200 character device"
+            return 1
         fi
 
         if ! tun_driver_available; then
@@ -908,46 +938,30 @@ ensure_tun_created() {
         fi
 
         if tun_driver_available; then
-            if ! mkdir -p -- "${tun_directory}"; then
+            if ! (
+                umask 022
+                mkdir -p -- "${tun_directory}"
+            ); then
                 log_message ERROR \
                     "cannot create TUN device directory ${tun_directory}"
                 return 1
             fi
 
-            if ! chmod 0755 "${tun_directory}"; then
+            if ! tun_directory_path_is_safe "${tun_directory}"; then
                 log_message ERROR \
-                    "cannot set permissions on ${tun_directory}"
+                    "unsafe TUN device directory path ${tun_directory}"
                 return 1
             fi
 
-            if [ -e "${TUN_DEVICE}" ] ||
-                [ -L "${TUN_DEVICE}" ]
-            then
-                if ! rm -f -- "${TUN_DEVICE}"; then
-                    log_message ERROR \
-                        "cannot replace invalid TUN device path ${TUN_DEVICE}"
-                    return 1
-                fi
-            fi
-
-            mknod \
-                "${TUN_DEVICE}" \
-                c \
-                10 \
-                200 \
-                >/dev/null 2>&1 ||
-                true
+            # Create with mode 0666 directly. Leave any existing node alone.
+            (
+                umask 000
+                mknod "${TUN_DEVICE}" c 10 200
+            ) >/dev/null 2>&1 || true
 
             if tun_device_is_ready; then
-                if ! chmod 0666 "${TUN_DEVICE}"; then
-                    log_message ERROR \
-                        "cannot set permissions on ${TUN_DEVICE}"
-                    return 1
-                fi
-
                 log_message INFO \
-                    "created kernel TUN device ${TUN_DEVICE}"
-
+                    "kernel TUN device is ready at ${TUN_DEVICE}"
                 return 0
             fi
         fi
@@ -1054,9 +1068,8 @@ wait_for_localapi() {
 reconciler_pid() {
     local pid=""
 
-    if ! reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}"; then
-        return 1
-    fi
+    reconciler_runtime_dir_is_secure || return 1
+    reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
 
     IFS= read -r pid <"${RECONCILER_PID_FILE}" ||
         pid=""
@@ -1122,14 +1135,7 @@ ensure_reconciler_runtime_dir() {
         chown root:root "${RECONCILER_RUNTIME_DIR}" || return 1
     fi
 
-    reconciler_runtime_dir_is_secure || return 1
-
-    if [ -e "${RECONCILER_PENDING_FILE}" ] ||
-        [ -L "${RECONCILER_PENDING_FILE}" ]; then
-        reconciler_runtime_file_is_secure "${RECONCILER_PENDING_FILE}" || return 1
-    fi
-
-    return 0
+    reconciler_runtime_dir_is_secure
 }
 
 
@@ -1141,6 +1147,7 @@ cleanup_stale_reconciler_pid() {
         return 0
     fi
 
+    reconciler_runtime_dir_is_secure || return 1
     reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
     reconciler_pid >/dev/null 2>&1 && return 0
     rm -f -- "${RECONCILER_PID_FILE}"
@@ -1252,7 +1259,6 @@ start_reconciler() {
     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TAILSCALE_BIN}" \
     TAILSCALE_RECONCILER_SOCKET_FILE="${SOCKET_FILE}" \
     TAILSCALE_RECONCILER_PID_FILE="${RECONCILER_PID_FILE}" \
-    TAILSCALE_RECONCILER_PENDING_FILE="${RECONCILER_PENDING_FILE}" \
         "${RECONCILER_SCRIPT}" &
 
     pid=$!
@@ -1332,12 +1338,16 @@ stop_reconciler() {
 
 
 service_status() {
-    if daemon_status; then
-        echo "${SERVICE_NAME} is running"
+    local uid
 
-        if [ "$(id -u 2>/dev/null)" != "0" ]; then
+    uid="$(id -u 2>/dev/null)"
+
+    if daemon_pid >/dev/null 2>&1; then
+        echo "${SERVICE_NAME} daemon is running"
+
+        if [ "${uid}" != "0" ]; then
             echo "netfilter reconciler status requires root"
-            return 0
+            return 4
         fi
 
         if reconciler_status; then
@@ -1345,14 +1355,25 @@ service_status() {
             return 0
         fi
 
-        echo "netfilter reconciler is not running"
-        return 1
+        echo "netfilter reconciler health could not be confirmed"
+        return 4
+    fi
+
+    if [ "${uid}" = "0" ] && reconciler_status; then
+        echo "${SERVICE_NAME} daemon is not running"
+        echo "netfilter reconciler is still running"
+        return 4
     fi
 
     if ! bootstrap_is_current; then
         echo "${SERVICE_NAME} requires administrator bootstrap"
         echo "Run: ${BOOTSTRAP_COMMAND}"
-        return 0
+        return 3
+    fi
+
+    if [ "${uid}" != "0" ]; then
+        echo "${SERVICE_NAME} runtime status requires root"
+        return 4
     fi
 
     echo "${SERVICE_NAME} is not running"
@@ -1360,61 +1381,76 @@ service_status() {
 }
 
 
-case $1 in
-start)
-    if daemon_status; then
-        exit 0
-    else
-        if ! bootstrap_is_current; then
-            log_bootstrap_required
-            exit 0
-        fi
-
+start_service() {
+    if daemon_pid >/dev/null 2>&1; then
         if [ "$(id -u 2>/dev/null)" != "0" ]; then
             log_message ERROR \
-                "bootstrap state is current, but DSM did not start the package as root"
-            exit 1
+                "netfilter reconciler status requires root"
+            return 1
         fi
 
-        if ! ensure_reconciler_runtime_dir; then
-            log_message ERROR \
-                "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
-            exit 1
+        if reconciler_status; then
+            return 0
         fi
 
-        if ! ensure_tun_created; then
-            exit 1
+        if ! bootstrap_is_current; then
+            log_bootstrap_required
+            return 1
         fi
 
-        if ! apply_routing_sysctls; then
-            exit 1
-        fi
-
-        if ! check_netfilter_prerequisites; then
-            exit 1
-        fi
-
-        start_daemon
-
-        if ! wait_for_status 0; then
-            log_message ERROR \
-                "tailscaled did not remain running after startup"
-            stop_daemon
-            exit 1
-        fi
-
-        if ! wait_for_localapi; then
-            stop_daemon
-            exit 1
-        fi
-
-        if ! start_reconciler; then
-            stop_daemon
-            exit 1
-        fi
-
-        exit 0
+        wait_for_localapi || return 1
+        start_reconciler
+        return $?
     fi
+
+    if ! bootstrap_is_current; then
+        log_bootstrap_required
+        return 0
+    fi
+
+    if [ "$(id -u 2>/dev/null)" != "0" ]; then
+        log_message ERROR \
+            "bootstrap state is current, but DSM did not start the package as root"
+        return 1
+    fi
+
+    if ! ensure_reconciler_runtime_dir; then
+        log_message ERROR \
+            "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
+        return 1
+    fi
+
+    ensure_tun_created || return 1
+    apply_routing_sysctls || return 1
+    check_netfilter_prerequisites || return 1
+
+    start_daemon
+
+    if ! wait_for_status 0; then
+        log_message ERROR \
+            "tailscaled did not remain running after startup"
+        stop_daemon
+        return 1
+    fi
+
+    if ! wait_for_localapi; then
+        stop_daemon
+        return 1
+    fi
+
+    if ! start_reconciler; then
+        stop_daemon
+        return 1
+    fi
+
+    return 0
+}
+
+
+case $1 in
+start)
+    start_service
+    exit $?
     ;;
 stop)
     STOP_STATUS=0
