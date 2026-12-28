@@ -1,7 +1,7 @@
 From 810edda557df5b627a8892725c0f12cf5886b753 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Mon, 28 Dec 2026 20:38:09 +1100
-Subject: [PATCH 01/12] synology: enable kernel routing and restore firewall
+Subject: [PATCH 01/13] synology: enable kernel routing and restore firewall
  hooks
 
 Port the routing, TUN, and iptables behavior from the accepted v1.98.9 r2 product changes e467cd810, 3ad299ce2, dbed84ea9, and 8586fe7b2 to v1.106.7. Retain the missing-hook regression coverage on the Linux OS router.

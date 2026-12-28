@@ -8,28 +8,29 @@
     "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
   },
   "upstream_verification": "Exact annotated tag and scoped SSH signature verified using release/upstream/v1.106.7",
-  "release_commit": "4d31ddf007e934018ce6c766d1e08b0587b01b29",
-  "release_tree": "f6cdb2506710d2b1ed7869f0c2e1961bbbc5ae04",
+  "release_commit": "597aefc4008074c716be4e98a58f100885aa7cb4",
+  "release_tree": "714280ee23faf32d22ee4c900f613651b0c61a23",
   "source_base": {
     "candidate": "v1.106.7-r2",
     "commit": "73e01ac9e07bd2495521894d915cedc286b0f8e2",
     "tree": "c291723239335bb9501b3d4cffabcbf1559b454c"
   },
-  "downstream_commit_count": 12,
-  "valid_signature_count": 12,
-  "matching_single_signoff_count": 12,
+  "downstream_commit_count": 13,
+  "valid_signature_count": 13,
+  "matching_single_signoff_count": 13,
   "new_signed_commits": [
     "e8f45562cfebfc9156d1b0d3b59482f1d54f3f28",
     "2bd02736ef1a5347f4d737d2c09490e0da418d03",
     "c1f64a810e212f7895caf80e724da8e5c61ee04c",
     "6180eca53332aafbec25c33752bf71129dadebd5",
     "dc9e724f05319d9e39764fcbc96eb7547fd6e23b",
-    "4d31ddf007e934018ce6c766d1e08b0587b01b29"
+    "4d31ddf007e934018ce6c766d1e08b0587b01b29",
+    "597aefc4008074c716be4e98a58f100885aa7cb4"
   ],
   "patch_format": "mail",
-  "patch_count": 12,
+  "patch_count": 13,
   "patch_checksum": "PASS",
-  "patch_round_trip_tree": "f6cdb2506710d2b1ed7869f0c2e1961bbbc5ae04",
+  "patch_round_trip_tree": "714280ee23faf32d22ee4c900f613651b0c61a23",
   "patch_round_trip": "PASS",
   "patch_intermediate_tree_match": "PASS",
   "pinned_go_version": "go1.27.4 linux/amd64",
@@ -87,17 +88,35 @@
   "build_input_guards": "PASS",
   "external_receipt_sha256": {
     "upstream-tag.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
-    "signed-commit-verification.log": "6892d59e9e46c73a21b211fe99702cc62052bd1a22fa5d389b44b066eecc0131",
-    "predecessor-range-diff.txt": "0d0a864a2cf555ff7ad0a8e533beb9ee5c76f07ac47b94adbbb218a859b3ef9f",
-    "patch-checksums.log": "f6f9f1dd431b0e2e6bb2597300547ef48b8cc6c5ab7d93666927bb1718b15f68",
-    "intermediate-replay.log": "ccf49abb95a1ec90b0ac1c5ec3e92704110439f65df00f6163a98740de1f3c8f",
+    "signed-commit-verification.log": "a0325e34602f0855d32f0c64e6fd426631dd1daa530618fa4a7a40bcc7b3ed57",
+    "previous-head-range-diff.txt": "070d2e331c204487a037b78eca88e86bb62755f94e7161065e90e6e4ec9526ca",
+    "patch-checksums.log": "b264c976d185d4e80a4a7a2e3c9e41c99ea166ad2d28f3fd3c7892b7738f2b36",
+    "intermediate-replay.log": "5380abed1006a1a2b3f3f68d954e7b8239aeaa9a294ea889d9add3e4d2da1f34",
+    "previous-artifacts-SHA256SUMS": "1dd2b9e303a0ff98cae33ed0c283e6f4bd9feea2abb37538acc3d4632fc1644e",
     "shell-syntax.log": "ac030e98ea7507796a344a943de141cd3bbc7f88bdc5be20dc568b52d90d3d5a",
-    "shellcheck.log": "0cdeefb50a27f28fd819f42360d2da53d798de314faf704a698910b97f800bf9",
-    "shell-regression.log": "e02ca83c2b2f4f07e430ea376ceda2e62add7e129ec88e0a168661519b95b1cb",
-    "build-input-guards.log": "e21be494eed232f3579289bfb98f35dd51bca11c1f86927034db1916129d3969",
-    "go-tests.log": "401ad50881b07d19204867e646c10f73390058b53e7121febb55efb69c0bb606",
-    "build-b.log": "9e7b56e03e4e22bf18d5107065a94adaf95f5204205d2c92997635aea6f6f117"
+    "shellcheck.log": "fc9eec16b4191d058a295813ca9afbe9d2b37b59975da860170726be162a3924",
+    "shell-regression.log": "a97f3cde9c8e06bbe38fcaf1bcfd6dc682cbd056cb18b2582879e941740b8334",
+    "shell-regression-alias-failure.log": "26380ba9ba379837ff2fcdd4aa33a7030fb243bf4fd4a94bc7eda5eb22ea4ef4",
+    "build-input-guards.log": "73bfa3b95624e3d2e61baf16f6f4a44ad57c4cf588306b1fed0b237f7a6655a4",
+    "go-tests.log": "354ecd176a931e3be6f04bdbf6abe6ba23528545e7a27fce1ea75a74ea59861c",
+    "build-b.log": "b7f6de2d90d972d2154aacc6627df0a080097b4d723e11efef097f41cfaaa1b8",
+    "focused-label-validation.txt": "9b01771013eb8b331050235ed5090b241c3b12b9ad31284f7c088503010964a8"
   },
   "dsm_runtime": "pending",
-  "verdict": "PASS"
+  "verdict": "PASS",
+  "supersedes": {
+    "source_commit": "4d31ddf007e934018ce6c766d1e08b0587b01b29",
+    "source_tree": "f6cdb2506710d2b1ed7869f0c2e1961bbbc5ae04",
+    "control_commit": "2552d649f6d1e46636da14826bfcd8a9ef0b4de9",
+    "evidence_sha256": "e7208ea40be5873098d156c5d221e7b2ee0951a0f244be48113ae26371c05f74",
+    "artifact_directory": "tailscale-synology-dsm-v1.106.7-r3-artifacts",
+    "artifact_inventory_sha256": "1dd2b9e303a0ff98cae33ed0c283e6f4bd9feea2abb37538acc3d4632fc1644e"
+  },
+  "corrected_test_labels": 10,
+  "shell_environment_retry": {
+    "initial_failure": "The shell fixture resolved the short Go temporary alias and rejected a group-writable ancestor.",
+    "corrected_environment": "Shell fixtures use the real /tmp path; Go tests use the short on-disk alias.",
+    "retry": "PASS"
+  },
+  "focused_correction_check": "Exact-head focused Go test and source-worker custom vet passed. See the attributed receipt."
 }

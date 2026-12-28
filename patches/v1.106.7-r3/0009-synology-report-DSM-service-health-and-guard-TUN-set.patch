@@ -1,7 +1,7 @@
 From c1f64a810e212f7895caf80e724da8e5c61ee04c Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:32:14 +1100
-Subject: [PATCH 09/12] synology: report DSM service health and guard TUN setup
+Subject: [PATCH 09/13] synology: report DSM service health and guard TUN setup
 
 Use DSM status codes for bootstrap-pending and partial runtime states. Recover a missing reconciler on repeated start without tearing down the live daemon. Validate TUN node identity and directory paths before creating the device, and leave existing entries alone.
 

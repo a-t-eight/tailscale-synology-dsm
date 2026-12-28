@@ -10,3 +10,4 @@
 0010-synology-reconcile-firewall-hooks-through-tailscaled.patch
 0011-synology-require-trusted-TUN-directory-ancestors.patch
 0012-synology-retry-incomplete-netfilter-setup.patch
+0013-synology-normalize-netfilter-retry-subtest-names.patch
