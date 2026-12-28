@@ -1,6 +1,9 @@
 # Upstream and release policy decisions
 
-The maintainer approved the exact v1.106.7 source identity and the DSM 7 downstream numbering scheme for the unaccepted v1.106.7-r2 candidate. Local source integration rehearsal provides evidence for a separate future authorization.
+The maintainer approved the exact v1.106.7 source identity and the DSM 7
+downstream numbering scheme for the unaccepted v1.106.7-r2 candidate.
+Local rehearsal and hosted verification provide evidence for a separate
+source promotion decision. [Hosted verification](../releases/v1.106.7-r2/HOSTED-VERIFICATION.md)
 
 ## Upstream source provenance
 
@@ -79,9 +82,18 @@ The workflow ruleset `21299880` covers the PR and CI exception available to
 history, deletion and fast-forward protections in ruleset `21244761` have an
 empty bypass list. Record the owner's decision and the hosted rule-suite
 outcome. Keep required validation current and passing even when the owner uses
-the workflow exception. The candidate branches remain local, so the hosted PR,
-checks and integration have yet to run.
-[Source integration runbook](../runbooks/source-release-integration.md)
+the workflow exception.
+
+The owner separately authorized seeding the absent v1.106.7-r2 release ref
+at the exact upstream commit after the initial branch creation failed only
+the inherited linear-history evaluation. The readback confirmed permanent
+integrity restoration and removal of the temporary exact-ref lock. The hosted
+source PR is a draft, the release ref is at upstream, and the exact candidate
+tip passed both required hosted checks. A later owner decision must cover the
+exact signed fast-forward using current PR and protection evidence. Hardware
+acceptance and stable publication require their own decisions.
+[v1.106.7-r2 hosted verification](../releases/v1.106.7-r2/HOSTED-VERIFICATION.md)
+· [Source integration runbook](../runbooks/source-release-integration.md)
 · [GitHub rule-suite evidence](https://docs.github.com/en/rest/repos/rule-suites)
 · [SLSA source requirements](https://slsa.dev/spec/v1.2/source-requirements)
 · [SynoCommunity contribution workflow](https://github.com/SynoCommunity/spksrc/blob/f9774a5c54819bb53fdb4e59cda240c2ccfcfbe2/docs/contributing/pull-requests.md)

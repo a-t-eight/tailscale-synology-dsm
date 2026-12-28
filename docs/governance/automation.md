@@ -35,7 +35,11 @@ publish a stable release.
 `control` means the workflow is defined on `synology/main`.
 `accepted-source` means it is defined by the source commit pinned in
 `release/manifest.yaml`. Trigger and status identifiers in this table are
-validated offline by `tests/governance/automation-contract.sh`.
+validated offline by `tests/governance/automation-contract.sh`. This catalogue
+describes the accepted release. Hosted runs from an unaccepted source branch
+use the workflow definitions at that candidate revision and have their own
+record.
+[v1.106.7-r2 hosted verification](../releases/v1.106.7-r2/HOSTED-VERIFICATION.md)
 
 | Workflow | File | Root | Ownership | Triggers | Status | Ruleset | Proves | Does not prove |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -70,6 +74,13 @@ passing checks before authorizing an exact fast-forward. Use the hosted source
 PR and resolve its review threads. Record any workflow-rule exception separately
 from the owner review and the validation results. Failed or missing required
 validation blocks promotion for everyone, including the owner and automation.
+
+The owner can separately authorize creation of an absent release ref at its
+exact pinned upstream base when GitHub rejects only inherited merge commits.
+The release preparation runbook requires a validated published work tip, a
+temporary exact-ref lock covering updates, signatures, deletion and
+non-fast-forward changes, and verified restoration of the permanent integrity
+rules before removing that lock. Authorization ends with seeding the ref.
 [Source release integration](../runbooks/source-release-integration.md)
 
 Required job names are protection interfaces. A workflow or job rename must be
@@ -87,6 +98,14 @@ that are no longer present on the default branch. It must not be used alone to
 infer the repository's branch model. Before a protected change, an operator
 must compare the live rulesets and emitted checks with this guide and the
 applicable runbook.
+
+Inherited `CI` is an optional compatibility diagnostic. Its workflow record
+can be disabled for this fork under a separate owner decision. The required
+`synology-product` workflow remains the source PR gate. Future compatibility
+runs can use an attended, separately authorized re-enable, with the workflow
+ID, exact ref and intended event verified before the run and the workflow state
+checked again afterward.
+[v1.106.7-r2 Actions record](../releases/v1.106.7-r2/HOSTED-VERIFICATION.md#optional-compatibility-diagnostics)
 
 ## Human-controlled boundaries
 
