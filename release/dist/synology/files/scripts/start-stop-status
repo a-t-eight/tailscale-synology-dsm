@@ -2,10 +2,36 @@
 
 SERVICE_NAME="tailscale"
 
+# DSM package services receive a restricted environment. Include the standard
+# system paths required for ip, iptables, ip6tables, nft, and related tools.
+export PATH="${SYNOPKG_PKGDEST}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Route subnet traffic through the Linux kernel rather than netstack.
+export TS_DEBUG_NETSTACK_SUBNETS=false
+
+# DSM 7.3 on this package is validated against the legacy iptables backend.
+# Keep backend selection deterministic so the startup reconciler and the
+# Synology-specific daemon self-healing path operate on the same firewall.
+export TS_DEBUG_FIREWALL_MODE=iptables
+
 if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -eq "6" ]; then
     PKGVAR="/var/packages/Tailscale/etc"
 else
     PKGVAR="${SYNOPKG_PKGVAR}"
+fi
+
+PKG_NAME="${SYNOPKG_PKGNAME:-Tailscale}"
+PKG_ROOT="${TAILSCALE_SYNOLOGY_PACKAGE_ROOT:-/var/packages/${PKG_NAME}}"
+
+BOOTSTRAP_STATE_FILE="${PKG_ROOT}/conf/root-control/root-bootstrap.state"
+ROOT_PAYLOAD_MANIFEST="${PKG_ROOT}/conf/root-payload.manifest"
+ACTIVE_PRIVILEGE_FILE="${PKG_ROOT}/conf/privilege"
+ROOT_PRIVILEGE_TEMPLATE="${PKG_ROOT}/conf/privilege.bootstrap-root"
+BOOTSTRAP_COMMAND="sudo ${PKG_ROOT}/scripts/tailscale-synology-bootstrap install"
+BOOTSTRAP_SCRIPT="${PKG_ROOT}/scripts/tailscale-synology-bootstrap"
+
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+    BOOTSTRAP_SCRIPT="${TAILSCALE_SYNOLOGY_BOOTSTRAP_SCRIPT:-${BOOTSTRAP_SCRIPT}}"
 fi
 
 PID_FILE="${PKGVAR}/tailscaled.pid"
@@ -14,48 +40,136 @@ STATE_FILE="${PKGVAR}/tailscaled.state"
 SOCKET_FILE="${PKGVAR}/tailscaled.sock"
 PORT="41641"
 
+PROC_ROOT="/proc"
+
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+    PROC_ROOT="${TAILSCALE_SYNOLOGY_PROC_ROOT:-/proc}"
+fi
+
+TAILSCALE_BIN="${SYNOPKG_PKGDEST}/bin/tailscale"
+
+NETFILTER_LOCALAPI_ATTEMPTS="${TAILSCALE_SYNOLOGY_LOCALAPI_ATTEMPTS:-30}"
+
+TUN_DEVICE="${TAILSCALE_SYNOLOGY_TUN_DEVICE:-/dev/net/tun}"
+TUN_PROC_MISC="${TAILSCALE_SYNOLOGY_TUN_PROC_MISC:-/proc/misc}"
+TUN_WAIT_ATTEMPTS="${TAILSCALE_SYNOLOGY_TUN_WAIT_ATTEMPTS:-10}"
+TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
+
+RECONCILER_SCRIPT="${PKG_ROOT}/scripts/tailscale-netfilter-reconciler"
+RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-/run/tailscale-synology}"
+RECONCILER_PID_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.pid"
+RECONCILER_PENDING_FILE="${RECONCILER_RUNTIME_DIR}/repair.pending"
+
+RECONCILER_START_ATTEMPTS="${TAILSCALE_SYNOLOGY_RECONCILER_START_ATTEMPTS:-10}"
+
 SERVICE_COMMAND="${SYNOPKG_PKGDEST}/bin/tailscaled \
 --state=${STATE_FILE} \
 --socket=${SOCKET_FILE} \
---port=$PORT"
-
-if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -eq "7" -a ! -e "/dev/net/tun" ]; then
-    # TODO(maisem/crawshaw): Disable the tun device in DSM7 for now.
-    SERVICE_COMMAND="${SERVICE_COMMAND} --tun=userspace-networking"
-fi
+--port=${PORT} \
+--tun=tailscale0"
 
 if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -eq "6" ]; then
     chown -R tailscale:tailscale "${PKGVAR}/"
 fi
 
+process_executable_matches() {
+    local pid="$1"
+    local executable="$2"
+    local expected_executable
+    local actual_executable
+
+    expected_executable="$(readlink -f -- "${executable}")" ||
+        return 1
+
+    actual_executable="$(
+        readlink -f -- "${PROC_ROOT}/${pid}/exe"
+    )" || return 1
+
+    [ "${actual_executable}" = "${expected_executable}" ]
+}
+
+process_cmdline_has_arg() {
+    local pid="$1"
+    local expected_arg="$2"
+    local arg
+
+    [ -r "${PROC_ROOT}/${pid}/cmdline" ] || return 1
+
+    while IFS= read -r arg; do
+        if [ "${arg}" = "${expected_arg}" ]; then
+            return 0
+        fi
+    done < <(tr '\000' '\n' <"${PROC_ROOT}/${pid}/cmdline")
+
+    return 1
+}
+
+daemon_pid() {
+    local pid
+
+    [ -r "${PID_FILE}" ] || return 1
+
+    pid="$(cat -- "${PID_FILE}" 2>/dev/null)" || return 1
+
+    case "${pid}" in
+    ''|*[!0-9]*)
+        return 1
+        ;;
+    esac
+
+    [ -d "${PROC_ROOT}/${pid}" ] || return 1
+
+    process_executable_matches \
+        "${pid}" \
+        "${SYNOPKG_PKGDEST}/bin/tailscaled" ||
+        return 1
+
+    printf '%s\n' "${pid}"
+}
+
 start_daemon() {
-    local ts=$(date --iso-8601=second)
-    echo "${ts} Starting ${SERVICE_NAME} with: ${SERVICE_COMMAND}" >${LOG_FILE}
-    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '1,200p;201s,.*,[further tailscaled logs suppressed],p;d' >>${LOG_FILE} &
+    local ts
+
+    ts="$(date --iso-8601=second)"
+    echo "${ts} Starting ${SERVICE_NAME} with: ${SERVICE_COMMAND}" >"${LOG_FILE}"
+    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '1,200p;201s,.*,[further tailscaled logs suppressed],p;d' >>"${LOG_FILE}" &
     # We pipe tailscaled's output to sed, so "$!" retrieves the PID of sed not tailscaled.
     # Use jobs -p to retrieve the PID of the most recent process group leader.
     jobs -p >"${PID_FILE}"
 }
 
 stop_daemon() {
-    if [ -r "${PID_FILE}" ]; then
-        local PID=$(cat "${PID_FILE}")
-        local ts=$(date --iso-8601=second)
-        echo "${ts} Stopping ${SERVICE_NAME} service PID=${PID}" >>${LOG_FILE}
-        kill -TERM $PID >>${LOG_FILE} 2>&1
-        wait_for_status 1 || kill -KILL $PID >>${LOG_FILE} 2>&1
-        rm -f "${PID_FILE}" >/dev/null
+    local pid
+    local current_pid
+    local ts
+
+    pid="$(daemon_pid)" || {
+        rm -f -- "${PID_FILE}" >/dev/null
+        return 0
+    }
+
+    ts=$(date --iso-8601=second)
+    echo "${ts} Stopping ${SERVICE_NAME} service PID=${pid}" >>"${LOG_FILE}"
+    kill -TERM -- "${pid}" >>"${LOG_FILE}" 2>&1 || true
+
+    if ! wait_for_status 1; then
+        current_pid="$(daemon_pid)" || current_pid=""
+
+        if [ "${current_pid}" = "${pid}" ]; then
+            kill -KILL -- "${pid}" >>"${LOG_FILE}" 2>&1 || true
+        fi
     fi
+
+    rm -f -- "${PID_FILE}" >/dev/null
 }
 
 daemon_status() {
-    if [ -r "${PID_FILE}" ]; then
-        local PID=$(cat "${PID_FILE}")
-        if ps -o pid -p ${PID} > /dev/null; then
-            return
-        fi
-        rm -f "${PID_FILE}" >/dev/null
+    if daemon_pid >/dev/null 2>&1; then
+        return 0
     fi
+
+    rm -f -- "${PID_FILE}" >/dev/null
+
     return 1
 }
 
@@ -65,59 +179,1271 @@ wait_for_status() {
     local counter=20
     while [ ${counter} -gt 0 ]; do
         daemon_status
-        [ $? -eq $1 ] && return
+        [ $? -eq "$1" ] && return
         counter=$((counter - 1))
         sleep 1
     done
     return 1
 }
 
-ensure_tun_created() {
-    if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -eq "7" ]; then
-        # TODO(maisem/crawshaw): Disable the tun device in DSM7 for now.
+log_message() {
+    local level="$1"
+    shift
+
+    local ts
+    ts=$(date --iso-8601=second)
+
+    echo "${ts} ${level}: $*" >&2
+    echo "${ts} ${level}: $*" >>"${LOG_FILE}"
+}
+
+sha256_file() {
+    local file="$1"
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${file}" | awk '{print $1}'
         return
     fi
-    # Create the necessary file structure for /dev/net/tun
-    if ([ ! -c /dev/net/tun ]); then
-        if ([ ! -d /dev/net ]); then
-            mkdir -m 755 /dev/net
-        fi
-        mknod /dev/net/tun c 10 200
-        chmod 0755 /dev/net/tun
+
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${file}" | awk '{print $1}'
+        return
     fi
 
-    # Load the tun module if not already loaded
-    if (!(lsmod | grep -q "^tun\s")); then
-        insmod /lib/modules/tun.ko
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "${file}" | awk '{print $NF}'
+        return
     fi
+
+    return 127
 }
+
+bootstrap_state_value() {
+    local key="$1"
+
+    awk -F= -v key="${key}" '
+        $1 == key {
+            sub(/^[^=]*=/, "")
+            print
+            exit
+        }
+    ' "${BOOTSTRAP_STATE_FILE}"
+}
+
+secure_root_path() {
+    local path="$1"
+    local uid
+    local gid
+    local mode
+    local mode_value
+
+    [ ! -L "${path}" ] || return 1
+    [ -e "${path}" ] || return 1
+
+    uid="$(stat -c %u -- "${path}")" ||
+        return 1
+    gid="$(stat -c %g -- "${path}")" ||
+        return 1
+
+    [ "${uid}" = "0" ] && [ "${gid}" = "0" ] ||
+        return 1
+
+    mode="$(stat -c %a -- "${path}")" ||
+        return 1
+
+    mode_value=$((8#${mode}))
+
+    if (( mode_value & 8#022 )); then
+        return 1
+    fi
+
+    return 0
+}
+
+
+secure_root_regular_file() {
+    local path="$1"
+    local expected_mode="$2"
+
+    [ -f "${path}" ] && [ ! -L "${path}" ] || return 1
+    [ "$(stat -c %h -- "${path}")" = "1" ] || return 1
+    [ "$(stat -c %a -- "${path}")" = "${expected_mode}" ] || return 1
+    secure_root_path "${path}"
+}
+
+
+manifest_file_digest() {
+    local wanted="$1"
+
+    awk -v wanted="${wanted}" '
+        NR == 1 {
+            if ($0 != "tailscale-synology-root-payload-v1") {
+                exit 2
+            }
+            next
+        }
+
+        $1 == "file" && $4 == wanted {
+            if (found) {
+                exit 2
+            }
+            digest = $3
+            found = 1
+        }
+
+        END {
+            if (!found) {
+                exit 1
+            }
+            print digest
+        }
+    ' "${ROOT_PAYLOAD_MANIFEST}"
+}
+
+
+bootstrap_is_current() {
+    local stored_manifest_hash
+    local current_manifest_hash
+    local expected_binary_hash
+    local expected_bootstrap_hash
+    local expected_privilege_hash
+    local target_real
+
+    if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -ne "7" ]; then
+        return 0
+    fi
+
+    [ -r "${BOOTSTRAP_STATE_FILE}" ] || return 1
+    [ -r "${ROOT_PAYLOAD_MANIFEST}" ] || return 1
+    [ -r "${ACTIVE_PRIVILEGE_FILE}" ] || return 1
+    [ -r "${ROOT_PRIVILEGE_TEMPLATE}" ] || return 1
+    [ -x "${SYNOPKG_PKGDEST}/bin/tailscaled" ] || return 1
+
+    target_real="$(
+        readlink -f -- "${SYNOPKG_PKGDEST}"
+    )" || return 1
+
+    secure_root_path "${target_real}" ||
+        return 1
+
+    secure_root_regular_file "${SYNOPKG_PKGDEST}/bin/tailscaled" 755 ||
+        return 1
+
+    secure_root_regular_file "${ACTIVE_PRIVILEGE_FILE}" 644 ||
+        return 1
+
+    secure_root_regular_file "${ROOT_PRIVILEGE_TEMPLATE}" 644 ||
+        return 1
+
+    secure_root_regular_file "${BOOTSTRAP_STATE_FILE}" 644 ||
+        return 1
+
+    secure_root_regular_file "${ROOT_PAYLOAD_MANIFEST}" 644 ||
+        return 1
+
+    secure_root_regular_file "${BOOTSTRAP_SCRIPT}" 755 ||
+        return 1
+
+    [ "$(bootstrap_state_value schema)" = "2" ] || return 1
+    [ "$(bootstrap_state_value mode)" = "root" ] || return 1
+
+    stored_manifest_hash="$(bootstrap_state_value manifest_sha256)"
+    [ -n "${stored_manifest_hash}" ] || return 1
+    current_manifest_hash="$(sha256_file "${ROOT_PAYLOAD_MANIFEST}")" || return 1
+    [ "${stored_manifest_hash}" = "${current_manifest_hash}" ] || return 1
+
+    expected_binary_hash="$(manifest_file_digest target/bin/tailscaled)" || return 1
+    [ "${expected_binary_hash}" = "$(sha256_file "${SYNOPKG_PKGDEST}/bin/tailscaled")" ] ||
+        return 1
+
+    expected_privilege_hash="$(manifest_file_digest conf/privilege.bootstrap-root)" || return 1
+    [ "${expected_privilege_hash}" = "$(sha256_file "${ROOT_PRIVILEGE_TEMPLATE}")" ] ||
+        return 1
+
+    cmp -s \
+        "${ACTIVE_PRIVILEGE_FILE}" \
+        "${ROOT_PRIVILEGE_TEMPLATE}" ||
+        return 1
+
+    expected_bootstrap_hash="$(manifest_file_digest scripts/tailscale-synology-bootstrap)" || return 1
+    [ "${expected_bootstrap_hash}" = "$(sha256_file "${BOOTSTRAP_SCRIPT}")" ] ||
+        return 1
+
+    TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PKG_ROOT}" \
+        "${BOOTSTRAP_SCRIPT}" verify-current \
+        >/dev/null 2>&1 ||
+        return 1
+
+    return 0
+}
+
+log_bootstrap_required() {
+    log_message NOTICE \
+        "Tailscale is installed but requires administrator bootstrap."
+
+    log_message NOTICE \
+        "Run: ${BOOTSTRAP_COMMAND}"
+}
+
+
+check_iptables_chain() {
+    local table="$1"
+    local chain="$2"
+    local output
+    local status
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t "${table}" \
+            -S \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot access iptables ${table} table: ${output}"
+        return 1
+    fi
+
+    if ! printf '%s\n' "${output}" |
+        awk -v wanted="${chain}" '
+            ($1 == "-P" || $1 == "-N") &&
+            $2 == wanted {
+                found = 1
+                exit
+            }
+
+            END {
+                exit found ? 0 : 1
+            }
+        '
+    then
+        log_message ERROR \
+            "required iptables chain ${table}/${chain} is unavailable"
+        return 1
+    fi
+
+    return 0
+}
+
+
+cleanup_iptables_rule_preflight() {
+    local table="$1"
+    local chain="$2"
+    local failed=0
+
+    "${IPTABLES_BIN}" \
+        -t "${table}" \
+        -F "${chain}" \
+        >/dev/null 2>&1 ||
+        failed=1
+
+    "${IPTABLES_BIN}" \
+        -t "${table}" \
+        -X "${chain}" \
+        >/dev/null 2>&1 ||
+        failed=1
+
+    return "${failed}"
+}
+
+
+check_iptables_rule_support() {
+    local description="$1"
+    local table="$2"
+    local intended_chain="$3"
+    local chain="ts-pf-rule-$$"
+    local output
+    local status
+
+    shift 3
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t "${table}" \
+            -N "${chain}" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot create temporary ${table} preflight chain for ${description}: ${output}"
+        return 1
+    fi
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t "${table}" \
+            -A "${chain}" \
+            "$@" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        cleanup_iptables_rule_preflight \
+            "${table}" \
+            "${chain}" ||
+            true
+
+        log_message ERROR \
+            "iptables prerequisite ${description} for ${table}/${intended_chain} failed: ${output}"
+        return 1
+    fi
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t "${table}" \
+            -C "${chain}" \
+            "$@" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        cleanup_iptables_rule_preflight \
+            "${table}" \
+            "${chain}" ||
+            true
+
+        log_message ERROR \
+            "cannot verify iptables prerequisite ${description}: ${output}"
+        return 1
+    fi
+
+    if ! cleanup_iptables_rule_preflight \
+        "${table}" \
+        "${chain}"
+    then
+        log_message ERROR \
+            "cannot remove temporary ${table} preflight chain for ${description}"
+        return 1
+    fi
+
+    return 0
+}
+
+
+cleanup_tailscale_nat_preflight() {
+    local chain="$1"
+    local after_count
+    local before_count
+    local failed=0
+    local parent
+    local parents
+    local updated_parents
+
+    parents="$(tailscale_nat_hook_parents "${chain}")" ||
+        failed=1
+
+    while [ "${failed}" -eq 0 ] && [ -n "${parents}" ]; do
+        before_count="$(
+            printf '%s\n' "${parents}" |
+                awk 'NF { count++ } END { print count + 0 }'
+        )"
+        parent="$(printf '%s\n' "${parents}" | awk 'NF { print; exit }')"
+
+        if ! "${IPTABLES_BIN}" \
+            -t nat \
+            -D "${parent}" \
+            -j "${chain}" \
+            >/dev/null 2>&1
+        then
+            failed=1
+            break
+        fi
+
+        updated_parents="$(tailscale_nat_hook_parents "${chain}")" || {
+            failed=1
+            break
+        }
+        after_count="$(
+            printf '%s\n' "${updated_parents}" |
+                awk 'NF { count++ } END { print count + 0 }'
+        )"
+
+        if [ "${after_count}" -ge "${before_count}" ]; then
+            log_message ERROR \
+                "iptables reported successful deletion from nat/${parent}, but the ${chain} hook did not change"
+            failed=1
+            break
+        fi
+
+        parents="${updated_parents}"
+    done
+
+    "${IPTABLES_BIN}" \
+        -t nat \
+        -F "${chain}" \
+        >/dev/null 2>&1 ||
+        failed=1
+
+    "${IPTABLES_BIN}" \
+        -t nat \
+        -X "${chain}" \
+        >/dev/null 2>&1 ||
+        failed=1
+
+    return "${failed}"
+}
+
+
+tailscale_nat_hook_parents() {
+    local chain="$1"
+    local output
+    local status
+
+    output="$("${IPTABLES_BIN}" -t nat -S 2>&1)"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot inspect temporary NAT hooks for ${chain}: ${output}"
+        return 1
+    fi
+
+    printf '%s\n' "${output}" |
+        awk -v wanted="${chain}" '
+            $1 == "-A" &&
+            ($2 == "POSTROUTING" || $2 == "DEFAULT_POSTROUTING") {
+                for (field = 3; field < NF; field++) {
+                    if ($field == "-j" && $(field + 1) == wanted) {
+                        print $2
+                        break
+                    }
+                }
+            }
+        '
+}
+
+
+tailscale_nat_preflight_test_checkpoint() {
+    :
+}
+
+
+check_tailscale_nat_topology() (
+    local chain="ts-pf-nat-$$"
+    local cleanup_armed=0
+    local output
+    local status
+
+    # shellcheck disable=SC2329
+    cleanup_on_exit() {
+        if [ "${cleanup_armed}" -eq 1 ]; then
+            cleanup_tailscale_nat_preflight "${chain}" ||
+                true
+        fi
+    }
+
+    trap cleanup_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t nat \
+            -N "${chain}" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot create temporary NAT preflight chain: ${output}"
+        return 1
+    fi
+
+    cleanup_armed=1
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t nat \
+            -I POSTROUTING \
+            1 \
+            -j "${chain}" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot hook a temporary chain from nat/POSTROUTING: ${output}"
+        return 1
+    fi
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t nat \
+            -C POSTROUTING \
+            -j "${chain}" \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot verify the temporary nat/POSTROUTING hook: ${output}"
+        return 1
+    fi
+
+    if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+        tailscale_nat_preflight_test_checkpoint
+    fi
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t nat \
+            -A "${chain}" \
+            -m mark \
+            --mark 0xfe0000/0xff0000 \
+            -j MASQUERADE \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot add a marked MASQUERADE rule: ${output}"
+        return 1
+    fi
+
+    output="$(
+        "${IPTABLES_BIN}" \
+            -t nat \
+            -C "${chain}" \
+            -m mark \
+            --mark 0xfe0000/0xff0000 \
+            -j MASQUERADE \
+            2>&1
+    )"
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot verify the marked MASQUERADE rule: ${output}"
+        return 1
+    fi
+
+    cleanup_tailscale_nat_preflight "${chain}"
+    status=$?
+    cleanup_armed=0
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot remove the temporary NAT preflight topology"
+        return 1
+    fi
+
+    trap - EXIT INT TERM
+
+    return 0
+)
+
+check_netfilter_prerequisites() {
+    if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -ne "7" ]; then
+        return 0
+    fi
+
+    IPTABLES_BIN="$(command -v iptables 2>/dev/null)" || {
+        log_message ERROR \
+            "iptables was not found in PATH"
+        return 1
+    }
+
+    check_iptables_chain filter INPUT ||
+        return 1
+
+    check_iptables_chain filter FORWARD ||
+        return 1
+
+    check_iptables_chain nat POSTROUTING ||
+        return 1
+
+    check_iptables_chain mangle PREROUTING ||
+        return 1
+
+    check_iptables_chain mangle OUTPUT ||
+        return 1
+
+    check_iptables_chain mangle FORWARD ||
+        return 1
+
+    check_iptables_rule_support \
+        "MARK target" \
+        filter \
+        FORWARD \
+        -j MARK --set-mark 0x40000/0xff0000 ||
+        return 1
+
+    check_iptables_rule_support \
+        "mark match" \
+        filter \
+        FORWARD \
+        -m mark --mark 0x40000/0xff0000 \
+        -j ACCEPT ||
+        return 1
+
+    check_iptables_rule_support \
+        "conntrack match" \
+        filter \
+        FORWARD \
+        -m conntrack \
+        ! --ctstate ESTABLISHED,RELATED \
+        -j DROP ||
+        return 1
+
+    check_iptables_rule_support \
+        "CONNMARK restore target" \
+        mangle \
+        PREROUTING \
+        -m conntrack \
+        --ctstate ESTABLISHED,RELATED \
+        -j CONNMARK \
+        --restore-mark \
+        --nfmask 0xff0000 \
+        --ctmask 0xff0000 ||
+        return 1
+
+    check_iptables_rule_support \
+        "CONNMARK save target" \
+        mangle \
+        OUTPUT \
+        -m conntrack \
+        --ctstate NEW \
+        -m mark \
+        ! --mark 0x0/0xff0000 \
+        -j CONNMARK \
+        --save-mark \
+        --nfmask 0xff0000 \
+        --ctmask 0xff0000 ||
+        return 1
+
+    check_tailscale_nat_topology ||
+        return 1
+
+    check_iptables_rule_support \
+        "TCPMSS target" \
+        mangle \
+        FORWARD \
+        -p tcp \
+        --tcp-flags SYN,RST SYN \
+        -j TCPMSS \
+        --clamp-mss-to-pmtu ||
+        return 1
+
+    return 0
+}
+
+tun_device_is_ready() {
+    [ -c "${TUN_DEVICE}" ]
+}
+
+
+tun_driver_available() {
+    [ -r "${TUN_PROC_MISC}" ] ||
+        return 1
+
+    awk '
+        $1 == "200" && $2 == "tun" {
+            found = 1
+        }
+
+        END {
+            exit found ? 0 : 1
+        }
+    ' "${TUN_PROC_MISC}"
+}
+
+
+try_load_tun_driver() {
+    local modprobe_bin
+
+    modprobe_bin="$(
+        command -v modprobe 2>/dev/null
+    )" || return 1
+
+    "${modprobe_bin}" \
+        tun \
+        >/dev/null 2>&1
+}
+
+
+ensure_tun_created() {
+    local attempt=1
+    local tun_directory="${TUN_DEVICE%/*}"
+
+    case "${TUN_WAIT_ATTEMPTS}" in
+    ''|*[!0-9]*|0)
+        log_message ERROR \
+            "TAILSCALE_SYNOLOGY_TUN_WAIT_ATTEMPTS must be a positive integer"
+        return 1
+        ;;
+    esac
+
+    case "${TUN_WAIT_SECONDS}" in
+    ''|*[!0-9]*)
+        log_message ERROR \
+            "TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS must be a non-negative integer"
+        return 1
+        ;;
+    esac
+
+    while [ "${attempt}" -le "${TUN_WAIT_ATTEMPTS}" ]; do
+        if tun_device_is_ready; then
+            if ! chmod 0666 "${TUN_DEVICE}"; then
+                log_message ERROR \
+                    "cannot set permissions on ${TUN_DEVICE}"
+                return 1
+            fi
+
+            return 0
+        fi
+
+        if ! tun_driver_available; then
+            try_load_tun_driver ||
+                true
+        fi
+
+        if tun_driver_available; then
+            if ! mkdir -p -- "${tun_directory}"; then
+                log_message ERROR \
+                    "cannot create TUN device directory ${tun_directory}"
+                return 1
+            fi
+
+            if ! chmod 0755 "${tun_directory}"; then
+                log_message ERROR \
+                    "cannot set permissions on ${tun_directory}"
+                return 1
+            fi
+
+            if [ -e "${TUN_DEVICE}" ] ||
+                [ -L "${TUN_DEVICE}" ]
+            then
+                if ! rm -f -- "${TUN_DEVICE}"; then
+                    log_message ERROR \
+                        "cannot replace invalid TUN device path ${TUN_DEVICE}"
+                    return 1
+                fi
+            fi
+
+            mknod \
+                "${TUN_DEVICE}" \
+                c \
+                10 \
+                200 \
+                >/dev/null 2>&1 ||
+                true
+
+            if tun_device_is_ready; then
+                if ! chmod 0666 "${TUN_DEVICE}"; then
+                    log_message ERROR \
+                        "cannot set permissions on ${TUN_DEVICE}"
+                    return 1
+                fi
+
+                log_message INFO \
+                    "created kernel TUN device ${TUN_DEVICE}"
+
+                return 0
+            fi
+        fi
+
+        if [ "${attempt}" -lt "${TUN_WAIT_ATTEMPTS}" ]; then
+            sleep "${TUN_WAIT_SECONDS}"
+        fi
+
+        attempt=$((attempt + 1))
+    done
+
+    if tun_driver_available; then
+        log_message ERROR \
+            "kernel TUN driver is registered, but ${TUN_DEVICE} could not be created"
+    else
+        log_message ERROR \
+            "kernel TUN driver is unavailable after ${TUN_WAIT_ATTEMPTS} attempts"
+    fi
+
+    return 1
+}
+
+set_sysctl_value() {
+    local key="$1"
+    local value="$2"
+    local output
+    local status
+
+    output="$(
+        sysctl \
+            -w \
+            "${key}=${value}" \
+            2>&1
+    )"
+
+    status=$?
+
+    if [ "${status}" -ne 0 ]; then
+        log_message ERROR \
+            "cannot set ${key}=${value}: ${output}"
+        return 1
+    fi
+
+    log_message INFO \
+        "applied ${output}"
+
+    return 0
+}
+
+
+apply_routing_sysctls() {
+    set_sysctl_value \
+        net.ipv4.ip_forward \
+        1 ||
+        return 1
+
+    if [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+        set_sysctl_value \
+            net.ipv6.conf.all.forwarding \
+            1 ||
+            return 1
+    fi
+
+    if [ -e /proc/sys/net/ipv4/conf/all/src_valid_mark ]; then
+        set_sysctl_value \
+            net.ipv4.conf.all.src_valid_mark \
+            1 ||
+            return 1
+    fi
+
+    return 0
+}
+
+
+wait_for_localapi() {
+    local counter="${NETFILTER_LOCALAPI_ATTEMPTS}"
+
+    while [ "${counter}" -gt 0 ]; do
+        if "${TAILSCALE_BIN}" \
+            --socket="${SOCKET_FILE}" \
+            debug prefs \
+            >/dev/null 2>&1
+        then
+            return 0
+        fi
+
+        if ! daemon_status; then
+            log_message ERROR \
+                "tailscaled exited while waiting for LocalAPI"
+            return 1
+        fi
+
+        counter=$((counter - 1))
+        sleep 1
+    done
+
+    log_message ERROR \
+        "Tailscale LocalAPI did not become ready after ${NETFILTER_LOCALAPI_ATTEMPTS} seconds"
+
+    return 1
+}
+
+
+reconciler_pid() {
+    local pid=""
+
+    if ! reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}"; then
+        return 1
+    fi
+
+    IFS= read -r pid <"${RECONCILER_PID_FILE}" ||
+        pid=""
+
+    case "${pid}" in
+    ''|*[!0-9]*)
+        return 1
+        ;;
+    esac
+
+    kill -0 -- "${pid}" >/dev/null 2>&1 ||
+        return 1
+
+    process_cmdline_has_arg "${pid}" "${RECONCILER_SCRIPT}" ||
+        return 1
+
+    printf '%s\n' "${pid}"
+}
+
+
+reconciler_status() {
+    reconciler_pid >/dev/null 2>&1
+}
+
+
+reconciler_runtime_owner_is_root() {
+    local path="$1"
+
+    if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+        return 0
+    fi
+
+    [ "$(stat -c %u -- "${path}")" = "0" ] &&
+        [ "$(stat -c %g -- "${path}")" = "0" ]
+}
+
+
+reconciler_runtime_dir_is_secure() {
+    [ -d "${RECONCILER_RUNTIME_DIR}" ] &&
+        [ ! -L "${RECONCILER_RUNTIME_DIR}" ] &&
+        [ "$(stat -c %a -- "${RECONCILER_RUNTIME_DIR}")" = "700" ] &&
+        reconciler_runtime_owner_is_root "${RECONCILER_RUNTIME_DIR}"
+}
+
+
+reconciler_runtime_file_is_secure() {
+    local path="$1"
+
+    [ -f "${path}" ] &&
+        [ ! -L "${path}" ] &&
+        [ "$(stat -c %h -- "${path}")" = "1" ] &&
+        [ "$(stat -c %a -- "${path}")" = "600" ] &&
+        reconciler_runtime_owner_is_root "${path}"
+}
+
+
+ensure_reconciler_runtime_dir() {
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+
+    if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
+        [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
+        mkdir -m 0700 -- "${RECONCILER_RUNTIME_DIR}" || return 1
+        chown root:root "${RECONCILER_RUNTIME_DIR}" || return 1
+    fi
+
+    reconciler_runtime_dir_is_secure || return 1
+
+    if [ -e "${RECONCILER_PENDING_FILE}" ] ||
+        [ -L "${RECONCILER_PENDING_FILE}" ]; then
+        reconciler_runtime_file_is_secure "${RECONCILER_PENDING_FILE}" || return 1
+    fi
+
+    return 0
+}
+
+
+cleanup_stale_reconciler_pid() {
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+
+    if [ ! -e "${RECONCILER_PID_FILE}" ] &&
+        [ ! -L "${RECONCILER_PID_FILE}" ]; then
+        return 0
+    fi
+
+    reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
+    reconciler_pid >/dev/null 2>&1 && return 0
+    rm -f -- "${RECONCILER_PID_FILE}"
+}
+
+
+cleanup_reconciler_runtime_dir() {
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+
+    if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
+        [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
+        return 0
+    fi
+
+    reconciler_runtime_dir_is_secure || return 1
+    reconciler_status && return 1
+    cleanup_stale_reconciler_pid || return 1
+
+    if [ -e "${RECONCILER_PENDING_FILE}" ] ||
+        [ -L "${RECONCILER_PENDING_FILE}" ]; then
+        reconciler_runtime_file_is_secure "${RECONCILER_PENDING_FILE}" || return 1
+        rm -f -- "${RECONCILER_PENDING_FILE}" || return 1
+    fi
+
+    rmdir -- "${RECONCILER_RUNTIME_DIR}"
+}
+
+
+terminate_reconciler_process() {
+    local pid="$1"
+    local counter="$2"
+    local kill_wait=2
+
+    kill -0 -- "${pid}" >/dev/null 2>&1 ||
+        return 0
+    process_cmdline_has_arg "${pid}" "${RECONCILER_SCRIPT}" ||
+        return 1
+
+    kill -TERM -- "${pid}" >/dev/null 2>&1 ||
+        true
+
+    while [ "${counter}" -gt 0 ] &&
+        kill -0 -- "${pid}" >/dev/null 2>&1
+    do
+        counter=$((counter - 1))
+        sleep 1
+    done
+
+    if kill -0 -- "${pid}" >/dev/null 2>&1; then
+        if ! process_cmdline_has_arg "${pid}" "${RECONCILER_SCRIPT}"; then
+            wait "${pid}" >/dev/null 2>&1 ||
+                true
+            ! kill -0 -- "${pid}" >/dev/null 2>&1
+            return $?
+        fi
+
+        log_message WARNING \
+            "netfilter reconciler did not stop after SIGTERM; sending SIGKILL"
+        kill -KILL -- "${pid}" >/dev/null 2>&1 ||
+            true
+
+        wait "${pid}" >/dev/null 2>&1 ||
+            true
+
+        while [ "${kill_wait}" -gt 0 ] &&
+            kill -0 -- "${pid}" >/dev/null 2>&1
+        do
+            kill_wait=$((kill_wait - 1))
+            sleep 1
+        done
+    fi
+
+    ! kill -0 -- "${pid}" >/dev/null 2>&1
+}
+
+
+start_reconciler() {
+    local pid
+    local counter="${RECONCILER_START_ATTEMPTS}"
+    local stable_checks=0
+
+    ensure_reconciler_runtime_dir || {
+        log_message ERROR \
+            "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
+        return 1
+    }
+
+    if reconciler_status; then
+        return 0
+    fi
+
+    [ -x "${RECONCILER_SCRIPT}" ] || {
+        log_message ERROR \
+            "netfilter reconciler is unavailable: ${RECONCILER_SCRIPT}"
+        return 1
+    }
+
+    secure_root_path "${RECONCILER_SCRIPT}" || {
+        log_message ERROR \
+            "netfilter reconciler ownership or mode is unsafe: ${RECONCILER_SCRIPT}"
+        return 1
+    }
+
+    cleanup_stale_reconciler_pid ||
+        return 1
+
+    TAILSCALE_RECONCILER_PKGVAR="${PKGVAR}" \
+    TAILSCALE_RECONCILER_RUNTIME_DIR="${RECONCILER_RUNTIME_DIR}" \
+    TAILSCALE_RECONCILER_TAILSCALE_BIN="${TAILSCALE_BIN}" \
+    TAILSCALE_RECONCILER_SOCKET_FILE="${SOCKET_FILE}" \
+    TAILSCALE_RECONCILER_PID_FILE="${RECONCILER_PID_FILE}" \
+    TAILSCALE_RECONCILER_PENDING_FILE="${RECONCILER_PENDING_FILE}" \
+        "${RECONCILER_SCRIPT}" &
+
+    pid=$!
+
+    if ! (
+        umask 077
+        printf '%s\n' "${pid}" >"${RECONCILER_PID_FILE}"
+    ) ||
+        ! chown root:root "${RECONCILER_PID_FILE}" ||
+        ! chmod 0600 "${RECONCILER_PID_FILE}"; then
+        log_message ERROR \
+            "cannot secure netfilter reconciler PID state"
+        terminate_reconciler_process "${pid}" 2 ||
+            log_message ERROR \
+                "cannot stop reconciler after PID-state failure"
+        cleanup_stale_reconciler_pid ||
+            true
+        return 1
+    fi
+
+    while [ "${counter}" -gt 0 ]; do
+        if reconciler_status; then
+            stable_checks=$((stable_checks + 1))
+
+            if [ "${stable_checks}" -ge 2 ]; then
+                log_message INFO \
+                    "started stable netfilter reconciler PID=${pid}"
+                return 0
+            fi
+        else
+            stable_checks=0
+        fi
+
+        counter=$((counter - 1))
+
+        if [ "${counter}" -gt 0 ]; then
+            sleep 1
+        fi
+    done
+
+    log_message ERROR \
+        "netfilter reconciler did not remain running"
+
+    terminate_reconciler_process "${pid}" 2 ||
+        log_message ERROR \
+            "cannot stop unstable netfilter reconciler"
+
+    cleanup_stale_reconciler_pid ||
+        true
+
+    return 1
+}
+
+
+stop_reconciler() {
+    local pid=""
+
+    pid="$(reconciler_pid)" || {
+        cleanup_stale_reconciler_pid
+        return $?
+    }
+
+    log_message INFO \
+        "stopping netfilter reconciler PID=${pid}"
+
+    terminate_reconciler_process "${pid}" 20 || {
+        log_message ERROR \
+            "netfilter reconciler exit could not be confirmed"
+        return 1
+    }
+
+    cleanup_stale_reconciler_pid ||
+        return 1
+
+    return 0
+}
+
+
+service_status() {
+    if daemon_status; then
+        echo "${SERVICE_NAME} is running"
+
+        if [ "$(id -u 2>/dev/null)" != "0" ]; then
+            echo "netfilter reconciler status requires root"
+            return 0
+        fi
+
+        if reconciler_status; then
+            echo "netfilter reconciler is running"
+            return 0
+        fi
+
+        echo "netfilter reconciler is not running"
+        return 1
+    fi
+
+    if ! bootstrap_is_current; then
+        echo "${SERVICE_NAME} requires administrator bootstrap"
+        echo "Run: ${BOOTSTRAP_COMMAND}"
+        return 0
+    fi
+
+    echo "${SERVICE_NAME} is not running"
+    return 3
+}
+
 
 case $1 in
 start)
     if daemon_status; then
         exit 0
     else
-        ensure_tun_created
+        if ! bootstrap_is_current; then
+            log_bootstrap_required
+            exit 0
+        fi
+
+        if [ "$(id -u 2>/dev/null)" != "0" ]; then
+            log_message ERROR \
+                "bootstrap state is current, but DSM did not start the package as root"
+            exit 1
+        fi
+
+        if ! ensure_reconciler_runtime_dir; then
+            log_message ERROR \
+                "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
+            exit 1
+        fi
+
+        if ! ensure_tun_created; then
+            exit 1
+        fi
+
+        if ! apply_routing_sysctls; then
+            exit 1
+        fi
+
+        if ! check_netfilter_prerequisites; then
+            exit 1
+        fi
+
         start_daemon
-        exit $?
+
+        if ! wait_for_status 0; then
+            log_message ERROR \
+                "tailscaled did not remain running after startup"
+            stop_daemon
+            exit 1
+        fi
+
+        if ! wait_for_localapi; then
+            stop_daemon
+            exit 1
+        fi
+
+        if ! start_reconciler; then
+            stop_daemon
+            exit 1
+        fi
+
+        exit 0
     fi
     ;;
 stop)
-    if daemon_status; then
-        stop_daemon
-        exit $?
-    else
-        exit 0
+    STOP_STATUS=0
+
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        if reconciler_status; then
+            stop_reconciler ||
+                STOP_STATUS=1
+        else
+            cleanup_stale_reconciler_pid ||
+                STOP_STATUS=1
+        fi
     fi
+
+    if daemon_status; then
+        stop_daemon ||
+            STOP_STATUS=1
+    fi
+
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        cleanup_reconciler_runtime_dir ||
+            STOP_STATUS=1
+    fi
+
+    exit "${STOP_STATUS}"
     ;;
 status)
-    if daemon_status; then
-        echo "${SERVICE_NAME} is running"
-        exit 0
-    else
-        echo "${SERVICE_NAME} is not running"
-        exit 3
-    fi
+    service_status
+    exit $?
     ;;
 log)
     exit 0

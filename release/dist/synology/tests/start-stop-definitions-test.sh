@@ -1,0 +1,492 @@
+#!/bin/bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(
+    cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
+        pwd
+)"
+
+REPO_ROOT="$(
+    cd -- "${SCRIPT_DIR}/../../../.." &&
+        pwd
+)"
+
+START_STOP_SOURCE="${REPO_ROOT}/release/dist/synology/files/scripts/start-stop-status"
+
+TEST_ROOT="$(mktemp -d)"
+
+cleanup() {
+    rm -rf -- "${TEST_ROOT}"
+}
+
+trap cleanup EXIT
+
+DEFINITIONS="${TEST_ROOT}/start-stop-definitions.sh"
+STDOUT_FILE="${TEST_ROOT}/stdout"
+STDERR_FILE="${TEST_ROOT}/stderr"
+
+mkdir -p \
+    "${TEST_ROOT}/package/conf/root-control" \
+    "${TEST_ROOT}/package/scripts" \
+    "${TEST_ROOT}/proc" \
+    "${TEST_ROOT}/pkgvar" \
+    "${TEST_ROOT}/pkgdest/bin"
+
+cat >"${TEST_ROOT}/pkgdest/bin/tailscaled" <<'TAILSCALED'
+#!/bin/sh
+exit 0
+TAILSCALED
+
+cat >"${TEST_ROOT}/unrelated" <<'UNRELATED'
+#!/bin/sh
+exit 0
+UNRELATED
+
+cat >"${TEST_ROOT}/package/scripts/tailscale-netfilter-reconciler" <<'RECONCILER'
+#!/bin/bash
+exit 0
+RECONCILER
+
+cat >"${TEST_ROOT}/package/scripts/tailscale-synology-bootstrap" <<'BOOTSTRAP'
+#!/bin/bash
+printf '%s\n' "$1" >"${TAILSCALE_TEST_BOOTSTRAP_CALL}"
+test "$1" = verify-current
+BOOTSTRAP
+
+printf 'state\n' >"${TEST_ROOT}/package/conf/root-control/root-bootstrap.state"
+printf 'manifest\n' >"${TEST_ROOT}/package/conf/root-payload.manifest"
+printf 'root privilege\n' >"${TEST_ROOT}/package/conf/privilege"
+printf 'root privilege\n' >"${TEST_ROOT}/package/conf/privilege.bootstrap-root"
+
+chmod 0755 \
+    "${TEST_ROOT}/pkgdest/bin/tailscaled" \
+    "${TEST_ROOT}/unrelated" \
+    "${TEST_ROOT}/package/scripts/tailscale-synology-bootstrap" \
+    "${TEST_ROOT}/package/scripts/tailscale-netfilter-reconciler"
+
+awk '
+    /^case \$1 in/ {
+        exit
+    }
+
+    {
+        print
+    }
+' "${START_STOP_SOURCE}" >"${DEFINITIONS}"
+
+set +e
+
+# The single-quoted script is intentionally expanded by the nested Bash.
+# shellcheck disable=SC2016
+env \
+    SYNOPKG_DSM_VERSION_MAJOR=7 \
+    SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar" \
+    SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest" \
+    SYNOPKG_PKGNAME=Tailscale \
+    TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${TEST_ROOT}/package" \
+    TAILSCALE_SYNOLOGY_RUNTIME_DIR="${TEST_ROOT}/run/tailscale-synology" \
+    TAILSCALE_SYNOLOGY_PROC_ROOT="${TEST_ROOT}/proc" \
+    TAILSCALE_SYNOLOGY_TEST_MODE=1 \
+    TAILSCALE_TEST_BOOTSTRAP_CALL="${TEST_ROOT}/bootstrap-call" \
+    bash -u -c '
+        source "$1"
+
+        secure_root_path() {
+            return 0
+        }
+
+        secure_root_regular_file() {
+            return 0
+        }
+
+        bootstrap_state_value() {
+            case "$1" in
+            schema) printf "2\n" ;;
+            mode) printf "root\n" ;;
+            manifest_sha256) printf "manifest-hash\n" ;;
+            esac
+        }
+
+        manifest_file_digest() {
+            case "$1" in
+            target/bin/tailscaled) printf "tailscaled-hash\n" ;;
+            conf/privilege.bootstrap-root) printf "privilege-hash\n" ;;
+            scripts/tailscale-synology-bootstrap) printf "bootstrap-hash\n" ;;
+            *) return 1 ;;
+            esac
+        }
+
+        sha256_file() {
+            case "$1" in
+            "$ROOT_PAYLOAD_MANIFEST") printf "manifest-hash\n" ;;
+            "$SYNOPKG_PKGDEST/bin/tailscaled") printf "tailscaled-hash\n" ;;
+            "$ROOT_PRIVILEGE_TEMPLATE") printf "privilege-hash\n" ;;
+            "$BOOTSTRAP_SCRIPT") printf "bootstrap-hash\n" ;;
+            *) return 1 ;;
+            esac
+        }
+
+        if ! bootstrap_is_current; then
+            printf "ERROR: complete payload verification was rejected\n" >&2
+            exit 58
+        fi
+
+        if [ "$(cat "$TAILSCALE_TEST_BOOTSTRAP_CALL")" != verify-current ]; then
+            printf "ERROR: lifecycle did not invoke complete payload verifier\n" >&2
+            exit 59
+        fi
+
+        printf "payload-verification-pass\n"
+
+        mkdir -p "$RECONCILER_RUNTIME_DIR"
+        chmod 0700 "$RECONCILER_RUNTIME_DIR"
+
+        printf "%s\n" \
+            "$NETFILTER_LOCALAPI_ATTEMPTS" \
+            "$TUN_WAIT_ATTEMPTS" \
+            "$TUN_WAIT_SECONDS" \
+            "$RECONCILER_START_ATTEMPTS" \
+            "$BOOTSTRAP_COMMAND" \
+            "$BOOTSTRAP_STATE_FILE" \
+            "$RECONCILER_RUNTIME_DIR" \
+            "$RECONCILER_PID_FILE" \
+            "$RECONCILER_PENDING_FILE" \
+            "$SOCKET_FILE" \
+            "${RECONCILER_LOG_FILE-unset}"
+
+        mkdir -p "$PROC_ROOT/$$"
+
+        printf "%s\n" "$$" >"$PID_FILE"
+        ln -sfn "$2/unrelated" "$PROC_ROOT/$$/exe"
+
+        if daemon_status; then
+            printf "ERROR: unrelated process accepted as tailscaled\n" >&2
+            exit 41
+        fi
+
+        printf "%s\n" "$$" >"$PID_FILE"
+        ln -sfn "$SYNOPKG_PKGDEST/bin/tailscaled" "$PROC_ROOT/$$/exe"
+
+        if ! daemon_status; then
+            printf "ERROR: matching tailscaled process was rejected\n" >&2
+            exit 42
+        fi
+
+        printf "%s\n" "$$" >"$RECONCILER_PID_FILE"
+        chmod 0600 "$RECONCILER_PID_FILE"
+        printf "%s\0" /bin/bash "$2/unrelated" >"$PROC_ROOT/$$/cmdline"
+
+        if reconciler_status; then
+            printf "ERROR: unrelated process accepted as reconciler\n" >&2
+            exit 43
+        fi
+
+        if [ ! -e "$RECONCILER_PID_FILE" ]; then
+            printf "ERROR: reconciler status removed a stale PID file\n" >&2
+            exit 48
+        fi
+
+        printf "%s\n" "$$" >"$RECONCILER_PID_FILE"
+        chmod 0600 "$RECONCILER_PID_FILE"
+        printf "%s\0" /bin/bash "$RECONCILER_SCRIPT" >"$PROC_ROOT/$$/cmdline"
+
+        if ! reconciler_status; then
+            printf "ERROR: matching reconciler process was rejected\n" >&2
+            exit 44
+        fi
+
+        printf "identity-checks-pass\n"
+
+        PROC_ROOT=/proc
+        RECONCILER_START_ATTEMPTS=2
+
+        printf "%s\n" \
+            "#!/bin/bash" \
+            "sleep 0.2" \
+            "exit 0" \
+            >"$RECONCILER_SCRIPT"
+
+        secure_root_path() {
+            return 0
+        }
+
+        id() {
+            if [ "${1:-}" = "-u" ]; then
+                printf "0\n"
+                return 0
+            fi
+            command id "$@"
+        }
+
+        if start_reconciler 2>/dev/null; then
+            printf "ERROR: short-lived reconciler passed startup stability check\n" >&2
+            exit 45
+        fi
+
+        printf "stability-check-pass\n"
+
+        printf "%s\n" \
+            "#!/bin/bash" \
+            "printf \"%s\\n\" \"\$\$\" >\"$2/orphan-candidate\"" \
+            "trap \"exit 0\" TERM" \
+            "while :; do sleep 1; done" \
+            >"$RECONCILER_SCRIPT"
+
+        chown() {
+            case "${*: -1}" in
+            "$RECONCILER_PID_FILE") return 1 ;;
+            esac
+            command chown "$@"
+        }
+
+        if start_reconciler 2>/dev/null; then
+            printf "ERROR: reconciler startup accepted PID ownership failure\n" >&2
+            exit 60
+        fi
+
+        orphan_pid="$(cat "$2/orphan-candidate")"
+        orphan_alive=0
+        kill -0 "$orphan_pid" >/dev/null 2>&1 && orphan_alive=1
+        kill -KILL "$orphan_pid" >/dev/null 2>&1 || true
+        wait "$orphan_pid" >/dev/null 2>&1 || true
+        unset -f chown
+
+        if [ "$orphan_alive" -ne 0 ]; then
+            printf "ERROR: failed PID setup left a root reconciler running\n" >&2
+            exit 61
+        fi
+
+        printf "orphan-cleanup-pass\n"
+
+        rm -f "$RECONCILER_PID_FILE"
+        printf "%s\n" \
+            "#!/bin/bash" \
+            "printf ready >\"$2/sigkill-ready\"" \
+            "trap \"\" TERM" \
+            "while :; do sleep 1; done" \
+            >"$RECONCILER_SCRIPT"
+        chmod 0755 "$RECONCILER_SCRIPT"
+
+        "$RECONCILER_SCRIPT" &
+        sigkill_pid=$!
+        while [ ! -e "$2/sigkill-ready" ]; do
+            command sleep 0.01
+        done
+        printf "%s\n" "$sigkill_pid" >"$RECONCILER_PID_FILE"
+        chmod 0600 "$RECONCILER_PID_FILE"
+
+        sleep() {
+            return 0
+        }
+
+        if stop_reconciler >/dev/null 2>&1; then
+            stop_status=0
+        else
+            stop_status=$?
+        fi
+        unset -f sleep
+        wait "$sigkill_pid" >/dev/null 2>&1 || true
+
+        if [ "$stop_status" -ne 0 ] || [ -e "$RECONCILER_PID_FILE" ]; then
+            printf "ERROR: SIGKILL shutdown did not observe exit before cleanup\n" >&2
+            exit 62
+        fi
+
+        printf "sigkill-cleanup-pass\n"
+
+        id() {
+            if [ "${1:-}" = "-u" ]; then
+                printf "1000\n"
+                return 0
+            fi
+            command id "$@"
+        }
+
+        daemon_status() {
+            return 1
+        }
+
+        bootstrap_is_current() {
+            return 1
+        }
+
+        service_status >/dev/null 2>&1
+        bootstrap_pending_status=$?
+
+        if [ "${bootstrap_pending_status}" -ne 0 ]; then
+            printf "ERROR: bootstrap-pending service status returned %s, expected 0\n" \
+                "${bootstrap_pending_status}" >&2
+            exit 46
+        fi
+
+        printf "bootstrap-pending-status-check-pass\n"
+
+        daemon_status() {
+            return 0
+        }
+
+        reconciler_status() {
+            return 1
+        }
+
+        service_status >/dev/null 2>&1
+        privileged_status=$?
+
+        if [ "${privileged_status}" -ne 0 ]; then
+            printf "ERROR: non-root service status returned %s, expected 0\n" \
+                "${privileged_status}" >&2
+            exit 47
+        fi
+
+        printf "privileged-status-check-pass\n"
+
+        rm -f "$RECONCILER_PID_FILE" "$RECONCILER_PENDING_FILE"
+        rmdir "$RECONCILER_RUNTIME_DIR"
+
+        if ensure_reconciler_runtime_dir; then
+            printf "ERROR: non-root lifecycle created reconciler runtime state\n" >&2
+            exit 50
+        fi
+
+        if [ -e "$RECONCILER_RUNTIME_DIR" ] || [ -L "$RECONCILER_RUNTIME_DIR" ]; then
+            printf "ERROR: non-root lifecycle mutated reconciler runtime state\n" >&2
+            exit 51
+        fi
+
+        id() {
+            if [ "${1:-}" = "-u" ]; then
+                printf "0\n"
+                return 0
+            fi
+            command id "$@"
+        }
+
+        ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_RUNTIME_DIR"
+        if ensure_reconciler_runtime_dir; then
+            printf "ERROR: root lifecycle accepted a runtime symlink\n" >&2
+            exit 52
+        fi
+        rm -f "$RECONCILER_RUNTIME_DIR"
+
+        mkdir -p "$RECONCILER_RUNTIME_DIR"
+        chmod 0755 "$RECONCILER_RUNTIME_DIR"
+        if ensure_reconciler_runtime_dir; then
+            printf "ERROR: root lifecycle accepted an unsafe runtime mode\n" >&2
+            exit 53
+        fi
+        chmod 0700 "$RECONCILER_RUNTIME_DIR"
+
+        TAILSCALE_SYNOLOGY_TEST_MODE=0
+        if ensure_reconciler_runtime_dir; then
+            printf "ERROR: root lifecycle accepted non-root runtime ownership\n" >&2
+            exit 55
+        fi
+        TAILSCALE_SYNOLOGY_TEST_MODE=1
+
+        printf "999999\n" >"$RECONCILER_PID_FILE"
+        chmod 0600 "$RECONCILER_PID_FILE"
+        printf "pending\n" >"$RECONCILER_PENDING_FILE"
+        chmod 0600 "$RECONCILER_PENDING_FILE"
+
+        cleanup_reconciler_runtime_dir
+
+        if [ -e "$RECONCILER_RUNTIME_DIR" ] || [ -L "$RECONCILER_RUNTIME_DIR" ]; then
+            printf "ERROR: root lifecycle did not clean validated runtime state\n" >&2
+            exit 54
+        fi
+
+        mkdir -p "$RECONCILER_RUNTIME_DIR"
+        chmod 0700 "$RECONCILER_RUNTIME_DIR"
+        ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_PENDING_FILE"
+
+        if cleanup_reconciler_runtime_dir; then
+            printf "ERROR: root lifecycle accepted a pending-marker symlink\n" >&2
+            exit 56
+        fi
+
+        if [ ! -L "$RECONCILER_PENDING_FILE" ]; then
+            printf "ERROR: rejected pending-marker symlink was mutated\n" >&2
+            exit 57
+        fi
+
+        rm -f "$RECONCILER_PENDING_FILE"
+        rmdir "$RECONCILER_RUNTIME_DIR"
+
+        printf "runtime-contract-check-pass\n"
+
+        service_status >/dev/null 2>&1
+        degraded_status=$?
+
+        if [ "${degraded_status}" -ne 1 ]; then
+            printf "ERROR: root degraded service status returned %s, expected 1\n" \
+                "${degraded_status}" >&2
+            exit 49
+        fi
+
+        printf "degraded-status-check-pass\n"
+    ' bash "${DEFINITIONS}" \
+    "${TEST_ROOT}" \
+    >"${STDOUT_FILE}" \
+    2>"${STDERR_FILE}"
+
+STATUS=$?
+
+set -e
+
+if [ "${STATUS}" -ne 0 ]; then
+    printf 'ERROR: loading start-stop definitions failed with status %s\n' \
+        "${STATUS}" >&2
+
+    sed -n '1,200p' "${STDOUT_FILE}" >&2
+    sed -n '1,200p' "${STDERR_FILE}" >&2
+    exit 1
+fi
+
+if [ -s "${STDERR_FILE}" ]; then
+    printf 'ERROR: loading start-stop definitions produced stderr:\n' >&2
+    sed -n '1,200p' "${STDERR_FILE}" >&2
+    exit 1
+fi
+
+EXPECTED="${TEST_ROOT}/expected"
+
+printf '%s\n' \
+    payload-verification-pass \
+    30 \
+    10 \
+    1 \
+    10 \
+    "sudo ${TEST_ROOT}/package/scripts/tailscale-synology-bootstrap install" \
+    "${TEST_ROOT}/package/conf/root-control/root-bootstrap.state" \
+    "${TEST_ROOT}/run/tailscale-synology" \
+    "${TEST_ROOT}/run/tailscale-synology/reconciler.pid" \
+    "${TEST_ROOT}/run/tailscale-synology/repair.pending" \
+    "${TEST_ROOT}/pkgvar/tailscaled.sock" \
+    unset \
+    identity-checks-pass \
+    stability-check-pass \
+    orphan-cleanup-pass \
+    sigkill-cleanup-pass \
+    bootstrap-pending-status-check-pass \
+    privileged-status-check-pass \
+    runtime-contract-check-pass \
+    degraded-status-check-pass \
+    >"${EXPECTED}"
+
+if ! cmp -s \
+    "${EXPECTED}" \
+    "${STDOUT_FILE}"
+then
+    printf 'ERROR: unexpected package startup defaults\n' >&2
+
+    printf 'Expected:\n' >&2
+    sed -n '1,20p' "${EXPECTED}" >&2
+
+    printf 'Actual:\n' >&2
+    sed -n '1,20p' "${STDOUT_FILE}" >&2
+
+    exit 1
+fi
+
+printf 'TEST: start-stop definitions load cleanly ... PASS\n'
