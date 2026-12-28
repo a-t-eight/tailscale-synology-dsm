@@ -3,6 +3,7 @@ set -u
 
 WORKTREE=""
 CONTROL_WORKTREE=""
+CANDIDATE_MANIFEST=""
 ROLE=""
 MIGRATE_COMMON=0
 DRY_RUN=0
@@ -14,11 +15,13 @@ Usage:
     --worktree PATH \
     --control-worktree PATH \
     --role control|accepted|work|release \
+    [--candidate-manifest PATH] \
     [--migrate-common-hooks] \
     [--dry-run]
 
 Control worktrees use their own committed .githooks directory. Source, work and
 release worktrees receive generated wrappers in the common Git directory.
+The work role requires an explicit unaccepted candidate manifest.
 USAGE
 }
 
@@ -52,6 +55,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --control-worktree)
       CONTROL_WORKTREE="$2"
+      shift
+      ;;
+    --candidate-manifest)
+      CANDIDATE_MANIFEST="$2"
       shift
       ;;
     --role)
@@ -94,10 +101,35 @@ for path in "$WORKTREE" "$CONTROL_WORKTREE"; do
   fi
 done
 
+CONTROL_WORKTREE="$(cd "$CONTROL_WORKTREE" && pwd -P)" || exit 1
+
 if [ ! -x "$CONTROL_WORKTREE/.githooks/pre-commit" ] ||
   [ ! -x "$CONTROL_WORKTREE/.githooks/commit-msg" ]; then
   fail "control worktree does not contain executable repository hooks"
   exit 1
+fi
+
+if [ "$ROLE" = work ]; then
+  if [ -z "$CANDIDATE_MANIFEST" ]; then
+    fail "--candidate-manifest is required for the work role"
+    exit 2
+  fi
+
+  # shellcheck source=scripts/release/common.sh
+  . "$CONTROL_WORKTREE/scripts/release/common.sh"
+  release_validate_candidate_input "$CANDIDATE_MANIFEST" "$CONTROL_WORKTREE/release/manifest.yaml" ||
+    exit 1
+  work_branch="$(release_manifest_get "$CANDIDATE_MANIFEST" branches.work)" || exit 1
+  upstream_commit="$(release_manifest_get "$CANDIDATE_MANIFEST" upstream.commit)" || exit 1
+
+  if [ "$(clean_git -C "$WORKTREE" branch --show-current)" != "$work_branch" ] ||
+    ! clean_git -C "$WORKTREE" merge-base --is-ancestor "$upstream_commit" HEAD; then
+    fail "worktree branch or ancestry differs from the candidate input"
+    exit 1
+  fi
+elif [ -n "$CANDIDATE_MANIFEST" ]; then
+  fail "--candidate-manifest is only supported for the work role"
+  exit 2
 fi
 
 COMMON_DIR="$(
@@ -179,26 +211,18 @@ if [ "$ROLE" != "control" ]; then
   mkdir -p \
     "$HOOKS_PATH"
 
-  cat > "$HOOKS_PATH/commit-msg" << EOF
-#!/usr/bin/env bash
-exec \\
-  "${CONTROL_WORKTREE}/.githooks/commit-msg" \\
-  "\$@"
-EOF
+  printf '#!/usr/bin/env bash\nexec %q "$@"\n' \
+    "$CONTROL_WORKTREE/.githooks/commit-msg" > "$HOOKS_PATH/commit-msg"
 
-  cat > "$HOOKS_PATH/pre-commit" << EOF
-#!/usr/bin/env bash
-exec \\
-  bash \\
-  "${CONTROL_WORKTREE}/scripts/release/validate-release.sh" \\
-  --control-worktree \\
-  "${CONTROL_WORKTREE}" \\
-  --source-worktree \\
-  "${WORKTREE_ROOT}" \\
-  --role \\
-  "${ROLE}" \\
-  --fast
-EOF
+  if [ "$ROLE" = work ]; then
+    printf '#!/usr/bin/env bash\nexec bash %q %q %q\n' \
+      "$CONTROL_WORKTREE/scripts/release/pre-commit-work.sh" \
+      "$work_branch" "$upstream_commit" > "$HOOKS_PATH/pre-commit"
+  else
+    printf '#!/usr/bin/env bash\nexec bash %q --control-worktree %q --source-worktree %q --role %q --fast\n' \
+      "$CONTROL_WORKTREE/scripts/release/validate-release.sh" \
+      "$CONTROL_WORKTREE" "$WORKTREE_ROOT" "$ROLE" > "$HOOKS_PATH/pre-commit"
+  fi
 
   chmod \
     0755 \

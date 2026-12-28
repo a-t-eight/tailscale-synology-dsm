@@ -296,14 +296,11 @@ github_api() {
   api_path="$1"
 
   if [ -n "${GH_TOKEN:-}" ]; then
-    GH_TOKEN="$GH_TOKEN" \
-      gh \
-      api \
-      "$api_path"
+    require_command gh || return 1
+    gh api "$api_path"
   else
-    gh \
-      api \
-      "$api_path"
+    curl --fail --silent --show-error \
+      "https://api.github.com/${api_path}"
   fi
 }
 
@@ -322,7 +319,6 @@ install_shellcheck() {
     return 0
   fi
 
-  require_command gh || return 1
   require_command curl || return 1
   require_command python3 || return 1
   require_command sha256sum || return 1
@@ -562,7 +558,6 @@ install_gitleaks() {
     return 0
   fi
 
-  require_command gh || return 1
   require_command curl || return 1
   require_command python3 || return 1
   require_command sha256sum || return 1
@@ -1311,6 +1306,14 @@ if bash \
   pass_check "living r2 release contract and retained checksums passed."
 else
   fail_check "living r2 release contract or retained checksums failed"
+fi
+
+printf '\n=== Candidate version preparation ===\n'
+
+if bash tests/releases/prepare-version.sh; then
+  pass_check "candidate worktree planning and staged shell validation passed."
+else
+  fail_check "candidate version preparation tests failed"
 fi
 
 printf '\n=== Automation governance contract ===\n'

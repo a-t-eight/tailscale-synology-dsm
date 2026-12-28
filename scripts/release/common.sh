@@ -563,3 +563,61 @@ release_apply_patch_series() (
       ;;
   esac
 )
+
+release_validate_candidate_input() {
+  python3 - "$1" "$2" << 'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+try:
+    candidate, accepted = [
+        json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[1:]
+    ]
+    upstream = candidate["upstream"]
+    baseline = candidate["baseline"]
+    tag = upstream["tag"]
+    revision = candidate["downstream"]["revision"]
+    packages = candidate["validation"]["go_packages"]
+
+    if candidate["schema_version"] != 1 or candidate["status"] != "unaccepted":
+        raise ValueError("expected unaccepted candidate input schema version 1")
+    if upstream["repository"] != accepted["upstream"]["repository"]:
+        raise ValueError("candidate upstream repository differs from the accepted baseline")
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+        raise ValueError("candidate requires an explicit upstream version tag")
+    if not re.fullmatch(r"[0-9a-f]{40}", upstream["commit"]):
+        raise ValueError("candidate requires a full upstream Git SHA")
+    if tag == accepted["upstream"]["tag"] or upstream["commit"] == accepted["upstream"]["commit"]:
+        raise ValueError("version preparation requires a new upstream")
+    if baseline != {
+        "upstream_commit": accepted["upstream"]["commit"],
+        "release_commit": accepted["downstream"]["release_commit"],
+        "release_tree": accepted["downstream"]["release_tree"],
+    }:
+        raise ValueError("candidate baseline differs from the accepted release")
+    if not re.fullmatch(r"r[1-9][0-9]*", revision):
+        raise ValueError("candidate requires a downstream revision in rN form")
+
+    identity = f"{tag}-{revision}"
+    if candidate["branches"] != {
+        "work": f"work/{identity}-synology",
+        "release": f"release/{identity}-synology",
+    }:
+        raise ValueError("candidate branch names do not match its identity")
+    if candidate["paths"] != {
+        "patch_series": f"patches/{identity}",
+        "evidence": f"tests/releases/{identity}",
+    }:
+        raise ValueError("candidate paths do not match its identity")
+    if not isinstance(packages, list) or not packages or any(
+        not isinstance(package, str)
+        or not re.fullmatch(r"\./[A-Za-z0-9_/-]+(?:/\.\.\.)?", package)
+        for package in packages
+    ):
+        raise ValueError("candidate requires safe Go package patterns")
+except (OSError, KeyError, TypeError, ValueError) as error:
+    raise SystemExit(f"FAIL: candidate inputs: {error}") from None
+PY
+}
