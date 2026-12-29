@@ -44,7 +44,8 @@ type iptablesRunner struct {
 	v6NATAvailable    bool
 	v6FilterAvailable bool
 
-	reconcileProbeErr error // DSM iptables versions that cannot bound their xtables lock wait
+	synology          bool
+	reconcileProbeErr error // DSM provider or capability probe failed
 }
 
 func checkIP6TablesExists() error {
@@ -130,8 +131,8 @@ func (i *iptablesRunner) getTables() []iptablesInterface {
 // If the system does not support IPv6 NAT, only the IPv4 iptablesInterface
 // is returned.
 func (i *iptablesRunner) getNATTables() []iptablesInterface {
-	if i.HasIPV6NAT() {
-		return i.getTables()
+	if i.HasIPV6NAT() && (i.synology || i.HasIPV6Filter()) {
+		return []iptablesInterface{i.ipt4, i.ipt6}
 	}
 	return []iptablesInterface{i.ipt4}
 }
@@ -174,8 +175,8 @@ func hasTailscaleHook(ipt iptablesInterface, table, chain string) (bool, error) 
 // iptables runner currently exist. An earlier missing jump does not prevent
 // reporting a later probe error.
 func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
-	if i.reconcileProbeErr != nil {
-		return false, i.reconcileProbeErr
+	if i.synology {
+		return i.hasSynologyHooks()
 	}
 	complete := true
 	err := i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
@@ -190,6 +191,9 @@ func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
 // the relevant main netfilter chains. The tailscale chains must
 // already exist. If they do not, an error is returned.
 func (i *iptablesRunner) AddHooks() error {
+	if i.synology {
+		return i.changeSynologyHooks(true)
+	}
 	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
 		exists, err := hasTailscaleHook(ipt, table, chain)
 		if err != nil || exists {
@@ -206,6 +210,9 @@ func (i *iptablesRunner) AddHooks() error {
 // AddChains creates custom Tailscale chains in netfilter via iptables
 // if the ts-chain doesn't already exist.
 func (i *iptablesRunner) AddChains() error {
+	if i.synology {
+		return i.changeSynologyChains(synologyPrepareChains, false)
+	}
 	// create creates a chain in the given table if it doesn't already exist.
 	// If the chain already exists, it is a no-op.
 	create := func(ipt iptablesInterface, table, chain string) error {
@@ -407,6 +414,9 @@ func (i *iptablesRunner) addBase6(tunname string) error {
 
 // DelChains removes the custom Tailscale chains from netfilter via iptables.
 func (i *iptablesRunner) DelChains() error {
+	if i.synology {
+		return i.changeSynologyChains(synologyDeleteChains, false)
+	}
 	for _, ipt := range i.getTables() {
 		if err := delChain(ipt, "filter", "ts-input"); err != nil {
 			return err
@@ -428,6 +438,9 @@ func (i *iptablesRunner) DelChains() error {
 // DelBase empties but does not remove custom Tailscale chains from
 // netfilter via iptables.
 func (i *iptablesRunner) DelBase() error {
+	if i.synology {
+		return i.changeSynologyChains(synologyFlushChains, false)
+	}
 	del := func(ipt iptablesInterface, table, chain string) error {
 		if err := ipt.ClearChain(table, chain); err != nil {
 			if isNotExistError(err) {
@@ -460,6 +473,9 @@ func (i *iptablesRunner) DelBase() error {
 // DelHooks deletes the calls to tailscale's netfilter chains
 // in the relevant main netfilter chains.
 func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
+	if i.synology {
+		return i.changeSynologyHooks(false)
+	}
 	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
 		return delTSHook(ipt, table, chain, logf)
 	})

@@ -407,22 +407,37 @@ func (r *linuxRouter) Close() error {
 	}
 	r.eventClient.Close()
 
-	// Clean up connmark rules
-	if err := r.nfr.DelConnmarkSaveRule(); err != nil {
-		r.logf("warning: failed to delete connmark rules: %v", err)
+	// Validate and remove DSM hooks before changing other firewall rules.
+	synologyIPTables := r.usesSynologyIPTables()
+	var firewallErr error
+	if synologyIPTables {
+		firewallErr = r.setNetfilterModeLocked(netfilterOff)
+	}
+	if firewallErr == nil {
+		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+			r.logf("warning: failed to delete connmark rules: %v", err)
+		}
 	}
 
-	if err := r.downInterface(); err != nil {
-		return err
-	}
-	if err := r.delIPRules(); err != nil {
-		return err
-	}
-	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
-		return err
-	}
-	if err := r.delRoutes(); err != nil {
-		return err
+	if synologyIPTables {
+		// The route and interface cleanup can still proceed if a DSM
+		// firewall read blocked hook teardown.
+		if err := errors.Join(firewallErr, r.downInterface(), r.delIPRules(), r.delRoutes()); err != nil {
+			return err
+		}
+	} else {
+		if err := r.downInterface(); err != nil {
+			return err
+		}
+		if err := r.delIPRules(); err != nil {
+			return err
+		}
+		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+			return err
+		}
+		if err := r.delRoutes(); err != nil {
+			return err
+		}
 	}
 
 	r.addrs = nil
@@ -478,19 +493,20 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	if cfg.RemoveCGNATDropRule {
 		cgnatMode = linuxfw.CGNATModeReturn
 	}
-	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && getDistroFunc() == distro.Synology {
-		if _, ok := r.nfr.(tailscaleHooksChecker); ok {
-			r.synologyNetfilterWant = &synologyNetfilterConfig{
-				snatSubnetRoutes:  cfg.SNATSubnetRoutes,
-				statefulFiltering: cfg.StatefulFiltering,
-				cgnatMode:         cgnatMode,
-			}
+	synologyIPTables := r.usesSynologyIPTables()
+	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && synologyIPTables {
+		r.synologyNetfilterWant = &synologyNetfilterConfig{
+			snatSubnetRoutes:  cfg.SNATSubnetRoutes,
+			statefulFiltering: cfg.StatefulFiltering,
+			cgnatMode:         cgnatMode,
 		}
 	}
 
-	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
-		errs = append(errs, err)
+	netfilterErr := r.setNetfilterModeLocked(cfg.NetfilterMode)
+	if netfilterErr != nil {
+		errs = append(errs, netfilterErr)
 	}
+	skipFirewallWrites := synologyIPTables && netfilterErr != nil
 
 	newLocalRoutes, err := cidrDiff("localRoute", r.localRoutes, cfg.LocalRoutes, r.addThrowRoute, r.delThrowRoute, r.logf)
 	if err != nil {
@@ -516,6 +532,10 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		if err := r.addAddress(addr); err != nil {
 			return err
 		}
+		if skipFirewallWrites {
+			r.markSynologyNetfilterWriteFailedLocked()
+			return nil
+		}
 		if err := r.addLoopbackRule(addr.Addr()); err != nil {
 			if r.synologyNetfilterWant == nil {
 				return err
@@ -527,8 +547,16 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		return nil
 	}
 
+	delLocalAddr := r.delAddress
+	if skipFirewallWrites {
+		delLocalAddr = func(addr netip.Prefix) error {
+			r.markSynologyNetfilterWriteFailedLocked()
+			return r.delAddrRaw(addr)
+		}
+	}
+
 	prevAddrs := r.addrs
-	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, addLocalAddr, r.delAddress, r.logf)
+	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, addLocalAddr, delLocalAddr, r.logf)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -572,7 +600,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 				if serviceAddrs.Contains(p.Addr()) {
 					continue // assigned by the operator for a Service; not ours to remove
 				}
-				if err := r.delAddress(p); err != nil {
+				if err := delLocalAddr(p); err != nil {
 					r.logf("router: removing stale address %v from %s failed: %v", p, r.tunname, err)
 					errs = append(errs, err)
 					continue
@@ -583,6 +611,10 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 				r.logf("router: removed %d stale Tailscale address(es) from %s left by a previous instance: %v", len(removed), r.tunname, removed)
 			}
 		}
+	}
+
+	if skipFirewallWrites {
+		return errors.Join(errs...)
 	}
 
 	// Ensure that the SNAT rule is added or removed as needed.
@@ -810,6 +842,11 @@ type tailscaleHooksChecker interface {
 	HasTailscaleHooks() (bool, error)
 }
 
+func (r *linuxRouter) usesSynologyIPTables() bool {
+	_, ok := r.nfr.(tailscaleHooksChecker)
+	return ok && getDistroFunc() == distro.Synology
+}
+
 // ReconcileSynologyNetfilter applies the desired netfilter configuration
 // after a failed write or an external DSM firewall reload.
 func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
@@ -922,13 +959,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
 	if mode == netfilterOn && r.synologyNetfilterWant != nil && (r.netfilterMode == mode || r.netfilterRepairPending) {
 		// Reapply only tracked addresses here. Set's address diff below will
 		// install the loopback rules for newly added addresses.
-		if err := r.reconcileSynologyNetfilterLocked(context.Background()); err != nil {
-			if r.netfilterMode != netfilterOn {
-				return err
-			}
-			r.logf("Synology netfilter reconciliation failed: %v", err)
-		}
-		return nil
+		return r.reconcileSynologyNetfilterLocked(context.Background())
 	}
 
 	currentMode := r.netfilterMode
@@ -972,29 +1003,24 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
 
 	switch mode {
 	case netfilterOff:
-		switch currentMode {
-		case netfilterNoDivert:
-			if err := r.nfr.DelBase(); err != nil {
-				return err
-			}
-			if err := r.nfr.DelChains(); err != nil {
-				r.logf("note: %v", err)
-				// harmless, continue.
-				// This can happen if someone left a ref to
-				// this table somewhere else.
-			}
-		case netfilterOn:
+		if currentMode == netfilterOn {
 			if err := r.nfr.DelHooks(r.logf); err != nil {
 				return err
 			}
-			if err := r.nfr.DelBase(); err != nil {
-				return err
+		}
+		if currentMode == netfilterOn || currentMode == netfilterNoDivert {
+			synologyIPTables := r.usesSynologyIPTables()
+			if !synologyIPTables {
+				if err := r.nfr.DelBase(); err != nil {
+					return err
+				}
 			}
 			if err := r.nfr.DelChains(); err != nil {
+				if synologyIPTables {
+					return err
+				}
+				// A foreign reference can leave an empty chain.
 				r.logf("note: %v", err)
-				// harmless, continue.
-				// This can happen if someone left a ref to
-				// this table somewhere else.
 			}
 		}
 		r.snatSubnetRoutes = false
@@ -1027,14 +1053,20 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
 			r.snatSubnetRoutes = false
 		case netfilterNoDivert:
 			reprocess = true
-			if err := r.nfr.DelBase(); err != nil {
-				return err
-			}
-			if err := r.nfr.AddHooks(); err != nil {
-				return err
-			}
-			if err := r.nfr.AddBase(r.tunname); err != nil {
-				return err
+			if r.usesSynologyIPTables() {
+				if err := r.addNetfilterChainsLocked(mode); err != nil {
+					return err
+				}
+			} else {
+				if err := r.nfr.DelBase(); err != nil {
+					return err
+				}
+				if err := r.nfr.AddHooks(); err != nil {
+					return err
+				}
+				if err := r.nfr.AddBase(r.tunname); err != nil {
+					return err
+				}
 			}
 			r.snatSubnetRoutes = false
 		}
@@ -1075,13 +1107,22 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
 // ts-forward because older iptables-compat cannot insert jumps to chains that
 // already contain mark matches.
 func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) error {
-	if err := r.nfr.AddChains(); err != nil {
-		return err
-	}
-	if mode == netfilterOn {
-		if err := r.nfr.DelBase(); err != nil {
+	prepare, synology := r.nfr.(interface{ PrepareSynologyNetfilterChains() error })
+	if mode == netfilterOn && synology && r.usesSynologyIPTables() {
+		if err := prepare.PrepareSynologyNetfilterChains(); err != nil {
 			return err
 		}
+	} else {
+		if err := r.nfr.AddChains(); err != nil {
+			return err
+		}
+		if mode == netfilterOn {
+			if err := r.nfr.DelBase(); err != nil {
+				return err
+			}
+		}
+	}
+	if mode == netfilterOn {
 		if err := r.nfr.AddHooks(); err != nil {
 			return err
 		}

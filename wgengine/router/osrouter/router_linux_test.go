@@ -801,6 +801,98 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	}
 }
 
+type synologyTeardownReadFailure struct {
+	*fakeIPTablesRunner
+}
+
+func (n synologyTeardownReadFailure) DelHooks(logf logger.Logf) error {
+	if n.hookProbeErr != nil {
+		return n.hookProbeErr
+	}
+	return n.fakeIPTablesRunner.DelHooks(logf)
+}
+
+type synologyTeardownFakeOS struct {
+	*fakeOS
+	ruleDeletes []string
+}
+
+func (o *synologyTeardownFakeOS) run(args ...string) error {
+	if len(args) >= 5 && args[2] == "rule" && args[3] == "del" {
+		o.ruleDeletes = append(o.ruleDeletes, args[1]+" "+strings.Join(args[4:], " "))
+	}
+	return o.fakeOS.run(args...)
+}
+
+func TestSynologyNetfilterReadFailureKeepsRoutingCleanup(t *testing.T) {
+	tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
+	tstest.Replace(t, &disableSrcValidMark, func() bool { return true })
+	bus := eventbustest.NewBus(t)
+	fake := &synologyTeardownFakeOS{fakeOS: NewFakeOS(t)}
+	rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rtr.(*linuxRouter)
+	nfr := fake.nfr.(*fakeIPTablesRunner)
+	r.nfr = synologyTeardownReadFailure{nfr}
+	if err := r.Up(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		LocalAddrs:    mustCIDRs("100.101.102.105/32"),
+		LocalRoutes:   mustCIDRs("192.0.2.0/24"),
+		NetfilterMode: netfilterOn,
+	}
+	if err := r.Set(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.ips) != 1 || len(fake.routes) == 0 || len(fake.rules) == 0 {
+		t.Fatal("setup did not establish the mock routing state")
+	}
+
+	firewallBefore := fmt.Sprint(nfr.ipt4, nfr.ipt6)
+	probeErr := errors.New("mock unable to read DSM filter table")
+	nfr.hookProbeErr = probeErr
+	cfg.LocalAddrs = mustCIDRs("100.101.102.106/32")
+	cfg.SNATSubnetRoutes = true
+	if err := r.Set(cfg); !errors.Is(err, probeErr) {
+		t.Fatalf("Set error = %v, want %v", err, probeErr)
+	}
+	if !r.addrs[netip.MustParsePrefix("100.101.102.106/32")] || !r.netfilterRepairPending {
+		t.Fatal("Set must track the new address for a later guarded repair")
+	}
+	if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != firewallBefore {
+		t.Fatal("a failed DSM probe allowed firewall changes in Set")
+	}
+	var wantDeletes []string
+	for _, rule := range fake.rules {
+		fields := strings.Fields(rule)
+		// Cleanup matches family, preference and routing target. The
+		// fake records the commands because its rule store uses exact
+		// strings, including the mark used on add.
+		if i := slices.Index(fields, "fwmark"); i >= 0 {
+			fields = slices.Delete(fields, i, i+2)
+		}
+		wantDeletes = append(wantDeletes, strings.Join(fields, " "))
+	}
+	fake.ruleDeletes = nil
+	if err := r.Close(); !errors.Is(err, probeErr) {
+		t.Fatalf("Close error = %v, want %v", err, probeErr)
+	}
+	if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != firewallBefore {
+		t.Fatal("an unreadable DSM table allowed firewall changes in Close")
+	}
+	if fake.up || len(fake.routes) != 0 {
+		t.Errorf("Close left the interface or throw route after a firewall read failed: up=%v, routes=%v", fake.up, fake.routes)
+	}
+	slices.Sort(wantDeletes)
+	slices.Sort(fake.ruleDeletes)
+	if !slices.Equal(fake.ruleDeletes, wantDeletes) {
+		t.Errorf("Close issued %v policy-rule deletes, want %v", fake.ruleDeletes, wantDeletes)
+	}
+}
+
 func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

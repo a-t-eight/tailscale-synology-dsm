@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/coreos/go-iptables/iptables"
 	"tailscale.com/types/logger"
 	"tailscale.com/version/distro"
@@ -96,7 +98,8 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
 	v6err := CheckIPv6(logf)
 	ip6terr := checkIP6TablesExists()
-	var ipt6 *iptables.IPTables
+	var ipt6 *iptablesProvider
+	var probeErr error
 	switch {
 	case v6err != nil:
 		logf("disabling tunneled IPv6 due to system IPv6 config: %v", v6err)
@@ -111,8 +114,13 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 			logf("disabling tunneled IPv6 due to ip6tables init failure: %v", err)
 		} else {
 			supportsV6 = true
-			supportsV6Filter = checkSupportsV6Filter(ipt6, logf)
-			supportsV6NAT = checkSupportsV6NAT(ipt6, logf)
+			if systemDistro == distro.Synology {
+				probeErr = synologyIPTablesProbeError(ipt6)
+			}
+			if probeErr == nil {
+				supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
+				supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
+			}
 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
 		}
 	}
@@ -124,25 +132,88 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 		v6FilterAvailable: supportsV6Filter,
 	}
 	if systemDistro == distro.Synology {
-		runner.reconcileProbeErr = synologyIPTablesProbeError(ipt4)
-		if runner.reconcileProbeErr == nil && supportsV6Filter {
-			runner.reconcileProbeErr = synologyIPTablesProbeError(ipt6)
+		runner.synology = true
+		filterActive, natActive, err := synologyActiveIPv6Tables()
+		runner.v6FilterAvailable = supportsV6Filter || filterActive && v6err == nil
+		runner.v6NATAvailable = supportsV6NAT || natActive && v6err == nil
+		if (runner.v6FilterAvailable || runner.v6NATAvailable) && ipt6 == nil {
+			probeErr = fmt.Errorf("active DSM IPv6 table has no ip6tables provider")
 		}
+		runner.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), probeErr, err)
 	}
 	return runner, nil
 }
 
-func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptables.IPTables, error) {
-	if systemDistro == distro.Synology {
-		return iptables.New(iptables.IPFamily(proto), iptables.Timeout(5))
+const synologyIPTablesWaitSeconds = 5
+
+type iptablesProvider struct {
+	*iptables.IPTables
+	path string
+}
+
+func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptablesProvider, error) {
+	if systemDistro != distro.Synology {
+		ipt, err := iptables.NewWithProtocol(proto)
+		if err != nil {
+			return nil, err
+		}
+		return &iptablesProvider{IPTables: ipt}, nil
 	}
-	return iptables.NewWithProtocol(proto)
+	name := "iptables"
+	if proto == iptables.ProtocolIPv6 {
+		name = "ip6tables"
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return nil, err
+	}
+	ipt, err := iptables.New(iptables.IPFamily(proto), iptables.Path(path), iptables.Timeout(synologyIPTablesWaitSeconds))
+	if err != nil {
+		return nil, err
+	}
+	return &iptablesProvider{IPTables: ipt, path: path}, nil
+}
+
+// listTable uses the same executable and bounded lock policy as its
+// go-iptables writer. List(table, "") passes an empty chain argument,
+// and ListChains discards the rules that we need to inspect.
+func (p *iptablesProvider) listTable(table string) (string, error) {
+	if err := synologyIPTablesProbeError(p); err != nil {
+		return "", err
+	}
+	args := []string{"-t", table, "-S"}
+	major, minor, _ := p.GetIptablesVersion()
+	if major > 1 || major == 1 && minor >= 6 {
+		args = append(args, "--wait", fmt.Sprint(synologyIPTablesWaitSeconds))
+	} else {
+		// go-iptables takes this lock without blocking for providers
+		// that lack --wait. A contended lock cannot establish absence.
+		lock, err := os.OpenFile("/var/run/xtables.lock", os.O_CREATE|os.O_RDONLY, 0600)
+		if err != nil {
+			return "", err
+		}
+		defer lock.Close()
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return "", fmt.Errorf("acquiring xtables lock: %w", err)
+		}
+	}
+	var stderr bytes.Buffer
+	cmd := exec.Command(p.path, args...)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%s %v: %w: %s", p.path, args, err, strings.TrimSpace(stderr.String()))
+	}
+	if stderr.Len() > 0 {
+		return "", fmt.Errorf("%s %v: %s", p.path, args, strings.TrimSpace(stderr.String()))
+	}
+	return string(out), nil
 }
 
 // go-iptables uses a nonblocking lock before iptables 1.4.20 and a timed
 // wait from 1.6.0 onwards. The versions in between always get an unbounded
 // --wait, even if Timeout is set, so they cannot run periodic repairs.
-func synologyIPTablesProbeError(ipt *iptables.IPTables) error {
+func synologyIPTablesProbeError(ipt *iptablesProvider) error {
 	major, minor, patch := ipt.GetIptablesVersion()
 	if major == 1 && (minor == 4 && patch >= 20 || minor == 5) {
 		family := "IPv4"
@@ -217,6 +288,15 @@ func init() {
 // Any errors that occur are logged to the provided logf.
 func ipTablesCleanUp(logf logger.Logf) {
 	switch distro.Get() {
+	case distro.Synology:
+		filter, nat, err := synologyActiveIPv6Tables()
+		if err == nil {
+			err = clearSynologyRules(filter, nat, logf)
+		}
+		if err != nil {
+			logf("linuxfw: clear DSM iptables: %v", err)
+		}
+		return
 	case distro.Gokrazy, distro.JetKVM:
 		// These use nftables and don't have the "iptables" command.
 		// Avoid log spam on cleanup. (#12277)
@@ -233,8 +313,45 @@ func ipTablesCleanUp(logf logger.Logf) {
 	}
 }
 
-// clearRules clears all the iptables rules created by Tailscale
-// for the given protocol. If error occurs, it's logged but not returned.
+// synologyActiveIPv6Tables reports the DSM kernel's loaded IPv6 xtables
+// tables. Standalone cleanup checks these without autoloading a module or
+// probing IPv6 routing support.
+func synologyActiveIPv6Tables() (filter, nat bool, err error) {
+	out, err := os.ReadFile("/proc/net/ip6_tables_names")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	for _, table := range strings.Fields(string(out)) {
+		filter = filter || table == "filter"
+		nat = nat || table == "nat"
+	}
+	return filter, nat, nil
+}
+
+func clearSynologyRules(filter, nat bool, logf logger.Logf) error {
+	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
+	if err != nil {
+		return err
+	}
+	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: filter, v6NATAvailable: nat}
+	if filter || nat {
+		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
+		if err != nil {
+			return err
+		}
+		r.ipt6 = ipt6
+	}
+	if err := r.DelHooks(logf); err != nil {
+		return err
+	}
+	return r.DelChains()
+}
+
+// clearRules clears all the iptables rules created by Tailscale for the given
+// protocol on other distributions.
 func clearRules(proto iptables.Protocol, logf logger.Logf) error {
 	ipt, err := iptables.NewWithProtocol(proto)
 	if err != nil {
