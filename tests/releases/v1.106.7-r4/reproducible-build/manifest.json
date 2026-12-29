@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "release_commit": "ee4d1f74e323ba099e5d53a311b99faa0d4acdb9",
+  "release_tree": "117a86258bc1cebfbb0fe21c313be6b785479154",
+  "source_base": {
+    "candidate": "v1.106.7-r3",
+    "commit": "597aefc4008074c716be4e98a58f100885aa7cb4",
+    "tree": "714280ee23faf32d22ee4c900f613651b0c61a23"
+  },
+  "build_count": 2,
+  "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
+  "scope": "Same Linux/amd64 host, pinned Go toolchain and verified module cache. Build B began with an empty compilation cache. Each role was compared byte for byte.",
+  "recipe": {
+    "source_worktree": "Clean Git worktree at the pinned commit and tree",
+    "launcher": [
+      "env",
+      "-i"
+    ],
+    "shared_environment": {
+      "HOME": "Build account with the repository-pinned Go toolchain",
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "TZ": "UTC",
+      "GOENV": "off",
+      "GOTOOLCHAIN": "local",
+      "GOMAXPROCS": "4",
+      "GOFLAGS": "-p=4",
+      "GOPROXY": "off",
+      "GOMODCACHE": "$HOME/go/pkg/mod",
+      "GIT_OPTIONAL_LOCKS": "0",
+      "SOURCE_DATE_EPOCH": "1798526653"
+    },
+    "build_a": {
+      "working_directory": "$SOURCE_WORKTREE",
+      "GOCACHE": "$HOME/.cache/go-build",
+      "TMPDIR": "Private short alias to intake scratch",
+      "GOTMPDIR": "$TMPDIR",
+      "argv": [
+        "bash",
+        "tool/build-synology-root-bootstrap.sh",
+        "$OUTPUT_ROOT/intake"
+      ],
+      "command_sha256": "f05a0d5d6232ea7bba213b5dea3505b8222e0e833829cfeb44cafff54ad6f19e"
+    },
+    "build_b": {
+      "working_directory": "$CONTROL_WORKTREE",
+      "control_commit": "780e149e80d9f0751eddbabf53676523dc1f3dbb",
+      "GOCACHE": "$OUTPUT_ROOT/rebuild-scratch/gocache-b",
+      "TMPDIR": "Private short alias to rebuild scratch",
+      "GOTMPDIR": "$TMPDIR",
+      "TS_DEBUG_DISABLE_SRC_VALID_MARK": "true",
+      "argv": [
+        "bash",
+        "scripts/release/build-candidate.sh",
+        "--control-worktree",
+        "$CONTROL_WORKTREE",
+        "--source-worktree",
+        "$SOURCE_WORKTREE",
+        "--manifest",
+        "$CANDIDATE_RESULT",
+        "--role",
+        "candidate",
+        "--output-root",
+        "$OUTPUT_ROOT/reproduction",
+        "--confirm-build"
+      ],
+      "command_sha256": "9fd2f6a83597d3d800836ef35ec2358b772e9ce4b04cd86f325792fdf288c700"
+    }
+  },
+  "source_date_epoch_method": "Git committer epoch of the signed candidate tip",
+  "go_version": "go1.27.4 linux/amd64",
+  "go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "package_numbering": "DSM 7 fork slot 100 + 9 * patch + revision - 1",
+  "sideload": {
+    "filename": "tailscale-x86_64-1.106.7-700106166-dsm7.spk",
+    "sha256": "880b7e02325c97b255e7c54bb242e5f888bc37268eab5465fae2b59109229d9f",
+    "bytes": 42086400,
+    "full_version": "1.106.7-700106166",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "67b7910278fdbfd02064e64bde19078d348ed3fdc7649d8039cb0913e25ec882",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "74012e2be7cd01900177904110fee6bdf5a3efe13b3bfa16790b00da3b399faa"
+  },
+  "package_center_reference": {
+    "filename": "tailscale-x86_64-1.106.7-720106166-dsm7-2.spk",
+    "sha256": "c725d6418936e97af21f31c37872817027e00aed7316ad74f627f348f7af9b3e",
+    "bytes": 42086400,
+    "full_version": "1.106.7-720106166",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "67b7910278fdbfd02064e64bde19078d348ed3fdc7649d8039cb0913e25ec882",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "7df27ce49e152a375ab4f6f41a18df17ae5837dba4965775fff47078952a55b5"
+  },
+  "binary_long_version": "1.106.7-20-tee4d1f74e",
+  "build_a_receipt_sha256": "f2bb1c95be241699757b317cb0527508ae832f0fd6397c199220a16604e7b63e",
+  "build_b_receipt_sha256": "d144263ce6450d4f0bc90570c8cdc179a3ae1587a6d724febdbb5e838ca1a46b",
+  "build_b_metadata_sha256": "5089c2e3189039ef1cc2a72953f80008605e70e42b96d1c279e38051263daabf",
+  "packaged_debug_action_evidence": "reproducible-build/package-action.json",
+  "minimum_dsm": "7.3-86009",
+  "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+  "qualification_companion": "1.1.0-4",
+  "signed_source_bundle": {
+    "filename": "tailscale-synology-v1.106.7-r4-ee4d1f74e-signed-source.bundle",
+    "sha256": "8b41baaca8b9ee3ed79865bb6003365788429718dc532b213d5371995cc9b910",
+    "bytes": 158538,
+    "prerequisite_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "source_ref": "refs/heads/work/v1.106.7-r4-synology",
+    "release_commit": "ee4d1f74e323ba099e5d53a311b99faa0d4acdb9",
+    "release_tree": "117a86258bc1cebfbb0fe21c313be6b785479154",
+    "restore_scope": "Standalone shallow repository seeded with the exact pinned upstream commit from local Git",
+    "restored_signature_count": 20,
+    "restore": "PASS",
+    "git_fsck": "PASS",
+    "restore_receipt_sha256": "0338a28267e26958dbea7c6f6636f02e9f54ebcca9afddc9788c64800ff46963"
+  },
+  "verdict": "PASS",
+  "previous_package_comparison_sha256": "6f27c106c288f37bf48b6d46277449a23026bf9b221616172bc10864703b5d2e",
+  "independent_inspection_sha256": "2e8ef7088ca5c2463ad0cf1212d4d2df4210a3192495aee9e94257befcc1cd2f"
+}

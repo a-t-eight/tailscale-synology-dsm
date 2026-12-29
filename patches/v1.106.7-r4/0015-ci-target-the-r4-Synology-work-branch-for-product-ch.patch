@@ -1,0 +1,24 @@
+From a4a3ff1d1c9691b6b4d9ab6573b537cdccf6fc72 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 15:37:14 +1100
+Subject: [PATCH 15/20] ci: target the r4 Synology work branch for product
+ checks
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .github/workflows/synology-product.yml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/.github/workflows/synology-product.yml b/.github/workflows/synology-product.yml
+index 0723a2e59..b5531bee2 100644
+--- a/.github/workflows/synology-product.yml
++++ b/.github/workflows/synology-product.yml
+@@ -3,7 +3,7 @@ name: Synology product
+ on:
+   push:
+     branches:
+-      - "work/v1.106.7-r3-synology"
++      - "work/v1.106.7-r4-synology"
+   pull_request:
+     branches:
+       - "release/*-synology"

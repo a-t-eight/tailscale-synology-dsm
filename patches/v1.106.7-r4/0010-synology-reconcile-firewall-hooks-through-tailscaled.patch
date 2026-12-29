@@ -1,0 +1,2460 @@
+From 6180eca53332aafbec25c33752bf71129dadebd5 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 00:42:07 +1100
+Subject: [PATCH 10/20] synology: reconcile firewall hooks through tailscaled
+
+Updates #16
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ cmd/tailscale/cli/debug.go                    |   6 +
+ ipn/ipnlocal/local.go                         |  29 ++
+ ipn/ipnlocal/local_test.go                    |  63 +++
+ ipn/localapi/debug.go                         |   2 +
+ ipn/localapi/debug_test.go                    |  29 ++
+ .../scripts/tailscale-netfilter-reconciler    | 383 ++--------------
+ .../netfilter-reconciler-shutdown-test.sh     | 246 ++++-------
+ .../tests/netfilter-reconciler-test.sh        | 417 +++---------------
+ util/linuxfw/fake.go                          |  15 +-
+ util/linuxfw/iptables.go                      |  39 +-
+ util/linuxfw/iptables_runner.go               | 177 +++-----
+ util/linuxfw/iptables_runner_test.go          |  75 +++-
+ util/linuxfw/iptables_test.go                 |  61 +++
+ wgengine/router/osrouter/router_linux.go      | 223 ++++++----
+ wgengine/router/osrouter/router_linux_test.go | 121 +++++
+ 15 files changed, 792 insertions(+), 1094 deletions(-)
+
+diff --git a/cmd/tailscale/cli/debug.go b/cmd/tailscale/cli/debug.go
+index 5dc503b26..79bfcd54f 100644
+--- a/cmd/tailscale/cli/debug.go
++++ b/cmd/tailscale/cli/debug.go
+@@ -180,6 +180,12 @@ func debugCmd() *ffcli.Command {
+ 					return fs
+ 				})(),
+ 			},
++			{
++				Name:       "reconcile-synology-netfilter",
++				ShortUsage: "tailscale debug reconcile-synology-netfilter",
++				Exec:       localAPIAction("reconcile-synology-netfilter"),
++				ShortHelp:  "Reconcile Tailscale's firewall rules on Synology",
++			},
+ 			{
+ 				Name:       "restun",
+ 				ShortUsage: "tailscale debug restun",
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+index 52367da35..2f02ff929 100644
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -85,6 +85,7 @@
+ 	"tailscale.com/types/netmap"
+ 	"tailscale.com/types/opt"
+ 	"tailscale.com/types/persist"
++	"tailscale.com/types/preftype"
+ 	"tailscale.com/types/views"
+ 	"tailscale.com/util/checkchange"
+ 	"tailscale.com/util/clientmetric"
+@@ -8448,6 +8449,34 @@ func (b *LocalBackend) DebugReSTUN() error {
+ 	return nil
+ }
+ 
++// DebugReconcileSynologyNetfilter restores firewall rules lost during a DSM
++// firewall reload while leaving the current profile's preferences intact.
++func (b *LocalBackend) DebugReconcileSynologyNetfilter(ctx context.Context) error {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.shutdownCalled || b.state != ipn.Running {
++		return nil
++	}
++	prefs := b.pm.CurrentPrefs()
++	if !prefs.Valid() || !prefs.WantRunning() || prefs.NetfilterMode() != preftype.NetfilterOn {
++		return nil
++	}
++	r, ok := b.sys.Router.GetOK()
++	if !ok {
++		return nil
++	}
++	// Only the Linux OS router implements this action. It checks for DSM
++	// and serializes the operation with its normal configuration and close.
++	if r, ok := r.(interface{ ReconcileSynologyNetfilter(context.Context) error }); ok {
++		err := r.ReconcileSynologyNetfilter(ctx)
++		if err != nil && ctx.Err() == nil {
++			b.logf("Synology netfilter reconciliation failed: %v", err)
++		}
++		return err
++	}
++	return nil
++}
++
+ func (b *LocalBackend) DebugRotateDiscoKey() error {
+ 	if !buildfeatures.HasDebug {
+ 		return nil
+diff --git a/ipn/ipnlocal/local_test.go b/ipn/ipnlocal/local_test.go
+index 4b4178011..5b2ff0861 100644
+--- a/ipn/ipnlocal/local_test.go
++++ b/ipn/ipnlocal/local_test.go
+@@ -68,6 +68,7 @@
+ 	"tailscale.com/types/netmap"
+ 	"tailscale.com/types/opt"
+ 	"tailscale.com/types/persist"
++	"tailscale.com/types/preftype"
+ 	"tailscale.com/types/views"
+ 	"tailscale.com/util/dnsname"
+ 	"tailscale.com/util/eventbus"
+@@ -85,6 +86,7 @@
+ 	"tailscale.com/wgengine"
+ 	"tailscale.com/wgengine/filter"
+ 	"tailscale.com/wgengine/filter/filtertype"
++	"tailscale.com/wgengine/router"
+ 	"tailscale.com/wgengine/wgcfg"
+ )
+ 
+@@ -376,6 +378,67 @@ func newTestLocalBackendWithSys(t testing.TB, sys *tsd.System) *LocalBackend {
+ 	return lb
+ }
+ 
++type synologyReconcileRouter struct {
++	router.Router
++	called int
++	err    error
++}
++
++func (r *synologyReconcileRouter) ReconcileSynologyNetfilter(context.Context) error {
++	r.called++
++	return r.err
++}
++
++func TestDebugReconcileSynologyNetfilter(t *testing.T) {
++	routerErr := errors.New("mock reconciliation error")
++	tests := []struct {
++		name          string
++		state         ipn.State
++		wantRunning   bool
++		mode          preftype.NetfilterMode
++		installRouter bool
++		wantErr       error
++	}{
++		{"running", ipn.Running, true, preftype.NetfilterOn, true, routerErr},
++		{"starting", ipn.Starting, true, preftype.NetfilterOn, true, nil},
++		{"stopped", ipn.Stopped, true, preftype.NetfilterOn, true, nil},
++		{"disconnect requested", ipn.Running, false, preftype.NetfilterOn, true, nil},
++		{"off", ipn.Running, true, preftype.NetfilterOff, true, nil},
++		{"nodivert", ipn.Running, true, preftype.NetfilterNoDivert, true, nil},
++		{"no OS router", ipn.Running, true, preftype.NetfilterOn, false, nil},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			sys := new(tsd.System)
++			r := &synologyReconcileRouter{Router: router.NewFake(logger.Discard), err: routerErr}
++			if tt.installRouter {
++				sys.Set(r)
++			}
++			prefs := &ipn.Prefs{WantRunning: tt.wantRunning, NetfilterMode: tt.mode}
++			b := &LocalBackend{
++				sys:   sys,
++				logf:  logger.Discard,
++				state: tt.state,
++				pm:    &profileManager{prefs: prefs.Clone().View()},
++			}
++			if err := b.DebugReconcileSynologyNetfilter(t.Context()); !errors.Is(err, tt.wantErr) {
++				t.Fatalf("reconcile error = %v, want %v", err, tt.wantErr)
++			}
++			wantCalls := 0
++			if tt.wantErr != nil {
++				wantCalls = 1
++			}
++			if r.called != wantCalls {
++				t.Fatalf("router reconciled %d times, want %d", r.called, wantCalls)
++			}
++
++			if !b.pm.CurrentPrefs().Equals(prefs.View()) {
++				t.Fatal("reconciling netfilter changed the profile preferences")
++			}
++		})
++	}
++}
++
+ func TestPortlistServicesUpdatesHostinfo(t *testing.T) {
+ 	b := newTestLocalBackend(t)
+ 	publisher := eventbus.Publish[PortlistServices](b.sys.Bus.Get().Client("portlist"))
+diff --git a/ipn/localapi/debug.go b/ipn/localapi/debug.go
+index a6e8f81d0..4db35bd76 100644
+--- a/ipn/localapi/debug.go
++++ b/ipn/localapi/debug.go
+@@ -194,6 +194,8 @@ func (h *Handler) serveDebug(w http.ResponseWriter, r *http.Request) {
+ 		err = h.b.DebugRebind()
+ 	case "restun":
+ 		err = h.b.DebugReSTUN()
++	case "reconcile-synology-netfilter":
++		err = h.b.DebugReconcileSynologyNetfilter(r.Context())
+ 	case "notify":
+ 		var n ipn.Notify
+ 		err = json.NewDecoder(r.Body).Decode(&n)
+diff --git a/ipn/localapi/debug_test.go b/ipn/localapi/debug_test.go
+index 58bda7f37..ad6984ac8 100644
+--- a/ipn/localapi/debug_test.go
++++ b/ipn/localapi/debug_test.go
+@@ -75,6 +75,35 @@ func TestServeDevSetStateStore(t *testing.T) {
+ 	}
+ }
+ 
++func TestServeDebugReconcileSynologyNetfilter(t *testing.T) {
++	t.Parallel()
++	tests := []struct {
++		name        string
++		method      string
++		permitWrite bool
++		wantStatus  int
++	}{
++		{"write access required", http.MethodPost, false, http.StatusForbidden},
++		{"POST required", http.MethodGet, true, http.StatusMethodNotAllowed},
++		{"allowed", http.MethodPost, true, http.StatusOK},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			h := handlerForTest(t, &Handler{
++				PermitRead:  true,
++				PermitWrite: tt.permitWrite,
++				b:           newTestLocalBackend(t),
++			})
++			req := httptest.NewRequest(tt.method, "http://local-tailscaled.sock/localapi/v0/debug?action=reconcile-synology-netfilter", nil)
++			w := httptest.NewRecorder()
++			h.ServeHTTP(w, req)
++			if w.Code != tt.wantStatus {
++				t.Errorf("status = %d, want %d; body: %s", w.Code, tt.wantStatus, w.Body.String())
++			}
++		})
++	}
++}
++
+ func TestServeDebugLogGate(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/release/dist/synology/files/scripts/tailscale-netfilter-reconciler b/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
+index 55a193739..2b4019c9d 100755
+--- a/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
++++ b/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
+@@ -13,29 +13,22 @@ TAILSCALE_BIN="${TAILSCALE_RECONCILER_TAILSCALE_BIN:-${SYNOPKG_PKGDEST:-${PKG_RO
+ SOCKET_FILE="${TAILSCALE_RECONCILER_SOCKET_FILE:-${PKGVAR}/tailscaled.sock}"
+ RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-/run/tailscale-synology}"
+ 
+-IPTABLES_BIN="${TAILSCALE_RECONCILER_IPTABLES_BIN:-}"
+-IP6TABLES_BIN="${TAILSCALE_RECONCILER_IP6TABLES_BIN:-}"
+-
+ PID_FILE="${TAILSCALE_RECONCILER_PID_FILE:-${RUNTIME_DIR}/reconciler.pid}"
+-PENDING_FILE="${TAILSCALE_RECONCILER_PENDING_FILE:-${RUNTIME_DIR}/repair.pending}"
+ LOGGER_BIN="${TAILSCALE_RECONCILER_LOGGER_BIN:-/usr/bin/logger}"
+ LOGGER_TAG="tailscale-netfilter-reconciler"
+ 
+ BOOT_PHASE_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_SECONDS:-120}"
+ BOOT_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL:-2}"
+ STEADY_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_STEADY_INTERVAL:-30}"
+-REPAIR_COOLDOWN_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_REPAIR_COOLDOWN:-5}"
+-VERIFY_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_VERIFY_SECONDS:-2}"
+ 
+ TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
+ TEST_MAX_ITERATIONS="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS:-0}"
+ TEST_NO_SLEEP="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP:-0}"
+ 
+ STOP_REQUESTED=0
+-SLEEP_PID=""
++CHILD_PID=""
+ LAST_STATE=""
+ LAST_PHASE=""
+-LAST_REPAIR_EPOCH=0
+ 
+ 
+ log_message() {
+@@ -124,16 +117,6 @@ validate_configuration() {
+         "${STEADY_INTERVAL_SECONDS}" ||
+         return 1
+ 
+-    require_positive_integer \
+-        REPAIR_COOLDOWN_SECONDS \
+-        "${REPAIR_COOLDOWN_SECONDS}" ||
+-        return 1
+-
+-    require_positive_integer \
+-        VERIFY_SECONDS \
+-        "${VERIFY_SECONDS}" ||
+-        return 1
+-
+     require_nonnegative_integer \
+         TEST_MAX_ITERATIONS \
+         "${TEST_MAX_ITERATIONS}" ||
+@@ -150,15 +133,14 @@ validate_configuration() {
+ 
+ 
+ handle_stop() {
+-    local sleep_pid="${SLEEP_PID}"
+-
+     STOP_REQUESTED=1
++    stop_child
++}
+ 
+-    if [ -n "${sleep_pid}" ]; then
+-        kill -TERM \
+-            "${sleep_pid}" \
+-            >/dev/null 2>&1 ||
+-            true
++
++stop_child() {
++    if [ -n "${CHILD_PID}" ]; then
++        kill -TERM "${CHILD_PID}" >/dev/null 2>&1 || true
+     fi
+ }
+ 
+@@ -177,359 +159,66 @@ cleanup_pid_file() {
+ }
+ 
+ 
+-sleep_for() {
+-    local duration="$1"
+-    local sleep_pid
++# Wait for a direct child so a supervisor signal can interrupt an in-flight
++# LocalAPI request as well as an idle sleep.
++run_child() {
+     local wait_status=0
+ 
+-    if [ "${TEST_MODE}" = "1" ] &&
+-        [ "${TEST_NO_SLEEP}" = "1" ]
+-    then
+-        return 0
+-    fi
+-
+     if [ "${STOP_REQUESTED}" -ne 0 ]; then
+         return 0
+     fi
+ 
+-    sleep "${duration}" &
+-
+-    sleep_pid=$!
+-    SLEEP_PID="${sleep_pid}"
++    "$@" &
++    CHILD_PID=$!
+ 
+     if [ "${STOP_REQUESTED}" -ne 0 ]; then
+-        kill -TERM \
+-            "${sleep_pid}" \
+-            >/dev/null 2>&1 ||
+-            true
++        stop_child
+     fi
+ 
+-    wait "${sleep_pid}" ||
+-        wait_status=$?
+-
+-    SLEEP_PID=""
++    wait "${CHILD_PID}" || wait_status=$?
+ 
+     if [ "${STOP_REQUESTED}" -ne 0 ]; then
+-        return 0
++        # The trap interrupted wait; reap the child after signalling it.
++        wait "${CHILD_PID}" 2>/dev/null || true
+     fi
+ 
++    CHILD_PID=""
+     return "${wait_status}"
+ }
+ 
+ 
+-tailscale_cli() {
+-    "${TAILSCALE_BIN}" \
+-        --socket="${SOCKET_FILE}" \
+-        "$@"
+-}
+-
+-
+-prefs_require_netfilter() {
+-    local output
+-
+-    output="$(
+-        tailscale_cli \
+-            debug prefs \
+-            2>/dev/null
+-    )" || return 1
+-
+-    grep -Eq \
+-        '"WantRunning"[[:space:]]*:[[:space:]]*true' \
+-        <<<"${output}" ||
+-        return 1
+-
+-    grep -Eq \
+-        '"NetfilterMode"[[:space:]]*:[[:space:]]*2' \
+-        <<<"${output}" ||
+-        return 1
+-
+-    return 0
+-}
+-
+-
+-backend_running() {
+-    local output
+-
+-    output="$(
+-        tailscale_cli \
+-            status \
+-            --json \
+-            2>/dev/null
+-    )" || return 1
+-
+-    grep -Eq \
+-        '"BackendState"[[:space:]]*:[[:space:]]*"Running"' \
+-        <<<"${output}"
+-}
+-
+-
+-netfilter_hooks_complete() {
+-    local iptables_bin="${IPTABLES_BIN}"
+-    local ip6tables_bin="${IP6TABLES_BIN}"
+-
+-    if [ -z "${iptables_bin}" ]; then
+-        iptables_bin="$(
+-            command -v iptables 2>/dev/null
+-        )" || return 1
+-    fi
+-
+-    "${iptables_bin}" \
+-        -t filter \
+-        -C INPUT \
+-        -j ts-input \
+-        >/dev/null 2>&1 ||
+-        return 1
+-
+-    "${iptables_bin}" \
+-        -t filter \
+-        -C FORWARD \
+-        -j ts-forward \
+-        >/dev/null 2>&1 ||
+-        return 1
+-
+-    "${iptables_bin}" \
+-        -t nat \
+-        -C POSTROUTING \
+-        -j ts-postrouting \
+-        >/dev/null 2>&1 ||
+-        return 1
+-
+-    if [ -z "${ip6tables_bin}" ]; then
+-        ip6tables_bin="$(
+-            command -v ip6tables 2>/dev/null
+-        )" || ip6tables_bin=""
+-    fi
+-
+-    if [ -n "${ip6tables_bin}" ] &&
+-        "${ip6tables_bin}" \
+-            -t filter \
+-            -S \
+-            >/dev/null 2>&1
+-    then
+-        "${ip6tables_bin}" \
+-            -t filter \
+-            -C INPUT \
+-            -j ts-input \
+-            >/dev/null 2>&1 ||
+-            return 1
+-
+-        "${ip6tables_bin}" \
+-            -t filter \
+-            -C FORWARD \
+-            -j ts-forward \
+-            >/dev/null 2>&1 ||
+-            return 1
+-    fi
+-
+-    return 0
+-}
+-
+-
+-mark_repair_pending() {
+-    local temporary="${PENDING_FILE}.tmp.$$"
+-
+-    umask 077
+-
+-    printf '%s\n' \
+-        "$$" \
+-        >"${temporary}" ||
+-        return 1
+-
+-    mv -f -- \
+-        "${temporary}" \
+-        "${PENDING_FILE}"
+-}
+-
+-
+-clear_repair_pending() {
+-    rm -f -- "${PENDING_FILE}"
+-}
+-
+-
+-restore_pending_repair() {
+-    local output
+-    local status
+-
+-    if ! backend_running; then
+-        return 1
+-    fi
+-
+-    log_message NOTICE \
+-        "an interrupted netfilter repair is pending; restoring netfilter mode on"
+-
+-    output="$(
+-        tailscale_cli \
+-            set \
+-            --netfilter-mode=on \
+-            2>&1
+-    )"
+-
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot restore netfilter mode on: ${output}"
+-        return 1
+-    fi
+-
+-    clear_repair_pending
+-
+-    sleep_for "${VERIFY_SECONDS}"
+-
+-    if netfilter_hooks_complete; then
+-        log_message INFO \
+-            "interrupted netfilter repair was recovered successfully"
+-        return 0
+-    fi
+-
+-    log_message WARNING \
+-        "netfilter mode was restored, but required hooks remain incomplete"
+-
+-    return 1
+-}
+-
+-
+-repair_netfilter() {
+-    local output
+-    local off_status
+-    local on_status
+-
+-    if ! mark_repair_pending; then
+-        log_message ERROR \
+-            "cannot create repair marker ${PENDING_FILE}"
+-        return 1
+-    fi
+-
+-    log_message NOTICE \
+-        "rebuilding incomplete Tailscale netfilter state"
+-
+-    output="$(
+-        tailscale_cli \
+-            set \
+-            --netfilter-mode=off \
+-            2>&1
+-    )"
+-
+-    off_status=$?
+-
+-    if [ "${off_status}" -ne 0 ]; then
+-        log_message WARNING \
+-            "netfilter disable failed; still attempting to restore mode on: ${output}"
+-    else
+-        sleep_for 1
+-    fi
+-
+-    output="$(
+-        tailscale_cli \
+-            set \
+-            --netfilter-mode=on \
+-            2>&1
+-    )"
+-
+-    on_status=$?
+-
+-    if [ "${on_status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "netfilter enable failed; repair marker retained for recovery: ${output}"
+-        return 1
+-    fi
+-
+-    clear_repair_pending
+-
+-    sleep_for "${VERIFY_SECONDS}"
+-
+-    if netfilter_hooks_complete; then
+-        log_message INFO \
+-            "Tailscale netfilter repair completed successfully"
++sleep_for() {
++    if [ "${TEST_MODE}" = "1" ] && [ "${TEST_NO_SLEEP}" = "1" ]; then
+         return 0
+     fi
+ 
+-    log_message WARNING \
+-        "Tailscale netfilter hooks remain incomplete after reconstruction"
+-
+-    return 1
+-}
+-
+-
+-set_state() {
+-    local new_state="$1"
+-    local level="$2"
+-    shift 2
+-
+-    if [ "${LAST_STATE}" != "${new_state}" ]; then
+-        log_message "${level}" "$@"
+-        LAST_STATE="${new_state}"
+-    fi
++    run_child sleep "$1"
+ }
+ 
+ 
+ reconcile_once() {
+-    local now
+-    local since_last_repair
++    local status=0
+ 
+-    if [ -e "${PENDING_FILE}" ]; then
+-        if restore_pending_repair; then
+-            LAST_STATE="healthy"
+-        else
+-            LAST_STATE="repair-pending"
+-        fi
++    run_child "${TAILSCALE_BIN}" \
++        --socket="${SOCKET_FILE}" \
++        debug reconcile-synology-netfilter ||
++        status=$?
+ 
+-        return
++    if [ "${STOP_REQUESTED}" -ne 0 ]; then
++        return 0
+     fi
+ 
+-    # Keep healthy operation cheap. Only consult LocalAPI when one or
+-    # more required firewall hooks are actually missing.
+-    if netfilter_hooks_complete; then
+-        if [ "${LAST_STATE}" = "missing" ] ||
+-            [ "${LAST_STATE}" = "repair-failed" ]
+-        then
+-            log_message INFO \
+-                "Tailscale netfilter hooks are complete again"
++    if [ "${status}" -ne 0 ]; then
++        if [ "${LAST_STATE}" != "failed" ]; then
++            log_message WARNING \
++                "netfilter reconciliation request failed (exit ${status}); will retry"
+         fi
+-
+-        LAST_STATE="healthy"
+-
+-        return
+-    fi
+-
+-    if ! backend_running; then
+-        set_state \
+-            waiting \
+-            INFO \
+-            "waiting for the Tailscale backend to reach Running state"
+-
+-        return
+-    fi
+-
+-    if ! prefs_require_netfilter; then
+-        set_state \
+-            inactive \
+-            INFO \
+-            "current Tailscale preferences do not require netfilter reconciliation"
+-
+-        return
+-    fi
+-
+-    set_state \
+-        missing \
+-        NOTICE \
+-        "Tailscale netfilter hooks are incomplete"
+-
+-    now="$(date +%s)"
+-    since_last_repair=$((now - LAST_REPAIR_EPOCH))
+-
+-    if [ "${LAST_REPAIR_EPOCH}" -ne 0 ] &&
+-        [ "${since_last_repair}" -lt "${REPAIR_COOLDOWN_SECONDS}" ]
+-    then
+-        return
+-    fi
+-
+-    LAST_REPAIR_EPOCH="${now}"
+-
+-    if repair_netfilter; then
+-        LAST_STATE="healthy"
++        LAST_STATE="failed"
+     else
+-        LAST_STATE="repair-failed"
++        if [ "${LAST_STATE}" = "failed" ]; then
++            log_message INFO "netfilter reconciliation requests are succeeding again"
++        fi
++        LAST_STATE="ready"
+     fi
+ }
+ 
+diff --git a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+index 0b83b0698..c5913aa91 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+@@ -2,25 +2,11 @@
+ 
+ set -euo pipefail
+ 
+-SCRIPT_DIR="$(
+-    cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
+-        pwd
+-)"
+-
+-REPO_ROOT="$(
+-    cd -- "${SCRIPT_DIR}/../../../.." &&
+-        pwd
+-)"
+-
+-RECONCILER="${REPO_ROOT}/release/dist/synology/files/scripts/tailscale-netfilter-reconciler"
+-
++SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++RECONCILER="${SCRIPT_DIR}/../files/scripts/tailscale-netfilter-reconciler"
+ TEST_ROOT="$(mktemp -d)"
+-DEFINITIONS="${TEST_ROOT}/reconciler-definitions.sh"
+-RUNNER="${TEST_ROOT}/runner.sh"
+-READY_FILE="${TEST_ROOT}/ready"
+-
+ RUNNER_PID=""
+-SLEEP_PID=""
++CHILD_PID=""
+ 
+ fail() {
+     printf 'ERROR: %s\n' "$*" >&2
+@@ -28,163 +14,91 @@ fail() {
+ }
+ 
+ cleanup() {
+-    if [ -n "${RUNNER_PID}" ] &&
+-        kill -0 "${RUNNER_PID}" >/dev/null 2>&1
+-    then
+-        kill -KILL "${RUNNER_PID}" >/dev/null 2>&1 ||
+-            true
+-
+-        wait "${RUNNER_PID}" >/dev/null 2>&1 ||
+-            true
+-    fi
+-
+-    if [ -n "${SLEEP_PID}" ] &&
+-        kill -0 "${SLEEP_PID}" >/dev/null 2>&1
+-    then
+-        kill -KILL "${SLEEP_PID}" >/dev/null 2>&1 ||
+-            true
++    for pid in "${RUNNER_PID}" "${CHILD_PID}"; do
++        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
++            kill -KILL "${pid}" 2>/dev/null || true
++        fi
++    done
++    if [ -n "${RUNNER_PID}" ]; then
++        wait "${RUNNER_PID}" 2>/dev/null || true
+     fi
+-
+     rm -rf -- "${TEST_ROOT}"
+ }
+ 
+ trap cleanup EXIT
+ 
+-grep -Eq \
+-    '^[[:space:]]*main[[:space:]]+"\$@"[[:space:]]*$' \
+-    "${RECONCILER}" ||
+-    fail 'reconciler main invocation was not found'
+-
+-awk '
+-    /^[[:space:]]*main[[:space:]]+"\$@"[[:space:]]*$/ {
+-        exit
+-    }
+-
+-    {
+-        print
+-    }
+-' "${RECONCILER}" >"${DEFINITIONS}"
+-
+-/bin/cat >"${RUNNER}" <<'RUNNER_SH'
++cat >"${TEST_ROOT}/tailscale" <<'MOCK'
+ #!/bin/bash
+-
+-set -euo pipefail
+-
+-DEFINITIONS="$1"
+-READY_FILE="$2"
+-
+-source "${DEFINITIONS}"
+-
+-TEST_MODE=0
+-TEST_NO_SLEEP=0
+-STOP_REQUESTED=0
+-SLEEP_PID=""
+-
+-trap handle_stop TERM INT
+-
+-printf 'ready\n' >"${READY_FILE}"
+-
+-sleep_for 30
+-RUNNER_SH
+-
+-chmod 0755 "${RUNNER}"
+-
+-mkdir -p \
+-    "${TEST_ROOT}/pkgvar" \
+-    "${TEST_ROOT}/pkgdest/bin"
+-
+-printf 'TEST: SIGTERM interrupts one long reconciler sleep ... '
+-
+-SYNOPKG_PKGNAME=Tailscale \
+-SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar" \
+-SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest" \
+-TAILSCALE_RECONCILER_TEST_MODE=0 \
+-TAILSCALE_RECONCILER_TEST_NO_SLEEP=0 \
+-bash "${RUNNER}" \
+-    "${DEFINITIONS}" \
+-    "${READY_FILE}" &
+-
+-RUNNER_PID=$!
+-
+-for ((attempt = 0; attempt < 50; attempt++)); do
+-    [ -e "${READY_FILE}" ] &&
+-        break
+-
+-    sleep 0.1
+-done
+-
+-[ -e "${READY_FILE}" ] ||
+-    fail 'test runner did not become ready'
+-
+-CHILDREN_FILE="/proc/${RUNNER_PID}/task/${RUNNER_PID}/children"
+-
+-for ((attempt = 0; attempt < 50; attempt++)); do
+-    if [ -r "${CHILDREN_FILE}" ]; then
+-        SLEEP_PID="$(
+-            awk '
+-                {
+-                    print $1
+-                    exit
+-                }
+-            ' "${CHILDREN_FILE}"
+-        )"
+-    fi
+-
+-    [ -n "${SLEEP_PID}" ] &&
+-        break
+-
+-    sleep 0.1
+-done
+-
+-[ -n "${SLEEP_PID}" ] ||
+-    fail 'sleep child was not created'
+-
+-case "${SLEEP_PID}" in
+-*[!0-9]*|'')
+-    fail "unexpected child PID value: ${SLEEP_PID}"
+-    ;;
+-esac
+-
+-SLEEP_COMMAND="$(
+-    tr '\0' ' ' \
+-        <"/proc/${SLEEP_PID}/cmdline"
+-)"
+-
+-case "${SLEEP_COMMAND}" in
+-*"sleep 30"*)
+-    ;;
+-*)
+-    fail "unexpected sleep child command: ${SLEEP_COMMAND}"
+-    ;;
+-esac
+-
+-kill -TERM "${RUNNER_PID}"
+-
+-EXITED=0
+-
+-for ((attempt = 0; attempt < 30; attempt++)); do
+-    if ! kill -0 "${RUNNER_PID}" >/dev/null 2>&1; then
+-        EXITED=1
+-        break
++set -eu
++
++[ "$#" -eq 3 ]
++[ "$1" = "--socket=${MOCK_ROOT}/tailscaled.sock" ]
++[ "$2" = debug ]
++[ "$3" = reconcile-synology-netfilter ]
++printf '%s\n' "$$" >"${MOCK_ROOT}/request-pid"
++if [ "${MOCK_BLOCK_REQUEST}" = 1 ]; then
++    exec sleep 30
++fi
++MOCK
++
++chmod 0755 "${TEST_ROOT}/tailscale"
++
++for block_request in 0 1; do
++    request_pid_file="${TEST_ROOT}/request-pid"
++    pid_file="${TEST_ROOT}/reconciler.pid"
++    rm -f -- "${request_pid_file}"
++
++    MOCK_ROOT="${TEST_ROOT}" \
++    MOCK_BLOCK_REQUEST="${block_request}" \
++    TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
++    TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
++    TAILSCALE_RECONCILER_PID_FILE="${pid_file}" \
++    TAILSCALE_RECONCILER_LOGGER_BIN=/bin/true \
++    TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL=30 \
++        bash "${RECONCILER}" &
++    RUNNER_PID=$!
++    printf '%s\n' "${RUNNER_PID}" >"${pid_file}"
++
++    for ((attempt = 0; attempt < 50; attempt++)); do
++        children=()
++        read -ra children 2>/dev/null <"/proc/${RUNNER_PID}/task/${RUNNER_PID}/children" || true
++        for pid in "${children[@]}"; do
++            if [ -r "/proc/${pid}/cmdline" ] &&
++                tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null | grep -q '^sleep 30 '; then
++                CHILD_PID="${pid}"
++                break
++            fi
++        done
++        if [ -n "${CHILD_PID}" ]; then
++            break
++        fi
++        sleep 0.1
++    done
++
++    [ -n "${CHILD_PID}" ] || fail 'worker did not start its long-running child'
++    [ -s "${request_pid_file}" ] || fail 'worker did not invoke the LocalAPI action'
++    request_pid="$(cat "${request_pid_file}")"
++    if [ "${block_request}" = 1 ]; then
++        [ "${request_pid}" = "${CHILD_PID}" ] || fail 'blocked child is not the request'
++    else
++        [ "${request_pid}" != "${CHILD_PID}" ] || fail 'idle child is not the interval sleep'
+     fi
+ 
+-    sleep 0.1
++    kill -TERM "${RUNNER_PID}"
++    for ((attempt = 0; attempt < 30; attempt++)); do
++        if ! kill -0 "${RUNNER_PID}" 2>/dev/null; then
++            break
++        fi
++        sleep 0.1
++    done
++
++    ! kill -0 "${RUNNER_PID}" 2>/dev/null || fail 'worker remained live after SIGTERM'
++    wait "${RUNNER_PID}" || fail 'worker exited with an error after SIGTERM'
++    RUNNER_PID=""
++
++    ! kill -0 "${CHILD_PID}" 2>/dev/null || fail 'child remained live after worker exit'
++    CHILD_PID=""
++    [ ! -e "${pid_file}" ] || fail 'worker left its owned PID file'
+ done
+ 
+-[ "${EXITED}" -eq 1 ] ||
+-    fail 'reconciler did not exit within three seconds of SIGTERM'
+-
+-if ! wait "${RUNNER_PID}"; then
+-    fail 'reconciler runner returned a failure status after SIGTERM'
+-fi
+-
+-RUNNER_PID=""
+-
+-if kill -0 "${SLEEP_PID}" >/dev/null 2>&1; then
+-    fail "sleep child remains after reconciler exit: PID=${SLEEP_PID}"
+-fi
+-
+-SLEEP_PID=""
+-
+-printf 'PASS\n'
+-printf '\nResults: 1 passed, 0 failed\n'
++printf 'PASS: SIGTERM interrupts the worker during idle sleep and a blocked LocalAPI request\n'
+diff --git a/release/dist/synology/tests/netfilter-reconciler-test.sh b/release/dist/synology/tests/netfilter-reconciler-test.sh
+index fc54a414c..a09bdb428 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-test.sh
+@@ -2,397 +2,82 @@
+ 
+ set -euo pipefail
+ 
+-SCRIPT_DIR="$(
+-    cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
+-        pwd
+-)"
+-
+-REPO_ROOT="$(
+-    cd -- "${SCRIPT_DIR}/../../../.." &&
+-        pwd
+-)"
+-
+-RECONCILER="${REPO_ROOT}/release/dist/synology/files/scripts/tailscale-netfilter-reconciler"
+-
++SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++RECONCILER="${SCRIPT_DIR}/../files/scripts/tailscale-netfilter-reconciler"
+ TEST_ROOT="$(mktemp -d)"
+-MOCK_BIN="${TEST_ROOT}/bin"
+-
+-PASS_COUNT=0
+-FAIL_COUNT=0
+-
+-cleanup() {
+-    rm -rf -- "${TEST_ROOT}"
+-}
+-
+-trap cleanup EXIT
+-
+-mkdir -p "${MOCK_BIN}"
+-
++trap 'rm -rf -- "${TEST_ROOT}"' EXIT
+ 
+ fail() {
+     printf 'ERROR: %s\n' "$*" >&2
+     exit 1
+ }
+ 
+-
+-assert_contains() {
+-    local file="$1"
+-    local wanted="$2"
+-
+-    grep -Fq -- "${wanted}" "${file}" ||
+-        fail "${file} does not contain: ${wanted}"
+-}
+-
+-
+-assert_not_contains() {
+-    local file="$1"
+-    local unwanted="$2"
+-
+-    if grep -Fq -- "${unwanted}" "${file}"; then
+-        fail "${file} unexpectedly contains: ${unwanted}"
+-    fi
+-}
+-
+-
+-command cat >"${MOCK_BIN}/tailscale" <<'MOCK'
++cat >"${TEST_ROOT}/tailscale" <<'MOCK'
+ #!/bin/bash
+-
+-set -u
+-
+-STATE="${MOCK_STATE:?}"
+-COMMAND_LOG="${STATE}/commands.log"
+-
+-args=" $* "
+-
+-case "${args}" in
+-*" debug prefs "*)
+-    mode="$(command cat "${STATE}/netfilter-mode")"
+-    want="$(command cat "${STATE}/want-running")"
+-
+-    printf '{\n'
+-    printf '  "WantRunning": %s,\n' "${want}"
+-    printf '  "NetfilterMode": %s,\n' "${mode}"
+-    printf '  "Padding": "'
+-    printf '%262144s' '' | tr ' ' x
+-    printf '"\n'
+-    printf '}\n'
+-    ;;
+-
+-*" status --json "*)
+-    backend="$(command cat "${STATE}/backend-state")"
+-
+-    printf '{\n'
+-    printf '  "BackendState": "%s"\n' "${backend}"
+-    printf '}\n'
+-    ;;
+-
+-*" set --netfilter-mode=off "*)
+-    printf '%s\n' \
+-        'set --netfilter-mode=off' \
+-        >>"${COMMAND_LOG}"
+-
+-    printf '%s\n' \
+-        0 \
+-        >"${STATE}/netfilter-mode"
+-
+-    rm -f -- "${STATE}/hooks-complete"
+-    ;;
+-
+-*" set --netfilter-mode=on "*)
+-    printf '%s\n' \
+-        'set --netfilter-mode=on' \
+-        >>"${COMMAND_LOG}"
+-
+-    printf '%s\n' \
+-        2 \
+-        >"${STATE}/netfilter-mode"
+-
+-    touch "${STATE}/hooks-complete"
+-    ;;
+-
+-*)
+-    printf 'unsupported mock tailscale invocation: %s\n' \
+-        "$*" >&2
+-    exit 1
+-    ;;
+-esac
+-MOCK
+-
+-chmod 0755 \
+-  "${MOCK_BIN}/tailscale"
+-
+-
+-command cat >"${MOCK_BIN}/iptables" <<'MOCK'
+-#!/bin/bash
+-
+-set -u
+-
+-STATE="${MOCK_STATE:?}"
+-
+-case " $* " in
+-*" -t filter -S "*)
+-    exit 0
+-    ;;
+-
+-*" -t filter -C INPUT -j ts-input "*|\
+-*" -t filter -C FORWARD -j ts-forward "*|\
+-*" -t nat -C POSTROUTING -j ts-postrouting "*)
+-    [ -e "${STATE}/hooks-complete" ]
+-    exit $?
+-    ;;
+-
+-*)
+-    printf 'unsupported mock iptables invocation: %s\n' \
+-        "$*" >&2
++set -eu
++
++# Reject any direct preference mutation, read, or alternate action.
++[ "$#" -eq 3 ]
++[ "$1" = "--socket=${MOCK_ROOT}/tailscaled.sock" ]
++[ "$2" = debug ]
++[ "$3" = reconcile-synology-netfilter ]
++printf '%s\n' "$*" >>"${MOCK_ROOT}/commands"
++
++case "$(wc -l <"${MOCK_ROOT}/commands")" in
++1|2)
++    printf 'mock daemon could not reconcile netfilter\n' >&2
+     exit 1
+     ;;
+ esac
+ MOCK
+ 
+-chmod 0755 \
+-  "${MOCK_BIN}/iptables"
+-
+-ln -s \
+-  "${MOCK_BIN}/iptables" \
+-  "${MOCK_BIN}/ip6tables"
+-
+-command cat >"${MOCK_BIN}/logger" <<'MOCK'
++cat >"${TEST_ROOT}/logger" <<'MOCK'
+ #!/bin/bash
+-
+-set -u
+-
+-STATE="${MOCK_STATE:?}"
+-
+-printf '%s\n' "$*" >>"${STATE}/logger.log"
+-
+-if [ -e "${STATE}/logger-fail" ]; then
+-    exit 1
+-fi
++printf '%s\n' "$*" >>"${MOCK_ROOT}/logger.log"
+ MOCK
+ 
+-chmod 0755 "${MOCK_BIN}/logger"
+-
+-
+-setup_case() {
+-    CASE_NAME="$1"
+-    CASE_ROOT="${TEST_ROOT}/${CASE_NAME}"
+-    STATE="${CASE_ROOT}/state"
+-    OUTPUT="${CASE_ROOT}/output"
+-    RUNTIME="${STATE}/runtime"
+-
+-    rm -rf -- "${CASE_ROOT}"
+-
+-    mkdir -p \
+-        "${STATE}/pkgvar" \
+-        "${RUNTIME}"
+-
+-    : >"${STATE}/commands.log"
+-    : >"${STATE}/logger.log"
+-
+-    printf '%s\n' true >"${STATE}/want-running"
+-    printf '%s\n' 2 >"${STATE}/netfilter-mode"
+-    printf '%s\n' Running >"${STATE}/backend-state"
+-}
+-
+-
+-run_reconciler() {
+-    env \
+-        PATH="${MOCK_BIN}:/usr/bin:/bin" \
+-        MOCK_STATE="${STATE}" \
+-        TAILSCALE_RECONCILER_PKGVAR="${STATE}/pkgvar" \
+-        TAILSCALE_RECONCILER_TAILSCALE_BIN="${MOCK_BIN}/tailscale" \
+-        TAILSCALE_RECONCILER_SOCKET_FILE="${STATE}/tailscaled.sock" \
+-        TAILSCALE_RECONCILER_IPTABLES_BIN="${MOCK_BIN}/iptables" \
+-        TAILSCALE_RECONCILER_IP6TABLES_BIN="${MOCK_BIN}/ip6tables" \
+-        TAILSCALE_RECONCILER_LOGGER_BIN="${MOCK_BIN}/logger" \
+-        TAILSCALE_RECONCILER_PID_FILE="${RUNTIME}/reconciler.pid" \
+-        TAILSCALE_RECONCILER_PENDING_FILE="${RUNTIME}/repair.pending" \
+-        TAILSCALE_SYNOLOGY_TEST_MODE=1 \
+-        TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS=1 \
+-        TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP=1 \
+-        bash "${RECONCILER}" \
+-        >"${OUTPUT}" \
+-        2>&1
+-
+-    assert_not_contains \
+-        "${OUTPUT}" \
+-        'Broken pipe'
+-}
+-
+-
+-printf 'TEST: complete hooks do not trigger repair ... '
+-
+-setup_case complete
+-touch "${STATE}/hooks-complete"
+-
+-run_reconciler
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'debug prefs'
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'status --json'
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode='
+-
+-assert_contains \
+-    "${STATE}/logger.log" \
+-    '-t tailscale-netfilter-reconciler -p daemon.info -- started:'
+-
+-[ ! -e "${STATE}/pkgvar/tailscale-netfilter-reconciler.log" ] ||
+-    fail "reconciler created a package-data log"
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
+-
+-printf 'TEST: logger priorities map all reconciler levels ... '
+-
+-setup_case logger-priorities
+-DEFINITIONS="${CASE_ROOT}/reconciler-definitions.sh"
+-
+-awk '
+-    /^[[:space:]]*main[[:space:]]+"\$@"[[:space:]]*$/ {
+-        exit
+-    }
+-    {
+-        print
+-    }
+-' "${RECONCILER}" >"${DEFINITIONS}"
+-
+-# The child shell resolves its own positional argument.
+-# shellcheck disable=SC2016
+-env \
+-    MOCK_STATE="${STATE}" \
+-    TAILSCALE_RECONCILER_LOGGER_BIN="${MOCK_BIN}/logger" \
+-    bash -u -c '
+-        source "$1"
+-        log_message INFO info-message
+-        log_message NOTICE notice-message
+-        log_message WARNING warning-message
+-        log_message ERROR error-message
+-    ' bash "${DEFINITIONS}"
+-
+-for expected in \
+-    '-t tailscale-netfilter-reconciler -p daemon.info -- info-message' \
+-    '-t tailscale-netfilter-reconciler -p daemon.notice -- notice-message' \
+-    '-t tailscale-netfilter-reconciler -p daemon.warning -- warning-message' \
+-    '-t tailscale-netfilter-reconciler -p daemon.err -- error-message'; do
+-    assert_contains "${STATE}/logger.log" "${expected}"
+-done
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
+-
+-printf 'TEST: fresh boot without a marker repairs missing hooks off-on ... '
+-
+-setup_case missing
+-
+-run_reconciler
+-
+-assert_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode=off'
+-
+-assert_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode=on'
+-
+-[ -e "${STATE}/hooks-complete" ] ||
+-    fail "repair did not restore hooks"
+-
+-[ ! -e "${RUNTIME}/repair.pending" ] ||
+-    fail "successful repair left a pending marker"
+-
+-assert_contains \
+-    "${STATE}/logger.log" \
+-    '-t tailscale-netfilter-reconciler -p daemon.notice -- Tailscale netfilter hooks are incomplete'
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
+-
+-printf 'TEST: netfilter off is not overridden ... '
+-
+-setup_case disabled
+-printf '%s\n' 0 >"${STATE}/netfilter-mode"
+-
+-run_reconciler
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode='
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
+-
+-printf 'TEST: non-running backend is not repaired ... '
+-
+-setup_case backend-wait
+-printf '%s\n' Starting >"${STATE}/backend-state"
+-
+-run_reconciler
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode='
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
+-
+-printf 'TEST: interrupted repair restores netfilter mode on ... '
+-
+-setup_case pending
+-printf '%s\n' 0 >"${STATE}/netfilter-mode"
+-touch "${RUNTIME}/repair.pending"
+-
+-run_reconciler
+-
+-assert_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode=on'
+-
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode=off'
++chmod 0755 "${TEST_ROOT}/tailscale" "${TEST_ROOT}/logger"
+ 
+-[ -e "${STATE}/hooks-complete" ] ||
+-    fail "pending repair did not restore hooks"
++# A stale file from an older package cannot cause a settings change.
++touch "${TEST_ROOT}/repair.pending"
+ 
+-[ ! -e "${RUNTIME}/repair.pending" ] ||
+-    fail "pending repair marker was not removed"
++MOCK_ROOT="${TEST_ROOT}" \
++TAILSCALE_RECONCILER_PKGVAR="${TEST_ROOT}" \
++TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
++TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
++TAILSCALE_RECONCILER_PID_FILE="${TEST_ROOT}/reconciler.pid" \
++TAILSCALE_RECONCILER_PENDING_FILE="${TEST_ROOT}/repair.pending" \
++TAILSCALE_RECONCILER_LOGGER_BIN="${TEST_ROOT}/logger" \
++TAILSCALE_SYNOLOGY_TEST_MODE=1 \
++TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS=4 \
++TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP=1 \
++    bash "${RECONCILER}" >"${TEST_ROOT}/output" 2>&1
+ 
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
++[ "$(wc -l <"${TEST_ROOT}/commands")" -eq 4 ] ||
++    fail 'worker did not poll with the exact LocalAPI action on every iteration'
+ 
++[ "$(grep -c 'daemon.warning -- netfilter reconciliation request failed' "${TEST_ROOT}/logger.log")" -eq 1 ] ||
++    fail 'repeated request failures were not logged once'
+ 
+-printf 'TEST: logger failure does not fail healthy reconciliation ... '
++[ "$(grep -c 'daemon.info -- netfilter reconciliation requests are succeeding again' "${TEST_ROOT}/logger.log")" -eq 1 ] ||
++    fail 'successful retry was not logged once'
+ 
+-setup_case logger-failure
+-touch "${STATE}/hooks-complete"
+-touch "${STATE}/logger-fail"
++grep -Fq -- 'mock daemon could not reconcile netfilter' "${TEST_ROOT}/output" ||
++    fail 'CLI error was not surfaced'
+ 
+-run_reconciler
++grep -Fq -- 'daemon.info -- started:' "${TEST_ROOT}/logger.log" ||
++    fail 'worker startup was not logged'
+ 
+-assert_contains \
+-    "${OUTPUT}" \
+-    'system logger failed'
++grep -Fq -- 'daemon.info -- entered boot reconciliation phase' "${TEST_ROOT}/logger.log" ||
++    fail 'worker boot phase was not logged'
+ 
+-assert_not_contains \
+-    "${STATE}/commands.log" \
+-    'set --netfilter-mode='
++grep -Fq -- 'daemon.info -- stopped' "${TEST_ROOT}/logger.log" ||
++    fail 'worker stop was not logged'
+ 
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
++[ -e "${TEST_ROOT}/repair.pending" ] ||
++    fail 'worker used the old repair marker'
+ 
++[ ! -e "${TEST_ROOT}/tailscale-netfilter-reconciler.log" ] ||
++    fail 'worker created a package-data log'
+ 
+-printf '\nResults: %d passed, %d failed\n' \
+-    "${PASS_COUNT}" \
+-    "${FAIL_COUNT}"
++printf 'PASS: worker polls only the write-protected action and retries daemon failures\n'
+diff --git a/util/linuxfw/fake.go b/util/linuxfw/fake.go
+index b902b93c1..8f00ee8da 100644
+--- a/util/linuxfw/fake.go
++++ b/util/linuxfw/fake.go
+@@ -91,7 +91,11 @@ func (n *fakeIPTables) Delete(table, chain string, args ...string) error {
+ func (n *fakeIPTables) List(table, chain string) ([]string, error) {
+ 	k := table + "/" + chain
+ 	if rules, ok := n.n[k]; ok {
+-		return rules, nil
++		list := make([]string, 0, len(rules))
++		for _, rule := range rules {
++			list = append(list, "-A "+chain+" "+rule)
++		}
++		return list, nil
+ 	} else {
+ 		return nil, fmt.Errorf("unknown table/chain %s", k)
+ 	}
+@@ -138,6 +142,11 @@ func NewFakeIPTablesRunner() NetfilterRunner {
+ 		v6Available = true
+ 	}
+ 
+-	iptr := &iptablesRunner{ipt4, ipt6, v6Available, v6Available, v6Available}
+-	return iptr
++	return &iptablesRunner{
++		ipt4:              ipt4,
++		ipt6:              ipt6,
++		v6Available:       v6Available,
++		v6NATAvailable:    v6Available,
++		v6FilterAvailable: v6Available,
++	}
+ }
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+index dcb0ee868..217efcb89 100644
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -87,7 +87,8 @@ func detectIptables() (int, error) {
+ // returned. The runner probes for IPv6 support once at initialization time and
+ // if not found, no IPv6 rules will be modified for the lifetime of the runner.
+ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+-	ipt4, err := iptables.NewWithProtocol(iptables.ProtocolIPv4)
++	systemDistro := distro.Get()
++	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, systemDistro)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -102,7 +103,7 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 	case ip6terr != nil:
+ 		logf("disabling tunneled IPv6 due to missing ip6tables: %v", ip6terr)
+ 	default:
+-		ipt6, err = iptables.NewWithProtocol(iptables.ProtocolIPv6)
++		ipt6, err = newIPTablesForDistro(iptables.ProtocolIPv6, systemDistro)
+ 		if err != nil {
+ 			// ip6tables is present but "ip6tables --version" failed,
+ 			// as the nft flavor does on kernels without nf_tables.
+@@ -115,12 +116,42 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
+ 		}
+ 	}
+-	return &iptablesRunner{
++	runner := &iptablesRunner{
+ 		ipt4:              ipt4,
+ 		ipt6:              ipt6,
+ 		v6Available:       supportsV6,
+ 		v6NATAvailable:    supportsV6NAT,
+-		v6FilterAvailable: supportsV6Filter}, nil
++		v6FilterAvailable: supportsV6Filter,
++	}
++	if systemDistro == distro.Synology {
++		runner.reconcileProbeErr = synologyIPTablesProbeError(ipt4)
++		if runner.reconcileProbeErr == nil && supportsV6Filter {
++			runner.reconcileProbeErr = synologyIPTablesProbeError(ipt6)
++		}
++	}
++	return runner, nil
++}
++
++func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptables.IPTables, error) {
++	if systemDistro == distro.Synology {
++		return iptables.New(iptables.IPFamily(proto), iptables.Timeout(5))
++	}
++	return iptables.NewWithProtocol(proto)
++}
++
++// go-iptables uses a nonblocking lock before iptables 1.4.20 and a timed
++// wait from 1.6.0 onwards. The versions in between always get an unbounded
++// --wait, even if Timeout is set, so they cannot run periodic repairs.
++func synologyIPTablesProbeError(ipt *iptables.IPTables) error {
++	major, minor, patch := ipt.GetIptablesVersion()
++	if major == 1 && (minor == 4 && patch >= 20 || minor == 5) {
++		family := "IPv4"
++		if ipt.Proto() == iptables.ProtocolIPv6 {
++			family = "IPv6"
++		}
++		return fmt.Errorf("%s iptables v%d.%d.%d does not support a bounded xtables lock wait", family, major, minor, patch)
++	}
++	return nil
+ }
+ 
+ // checkSupportsV6Filter returns whether the system has a "filter" table in the
+diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
+index 36d5b89bf..27fe3b596 100644
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -43,6 +43,8 @@ type iptablesRunner struct {
+ 	v6Available       bool
+ 	v6NATAvailable    bool
+ 	v6FilterAvailable bool
++
++	reconcileProbeErr error // DSM iptables versions that cannot bound their xtables lock wait
+ }
+ 
+ func checkIP6TablesExists() error {
+@@ -134,112 +136,71 @@ func (i *iptablesRunner) getNATTables() []iptablesInterface {
+ 	return []iptablesInterface{i.ipt4}
+ }
+ 
+-// HasTailscaleHooks reports whether all parent-chain jumps managed by the
+-// iptables runner currently exist.
+-//
+-// This intentionally checks the parent hooks rather than trusting router
+-// in-memory state. External firewall managers can remove the hooks while
+-// tailscaled remains running.
+-func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
+-	check := func(
+-		ipt iptablesInterface,
+-		table string,
+-		chain string,
+-	) (bool, error) {
+-		args := []string{"-j", tsChain(chain)}
+-
+-		exists, err := ipt.Exists(
+-			table,
+-			chain,
+-			args...,
+-		)
+-		if err != nil {
+-			return false, fmt.Errorf(
+-				"checking for %v in %s/%s: %w",
+-				args,
+-				table,
+-				chain,
+-				err,
+-			)
+-		}
+-
+-		return exists, nil
+-	}
+-
++// forEachTailscaleHook enumerates the jumps managed by the iptables runner.
++func (i *iptablesRunner) forEachTailscaleHook(f func(ipt iptablesInterface, table, chain string) error) error {
+ 	for _, ipt := range i.getTables() {
+-		for _, chain := range []string{
+-			"INPUT",
+-			"FORWARD",
+-		} {
+-			exists, err := check(
+-				ipt,
+-				"filter",
+-				chain,
+-			)
+-			if err != nil {
+-				return false, err
+-			}
+-			if !exists {
+-				return false, nil
++		for _, chain := range []string{"INPUT", "FORWARD"} {
++			if err := f(ipt, "filter", chain); err != nil {
++				return err
+ 			}
+ 		}
+ 	}
+-
+ 	for _, ipt := range i.getNATTables() {
+-		exists, err := check(
+-			ipt,
+-			"nat",
+-			"POSTROUTING",
+-		)
+-		if err != nil {
+-			return false, err
++		if err := f(ipt, "nat", "POSTROUTING"); err != nil {
++			return err
+ 		}
+-		if !exists {
+-			return false, nil
++	}
++	return nil
++}
++
++func hasTailscaleHook(ipt iptablesInterface, table, chain string) (bool, error) {
++	// go-iptables treats any status 1 from iptables -C as a missing rule.
++	// A successful listing lets us distinguish a missing jump from a
++	// failed read of the parent chain.
++	rules, err := ipt.List(table, chain)
++	if err != nil {
++		return false, fmt.Errorf("listing %s/%s: %w", table, chain, err)
++	}
++	want := []string{"-A", chain, "-j", tsChain(chain)}
++	for _, rule := range rules {
++		if slices.Equal(strings.Fields(rule), want) {
++			return true, nil
+ 		}
+ 	}
++	return false, nil
++}
+ 
+-	return true, nil
++// HasTailscaleHooks reports whether all parent-chain jumps managed by the
++// iptables runner currently exist. An earlier missing jump does not prevent
++// reporting a later probe error.
++func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
++	if i.reconcileProbeErr != nil {
++		return false, i.reconcileProbeErr
++	}
++	complete := true
++	err := i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
++		exists, err := hasTailscaleHook(ipt, table, chain)
++		complete = complete && exists
++		return err
++	})
++	return complete && err == nil, err
+ }
+ 
+ // AddHooks inserts calls to tailscale's netfilter chains in
+ // the relevant main netfilter chains. The tailscale chains must
+ // already exist. If they do not, an error is returned.
+ func (i *iptablesRunner) AddHooks() error {
+-	// divert inserts a jump to the tailscale chain in the given table/chain.
+-	// If the jump already exists, it is a no-op.
+-	divert := func(ipt iptablesInterface, table, chain string) error {
+-		tsChain := tsChain(chain)
+-
+-		args := []string{"-j", tsChain}
+-		exists, err := ipt.Exists(table, chain, args...)
+-		if err != nil {
+-			return fmt.Errorf("checking for %v in %s/%s: %w", args, table, chain, err)
+-		}
+-		if exists {
+-			return nil
++	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
++		exists, err := hasTailscaleHook(ipt, table, chain)
++		if err != nil || exists {
++			return err
+ 		}
++		args := []string{"-j", tsChain(chain)}
+ 		if err := ipt.Insert(table, chain, 1, args...); err != nil {
+ 			return fmt.Errorf("adding %v in %s/%s: %w", args, table, chain, err)
+ 		}
+ 		return nil
+-	}
+-
+-	for _, ipt := range i.getTables() {
+-		if err := divert(ipt, "filter", "INPUT"); err != nil {
+-			return err
+-		}
+-		if err := divert(ipt, "filter", "FORWARD"); err != nil {
+-			return err
+-		}
+-	}
+-
+-	for _, ipt := range i.getNATTables() {
+-		if err := divert(ipt, "nat", "POSTROUTING"); err != nil {
+-			return err
+-		}
+-	}
+-	return nil
++	})
+ }
+ 
+ // AddChains creates custom Tailscale chains in netfilter via iptables
+@@ -499,21 +460,9 @@ func (i *iptablesRunner) DelBase() error {
+ // DelHooks deletes the calls to tailscale's netfilter chains
+ // in the relevant main netfilter chains.
+ func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
+-	for _, ipt := range i.getTables() {
+-		if err := delTSHook(ipt, "filter", "INPUT", logf); err != nil {
+-			return err
+-		}
+-		if err := delTSHook(ipt, "filter", "FORWARD", logf); err != nil {
+-			return err
+-		}
+-	}
+-	for _, ipt := range i.getNATTables() {
+-		if err := delTSHook(ipt, "nat", "POSTROUTING", logf); err != nil {
+-			return err
+-		}
+-	}
+-
+-	return nil
++	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
++		return delTSHook(ipt, table, chain, logf)
++	})
+ }
+ 
+ // AddSNATRule adds a netfilter rule to SNAT traffic destined for
+@@ -606,21 +555,17 @@ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
+ // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
+ // proper routing table lookups for exit nodes and subnet routers.
+ func (i *iptablesRunner) AddConnmarkSaveRule() error {
+-	// Check if rules already exist (idempotency)
+-	for _, ipt := range i.getTables() {
+-		rules, err := ipt.List("mangle", "PREROUTING")
++	ensureRule := func(ipt iptablesInterface, chain string, args []string) error {
++		exists, err := ipt.Exists("mangle", chain, args...)
+ 		if err != nil {
+-			continue
++			return fmt.Errorf("checking for %v in mangle/%s: %w", args, chain, err)
+ 		}
+-		// Look for existing connmark restore rule
+-		for _, rule := range rules {
+-			if strings.Contains(rule, "CONNMARK") &&
+-				strings.Contains(rule, "restore-mark") &&
+-				strings.Contains(rule, "ctmask 0xff0000") {
+-				// Rules already exist, skip adding
+-				return nil
++		if !exists {
++			if err := ipt.Insert("mangle", chain, 1, args...); err != nil {
++				return fmt.Errorf("adding %v in mangle/%s: %w", args, chain, err)
+ 			}
+ 		}
++		return nil
+ 	}
+ 
+ 	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
+@@ -638,8 +583,8 @@ func (i *iptablesRunner) AddConnmarkSaveRule() error {
+ 			"--nfmask", fwmarkMask,
+ 			"--ctmask", fwmarkMask,
+ 		}
+-		if err := ipt.Insert("mangle", "PREROUTING", 1, args...); err != nil {
+-			return fmt.Errorf("adding %v in mangle/PREROUTING: %w", args, err)
++		if err := ensureRule(ipt, "PREROUTING", args); err != nil {
++			return err
+ 		}
+ 	}
+ 
+@@ -655,8 +600,8 @@ func (i *iptablesRunner) AddConnmarkSaveRule() error {
+ 			"--nfmask", fwmarkMask,
+ 			"--ctmask", fwmarkMask,
+ 		}
+-		if err := ipt.Insert("mangle", "OUTPUT", 1, args...); err != nil {
+-			return fmt.Errorf("adding %v in mangle/OUTPUT: %w", args, err)
++		if err := ensureRule(ipt, "OUTPUT", args); err != nil {
++			return err
+ 		}
+ 	}
+ 
+diff --git a/util/linuxfw/iptables_runner_test.go b/util/linuxfw/iptables_runner_test.go
+index f31080044..daf53159e 100644
+--- a/util/linuxfw/iptables_runner_test.go
++++ b/util/linuxfw/iptables_runner_test.go
+@@ -6,6 +6,7 @@
+ package linuxfw
+ 
+ import (
++	"errors"
+ 	"net/netip"
+ 	"strings"
+ 	"testing"
+@@ -59,6 +60,61 @@ func TestAddAndDeleteChains(t *testing.T) {
+ 
+ }
+ 
++type iptablesListFailure struct {
++	iptablesInterface
++	table, chain string
++	err          error
++}
++
++func (i iptablesListFailure) List(table, chain string) ([]string, error) {
++	if table == i.table && chain == i.chain {
++		return nil, i.err
++	}
++	return i.iptablesInterface.List(table, chain)
++}
++
++func TestHasTailscaleHooks(t *testing.T) {
++	iptr := newFakeIPTablesRunner()
++	if err := iptr.AddChains(); err != nil {
++		t.Fatal(err)
++	}
++	if err := iptr.AddHooks(); err != nil {
++		t.Fatal(err)
++	}
++	check := func(want bool, wantErr error) {
++		t.Helper()
++		got, err := iptr.HasTailscaleHooks()
++		if got != want || !errors.Is(err, wantErr) {
++			t.Fatalf("HasTailscaleHooks = (%t, %v), want (%t, %v)", got, err, want, wantErr)
++		}
++	}
++	check(true, nil)
++
++	if err := iptr.ipt6.Delete("nat", "POSTROUTING", "-j", "ts-postrouting"); err != nil {
++		t.Fatal(err)
++	}
++	// A conditional jump does not replace the unconditional Tailscale hook.
++	if err := iptr.ipt6.Append("nat", "POSTROUTING", "-o", "eth0", "-j", "ts-postrouting"); err != nil {
++		t.Fatal(err)
++	}
++	check(false, nil)
++
++	if err := iptr.ipt4.Delete("filter", "INPUT", "-j", "ts-input"); err != nil {
++		t.Fatal(err)
++	}
++	ip6 := iptr.ipt6
++	probeErr := errors.New("iptables: failed to initialize nat table")
++	iptr.ipt6 = iptablesListFailure{ip6, "nat", "POSTROUTING", probeErr}
++	check(false, probeErr)
++
++	iptr.ipt6 = ip6
++	iptr.v6NATAvailable = false
++	if err := iptr.ipt4.Insert("filter", "INPUT", 1, "-j", "ts-input"); err != nil {
++		t.Fatal(err)
++	}
++	check(true, nil)
++}
++
+ func TestAddAndDeleteHooks(t *testing.T) {
+ 	iptr := newFakeIPTablesRunner()
+ 	// don't need to test what happens if the chains don't exist, because
+@@ -409,7 +465,17 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
+ 			}
+ 		}
+ 
+-		// Test idempotency - calling AddConnmarkSaveRule again should not fail or duplicate
++		// A failed install or firewall reload can leave just some of the
++		// connmark rules. In particular, a restore rule may already exist
++		// while the save rule or another family's restore rule is missing.
++		if err := iptr.ipt6.Delete("mangle", "PREROUTING", preroutingArgs...); err != nil {
++			t.Fatal(err)
++		}
++		if err := iptr.ipt4.Delete("mangle", "OUTPUT", outputArgs...); err != nil {
++			t.Fatal(err)
++		}
++
++		// Test idempotency by restoring only the missing rules.
+ 		if err := iptr.AddConnmarkSaveRule(); err != nil {
+ 			t.Fatalf("AddConnmarkSaveRule (second call) failed: %v", err)
+ 		}
+@@ -429,6 +495,13 @@ func TestAddAndDelConnmarkSaveRule(t *testing.T) {
+ 			if connmarkCount != 1 {
+ 				t.Errorf("expected 1 PREROUTING connmark rule, got %d", connmarkCount)
+ 			}
++			outputRules, err := proto.List("mangle", "OUTPUT")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(outputRules) != 1 || !strings.Contains(outputRules[0], "CONNMARK --save-mark") {
++				t.Errorf("expected 1 OUTPUT connmark rule, got %q", outputRules)
++			}
+ 		}
+ 
+ 		// Delete connmark rules
+diff --git a/util/linuxfw/iptables_test.go b/util/linuxfw/iptables_test.go
+index 4ae965f8c..19802493a 100644
+--- a/util/linuxfw/iptables_test.go
++++ b/util/linuxfw/iptables_test.go
+@@ -12,8 +12,10 @@
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/coreos/go-iptables/iptables"
+ 	"tailscale.com/tstest"
+ 	"tailscale.com/types/logger"
++	"tailscale.com/version/distro"
+ )
+ 
+ // TestNewIPTablesRunnerIP6TablesInitFailure checks that a present but
+@@ -53,3 +55,62 @@ func TestNewIPTablesRunnerIP6TablesInitFailure(t *testing.T) {
+ 		t.Errorf("log missing ip6tables init failure line; got:\n%s", logs.String())
+ 	}
+ }
++
++func TestSynologyIPTablesWait(t *testing.T) {
++	dir := t.TempDir()
++	script := []byte("#!/bin/sh\n" +
++		"if [ \"$1\" = --version ]; then\n" +
++		"    printf 'iptables v%s (legacy)\\n' \"$MOCK_IPTABLES_VERSION\"\n" +
++		"else\n" +
++		"    printf '%s\\n' \"$*\" > \"$MOCK_IPTABLES_ARGS\"\n" +
++		"fi\n")
++	for _, name := range []string{"iptables", "ip6tables"} {
++		if err := os.WriteFile(filepath.Join(dir, name), script, 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Setenv("PATH", dir)
++	args := filepath.Join(dir, "args")
++	t.Setenv("MOCK_IPTABLES_ARGS", args)
++
++	for _, tt := range []struct {
++		name     string
++		distro   distro.Distro
++		proto    iptables.Protocol
++		version  string
++		wantWait string
++		probeErr bool
++	}{
++		{"IPv4 DSM", distro.Synology, iptables.ProtocolIPv4, "1.8.10", "--wait 5", false},
++		{"IPv6 DSM", distro.Synology, iptables.ProtocolIPv6, "1.6.0", "--wait 5", false},
++		{"non-DSM", distro.Debian, iptables.ProtocolIPv4, "1.8.10", "--wait", false},
++		{"DSM bare wait", distro.Synology, iptables.ProtocolIPv4, "1.4.20", "", true},
++		{"DSM IPv6 bare wait", distro.Synology, iptables.ProtocolIPv6, "1.5.0", "", true},
++		{"DSM nonblocking lock", distro.Synology, iptables.ProtocolIPv4, "1.4.19", "", false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			t.Setenv("MOCK_IPTABLES_VERSION", tt.version)
++			ipt, err := newIPTablesForDistro(tt.proto, tt.distro)
++			if err != nil {
++				t.Fatal(err)
++			}
++			probeErr := synologyIPTablesProbeError(ipt)
++			if (probeErr != nil) != tt.probeErr {
++				t.Fatalf("probe availability error = %v, want error %t", probeErr, tt.probeErr)
++			}
++			if tt.wantWait == "" {
++				return
++			}
++			if _, err := ipt.List("filter", "INPUT"); err != nil {
++				t.Fatal(err)
++			}
++			got, err := os.ReadFile(args)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if want := "-t filter -S INPUT " + tt.wantWait; strings.TrimSpace(string(got)) != want {
++				t.Errorf("iptables args = %q, want %q", got, want)
++			}
++		})
++	}
++}
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index c0fcf3657..72fb61326 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -7,6 +7,7 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -99,19 +100,20 @@ type linuxRouter struct {
+ 	cmd commandRunner
+ 	nfr linuxfw.NetfilterRunner
+ 
+-	mu                sync.Mutex
+-	addrs             map[netip.Prefix]bool
+-	lastScanAddrs     set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+-	routes            map[netip.Prefix]bool
+-	localRoutes       map[netip.Prefix]bool
+-	snatSubnetRoutes  bool
+-	statefulFiltering bool
+-	connmarkEnabled   bool // whether connmark rules are currently enabled
+-	netfilterMode     preftype.NetfilterMode
+-	netfilterKind     string
+-	cgnatMode         linuxfw.CGNATMode
+-	magicsockPortV4   uint16
+-	magicsockPortV6   uint16
++	mu                     sync.Mutex
++	addrs                  map[netip.Prefix]bool
++	lastScanAddrs          set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
++	routes                 map[netip.Prefix]bool
++	localRoutes            map[netip.Prefix]bool
++	snatSubnetRoutes       bool
++	statefulFiltering      bool
++	connmarkEnabled        bool // whether connmark rules are currently enabled
++	netfilterMode          preftype.NetfilterMode
++	netfilterRepairPending bool // a DSM repair started but may have left partial rules
++	netfilterKind          string
++	cgnatMode              linuxfw.CGNATMode
++	magicsockPortV4        uint16
++	magicsockPortV6        uint16
+ }
+ 
+ func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
+@@ -765,44 +767,84 @@ type tailscaleHooksChecker interface {
+ 	HasTailscaleHooks() (bool, error)
+ }
+ 
+-// synologyNetfilterNeedsRebuildLocked checks whether an external DSM firewall
+-// update removed the iptables hooks while the router still records netfilter as
+-// enabled.
+-//
+-// linuxRouter.mu must be held.
+-func (r *linuxRouter) synologyNetfilterNeedsRebuildLocked(
+-	mode preftype.NetfilterMode,
+-) bool {
+-	if getDistroFunc() != distro.Synology ||
+-		mode != netfilterOn {
+-		return false
+-	}
++// ReconcileSynologyNetfilter repairs firewall state that an external DSM
++// firewall update removed while the router was running with netfilter on.
++func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.reconcileSynologyNetfilterLocked(ctx)
++}
+ 
++func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
++	if r.closed.Load() || r.netfilterMode != netfilterOn || getDistroFunc() != distro.Synology {
++		return nil
++	}
++	// The Synology package selects iptables. Other firewall backends do not
++	// participate in this recovery path.
+ 	checker, ok := r.nfr.(tailscaleHooksChecker)
+ 	if !ok {
+-		// The Synology package explicitly selects the iptables backend.
+-		// Other runners do not participate in this recovery path.
+-		return false
++		return nil
++	}
++	if err := ctx.Err(); err != nil {
++		return err
+ 	}
+-
+ 	complete, err := checker.HasTailscaleHooks()
+ 	if err != nil {
+-		r.logf(
+-			"Synology netfilter hook check failed: %v; rebuilding Tailscale firewall state",
+-			err,
+-		)
+-		return true
++		return fmt.Errorf("checking Synology netfilter hooks: %w", err)
+ 	}
+-
+-	if complete {
+-		return false
++	if complete && !r.netfilterRepairPending {
++		return nil
++	}
++	if err := ctx.Err(); err != nil {
++		return err
+ 	}
+ 
+-	r.logf(
+-		"Synology firewall removed Tailscale netfilter hooks; rebuilding firewall state",
+-	)
++	// Finish an in-flight repair even if the calling worker disconnects.
++	// Keep retrying partial repairs even if the jumps were restored before
++	// one of the later setup steps failed.
++	r.netfilterRepairPending = true
++	if err := r.rebuildSynologyNetfilterLocked(); err != nil {
++		return fmt.Errorf("rebuilding Synology netfilter rules: %w", err)
++	}
++	complete, err = checker.HasTailscaleHooks()
++	if err != nil {
++		return fmt.Errorf("verifying repaired Synology netfilter hooks: %w", err)
++	}
++	if !complete {
++		return errors.New("Synology netfilter hooks still missing after repair")
++	}
++	r.netfilterRepairPending = false
++	r.logf("restored Tailscale netfilter rules after DSM firewall reload")
++	return nil
++}
+ 
+-	return true
++func (r *linuxRouter) rebuildSynologyNetfilterLocked() error {
++	if err := r.addNetfilterChainsLocked(netfilterOn); err != nil {
++		return err
++	}
++	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
++		return err
++	}
++	if r.cgnatMode != "" {
++		if err := r.nfr.AddExternalCGNATRules(r.cgnatMode, r.tunname); err != nil {
++			return fmt.Errorf("restoring CGNAT rules: %w", err)
++		}
++	}
++	if r.snatSubnetRoutes {
++		if err := r.addSNATRule(); err != nil {
++			return fmt.Errorf("restoring subnet SNAT: %w", err)
++		}
++	}
++	if r.statefulFiltering {
++		if err := r.addStatefulRuleLocked(); err != nil {
++			return fmt.Errorf("restoring stateful filtering: %w", err)
++		}
++	}
++	if err := r.nfr.AddConnmarkSaveRule(); err != nil {
++		return fmt.Errorf("restoring connmark rules: %w", err)
++	}
++	r.connmarkEnabled = true
++	return nil
+ }
+ 
+ // setNetfilterModeLocked switches the router to the given netfilter
+@@ -821,17 +863,10 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 	}
+ 
+ 	if r.netfilterMode == mode {
+-		if !r.synologyNetfilterNeedsRebuildLocked(mode) {
+-			return nil
++		if err := r.reconcileSynologyNetfilterLocked(context.Background()); err != nil {
++			r.logf("Synology netfilter reconciliation failed: %v", err)
+ 		}
+-
+-		// Re-enter the existing off-to-on reconstruction path. Reset the
+-		// cached optional-rule state so the remainder of Set re-adds SNAT,
+-		// stateful-filtering, and connmark state as required by cfg.
+-		r.netfilterMode = netfilterOff
+-		r.snatSubnetRoutes = false
+-		r.statefulFiltering = false
+-		r.connmarkEnabled = false
++		return nil
+ 	}
+ 
+ 	// Depending on the netfilter mode we switch from and to, we may
+@@ -875,22 +910,9 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 		switch r.netfilterMode {
+ 		case netfilterOff:
+ 			reprocess = true
+-			if err := r.nfr.AddChains(); err != nil {
+-				return err
+-			}
+-			if err := r.nfr.AddBase(r.tunname); err != nil {
++			if err := r.addNetfilterChainsLocked(mode); err != nil {
+ 				return err
+ 			}
+-			if r.magicsockPortV4 != 0 {
+-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
+-					return fmt.Errorf("could not add magicsock port rule v4: %w", err)
+-				}
+-			}
+-			if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
+-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
+-					return fmt.Errorf("could not add magicsock port rule v6: %w", err)
+-				}
+-			}
+ 			r.snatSubnetRoutes = false
+ 		case netfilterOn:
+ 			if err := r.nfr.DelHooks(r.logf); err != nil {
+@@ -907,30 +929,9 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 		switch r.netfilterMode {
+ 		case netfilterOff:
+ 			reprocess = true
+-			if err := r.nfr.AddChains(); err != nil {
+-				return err
+-			}
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
+-			// AddHooks adds the ts loopback rule.
+-			if err := r.nfr.AddHooks(); err != nil {
++			if err := r.addNetfilterChainsLocked(mode); err != nil {
+ 				return err
+ 			}
+-			// AddBase adds base ts rules
+-			if err := r.nfr.AddBase(r.tunname); err != nil {
+-				return err
+-			}
+-			if r.magicsockPortV4 != 0 {
+-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
+-					return fmt.Errorf("could not add magicsock port rule v4: %w", err)
+-				}
+-			}
+-			if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
+-				if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
+-					return fmt.Errorf("could not add magicsock port rule v6: %w", err)
+-				}
+-			}
+ 			r.snatSubnetRoutes = false
+ 		case netfilterNoDivert:
+ 			reprocess = true
+@@ -950,15 +951,14 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 	}
+ 
+ 	r.netfilterMode = mode
++	r.netfilterRepairPending = false
+ 
+ 	if !reprocess {
+ 		return nil
+ 	}
+ 
+-	for cidr := range r.addrs {
+-		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
+-			return fmt.Errorf("error adding loopback rule: %w", err)
+-		}
++	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
++		return err
+ 	}
+ 
+ 	// Re-add the CGNAT rules if we had any set.
+@@ -978,6 +978,47 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error
+ 	return nil
+ }
+ 
++// addNetfilterChainsLocked initializes the Tailscale chains, including base
++// and magicsock rules. In on mode, hooks must be installed before populating
++// ts-forward because older iptables-compat cannot insert jumps to chains that
++// already contain mark matches.
++func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) error {
++	if err := r.nfr.AddChains(); err != nil {
++		return err
++	}
++	if mode == netfilterOn {
++		if err := r.nfr.DelBase(); err != nil {
++			return err
++		}
++		if err := r.nfr.AddHooks(); err != nil {
++			return err
++		}
++	}
++	if err := r.nfr.AddBase(r.tunname); err != nil {
++		return err
++	}
++	if r.magicsockPortV4 != 0 {
++		if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV4, "udp4"); err != nil {
++			return fmt.Errorf("could not add magicsock port rule v4: %w", err)
++		}
++	}
++	if r.magicsockPortV6 != 0 && r.getV6FilteringAvailable() {
++		if err := r.nfr.AddMagicsockPortRule(r.magicsockPortV6, "udp6"); err != nil {
++			return fmt.Errorf("could not add magicsock port rule v6: %w", err)
++		}
++	}
++	return nil
++}
++
++func (r *linuxRouter) restoreNetfilterLoopbackLocked() error {
++	for cidr := range r.addrs {
++		if err := r.addLoopbackRule(cidr.Addr()); err != nil {
++			return fmt.Errorf("error adding loopback rule: %w", err)
++		}
++	}
++	return nil
++}
++
+ // getV6FilteringAvailable returns true if the router is able to setup the
+ // required tailscale filter rules for IPv6.
+ func (r *linuxRouter) getV6FilteringAvailable() bool {
+diff --git a/wgengine/router/osrouter/router_linux_test.go b/wgengine/router/osrouter/router_linux_test.go
+index f59056a3b..3b39177da 100644
+--- a/wgengine/router/osrouter/router_linux_test.go
++++ b/wgengine/router/osrouter/router_linux_test.go
+@@ -4,6 +4,7 @@
+ package osrouter
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"math/rand"
+@@ -28,6 +29,7 @@
+ 	"tailscale.com/tsconst"
+ 	"tailscale.com/tstest"
+ 	"tailscale.com/types/logger"
++	"tailscale.com/types/preftype"
+ 	"tailscale.com/util/eventbus"
+ 	"tailscale.com/util/eventbus/eventbustest"
+ 	"tailscale.com/util/linuxfw"
+@@ -622,6 +624,12 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 		t.Fatalf("initial router Set: %v", err)
+ 	}
+ 
++	if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
++		t.Fatal(err)
++	}
++	if err := linuxRouter.updateMagicsockPort(41642, "udp6"); err != nil {
++		t.Fatal(err)
++	}
+ 	nfr := fake.nfr.(*fakeIPTablesRunner)
+ 
+ 	// Simulate DSM replacing the filter and NAT tables after tailscaled
+@@ -643,6 +651,57 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 		t.Fatalf("self-healing router Set: %v", err)
+ 	}
+ 
++	// Losing only the IPv6 NAT jump must also be detected. Fail late in
++	// this repair, after all jumps were restored, to prove that the next
++	// pass retries applying the rules even though the hooks now look fine.
++	nfr.ipt6["nat/POSTROUTING"] = nil
++	nfr.ipt4["mangle/OUTPUT"] = nil
++	ruleErr := errors.New("mock connmark rule failure")
++	nfr.connmarkErr = ruleErr
++	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, ruleErr) {
++		t.Fatalf("repair error = %v, want %v", err, ruleErr)
++	}
++	if complete, err := nfr.HasTailscaleHooks(); err != nil || !complete {
++		t.Fatalf("partial repair should have restored the jumps, got (%t, %v)", complete, err)
++	}
++	if linuxRouter.netfilterMode != netfilterOn {
++		t.Fatalf("in-memory netfilter mode changed to %v", linuxRouter.netfilterMode)
++	}
++
++	// Any failed or cancelled probe must leave the rules untouched, even
++	// when the preceding repair is known to have left incomplete state.
++	nfr.connmarkErr = nil
++	addChainsBefore := nfr.addChainsCalls
++	probeErr := errors.New("mock hook probe failure")
++	nfr.hookProbeErr = probeErr
++	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); !errors.Is(err, probeErr) {
++		t.Fatalf("probe error = %v, want %v", err, probeErr)
++	}
++	nfr.hookProbeErr = nil
++	cancelled, cancel := context.WithCancel(t.Context())
++	cancel()
++	if err := linuxRouter.ReconcileSynologyNetfilter(cancelled); !errors.Is(err, context.Canceled) {
++		t.Fatalf("cancelled repair error = %v, want context.Canceled", err)
++	}
++	if nfr.addChainsCalls != addChainsBefore {
++		t.Fatal("failed or cancelled probe triggered firewall changes")
++	}
++
++	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
++		t.Fatalf("retrying partial reconstruction: %v", err)
++	}
++	if nfr.addChainsCalls != addChainsBefore+1 || linuxRouter.netfilterRepairPending {
++		t.Fatal("partial reconstruction was not retried and cleared")
++	}
++
++	// Once healthy, polling must be read-only.
++	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
++		t.Fatalf("checking healthy netfilter: %v", err)
++	}
++	if nfr.addChainsCalls != addChainsBefore+1 {
++		t.Fatal("healthy netfilter was rebuilt")
++	}
++
+ 	assertRule := func(
+ 		name string,
+ 		rules []string,
+@@ -700,6 +759,21 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 			rules: nfr.ipt4["filter/ts-input"],
+ 			want:  "-i lo -s 100.101.102.104 -j ACCEPT",
+ 		},
++		{
++			name:  "IPv4 magicsock port",
++			rules: nfr.ipt4["filter/ts-input"],
++			want:  buildMagicsockPortRule(41641),
++		},
++		{
++			name:  "IPv6 magicsock port",
++			rules: nfr.ipt6["filter/ts-input"],
++			want:  buildMagicsockPortRule(41642),
++		},
++		{
++			name:  "IPv4 CGNAT drop",
++			rules: nfr.ipt4["filter/ts-input"],
++			want:  "! -i tailscale0 -s 100.64.0.0/10 -j DROP",
++		},
+ 		{
+ 			name:  "IPv4 subnet marking",
+ 			rules: nfr.ipt4["filter/ts-forward"],
+@@ -722,6 +796,37 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 			check.want,
+ 		)
+ 	}
++	if len(nfr.ipt4["mangle/OUTPUT"]) != 1 {
++		t.Fatalf("expected exactly one restored connmark save rule, got %q", nfr.ipt4["mangle/OUTPUT"])
++	}
++}
++
++func TestReconcileSynologyNetfilterInactiveRouter(t *testing.T) {
++	tests := []struct {
++		name   string
++		distro distro.Distro
++		mode   preftype.NetfilterMode
++		closed bool
++	}{
++		{"off", distro.Synology, netfilterOff, false},
++		{"nodivert", distro.Synology, netfilterNoDivert, false},
++		{"non-Synology", distro.Debian, netfilterOn, false},
++		{"closed", distro.Synology, netfilterOn, true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return tt.distro })
++			nfr := &fakeIPTablesRunner{hookProbeErr: errors.New("unexpected probe")}
++			r := &linuxRouter{netfilterMode: tt.mode, nfr: nfr}
++			r.closed.Store(tt.closed)
++			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
++				t.Fatal(err)
++			}
++			if nfr.addChainsCalls != 0 || r.netfilterMode != tt.mode {
++				t.Fatal("inactive router state was changed")
++			}
++		})
++	}
+ }
+ 
+ type fakeIPTablesRunner struct {
+@@ -733,6 +838,9 @@ type fakeIPTablesRunner struct {
+ 	noV6 bool
+ 
+ 	addChainsErr          error // if non-nil, AddChains returns it instead of setting up chains
++	addChainsCalls        int
++	hookProbeErr          error
++	connmarkErr           error
+ 	addConnmarkSaveCalls  int
+ 	addExternalCGNATCalls int
+ }
+@@ -967,6 +1075,7 @@ func (n *fakeIPTablesRunner) DelHooks(logf logger.Logf) error {
+ }
+ 
+ func (n *fakeIPTablesRunner) AddChains() error {
++	n.addChainsCalls++
+ 	if n.addChainsErr != nil {
+ 		return n.addChainsErr
+ 	}
+@@ -1099,9 +1208,15 @@ func (n *fakeIPTablesRunner) DelMagicsockPortRule(port uint16, network string) e
+ 
+ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ 	n.addConnmarkSaveCalls++
++	if n.connmarkErr != nil {
++		return n.connmarkErr
++	}
+ 	// PREROUTING rule: restore mark from conntrack
+ 	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
++		if slices.Contains(ipt["mangle/PREROUTING"], prerouteRule) {
++			continue
++		}
+ 		if err := insertRule(n, ipt, "mangle/PREROUTING", prerouteRule); err != nil {
+ 			return err
+ 		}
+@@ -1110,6 +1225,9 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ 	// OUTPUT rule: save mark to conntrack for NEW connections
+ 	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
++		if slices.Contains(ipt["mangle/OUTPUT"], outputRule) {
++			continue
++		}
+ 		if err := insertRule(n, ipt, "mangle/OUTPUT", outputRule); err != nil {
+ 			return err
+ 		}
+@@ -1178,6 +1296,9 @@ func (n *fakeIPTablesRunner) HasIPV6NAT() bool    { return true }
+ func (n *fakeIPTablesRunner) HasIPV6Filter() bool { return true }
+ 
+ func (n *fakeIPTablesRunner) HasTailscaleHooks() (bool, error) {
++	if n.hookProbeErr != nil {
++		return false, n.hookProbeErr
++	}
+ 	checks := []iptRule{
+ 		{
+ 			chain: "filter/INPUT",

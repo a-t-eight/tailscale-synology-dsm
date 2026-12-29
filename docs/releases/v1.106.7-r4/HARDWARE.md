@@ -1,32 +1,27 @@
 # v1.106.7-r4 attended DSM qualification
 
-**Blocked before build.** These are checks for a future attended session.
-There are no r4 package checksums or approval to install, start or restart
-anything. Preserve the stopped r3 deployment and the separate companion.
+**Pending hosted verification and integration.** The [local build record](README.md#5i-local-build-evidence)
+pins both SPKs. No installation, startup or restart is authorized. Preserve
+the stopped r3 deployment and the separate companion.
 
 ## Release prerequisites
 
-Check the [corrective source record](README.md) against the
-[original findings](MITIGATIONS.md). Resolve any open review issues before
-seeking separate packaging approval.
-
 - Verify the [r4 input](../../../release/candidates/v1.106.7-r4.yaml), the
-  signed source tip, every sign-off, and the complete ordered patch replay.
-  Keep the accepted manifest and earlier release records unchanged.
-- With separate authorization, complete the [version update procedure](../../runbooks/tailscale-synology-version-update.md).
-  Run the full test inventory including the tests that construct package
-  fixtures. Use two independent builds of the same signed source. Require
-  identical bytes within each role and inspect the outer and inner payload,
-  version stamps, lifecycle scripts, owners, modes and package privileges.
-  Seal the result and checksums before [hosted verification](../../runbooks/source-release-integration.md).
+  [candidate result](../../../tests/releases/v1.106.7-r4/release-identity.yaml),
+  signed tip, every sign-off, complete patch replay, build receipts and
+  [evidence checksums](../../../tests/releases/v1.106.7-r4/SHA256SUMS).
+  Reconcile the [original findings](MITIGATIONS.md) with the corrective record.
+- Obtain separate approval for [hosted verification](../../runbooks/source-release-integration.md).
   A protected branch creation exception, if required, needs a fresh decision
   for the exact ref. Record any bypass and verify restoration before review.
-- Require source integration approval and the exact accepted-for-testing
-  head. Only the reviewed x86_64 DSM 7 sideload
-  `tailscale-x86_64-1.106.7-700106166-dsm7.spk` is eligible for the trial.
-  The Package Center reference has build `720106166`. A generic DSM 7.2
-  sideload shares its filename and number but has different privileges.
-  Confirm role and SHA-256 independently on each transfer.
+- Require source integration approval and the exact accepted-for-testing head
+  `ee4d1f74e323ba099e5d53a311b99faa0d4acdb9`. Only the x86_64 DSM 7 sideload
+  `tailscale-x86_64-1.106.7-700106166-dsm7.spk` is eligible for this trial.
+  Verify SHA-256
+  `880b7e02325c97b255e7c54bb242e5f888bc37268eab5465fae2b59109229d9f`
+  on each transfer. The Package Center reference has build `720106166`.
+  A generic DSM 7.2 sideload shares its filename and number but has different
+  privileges. Keep both outside the trial.
 
 ## Before changing DSM
 

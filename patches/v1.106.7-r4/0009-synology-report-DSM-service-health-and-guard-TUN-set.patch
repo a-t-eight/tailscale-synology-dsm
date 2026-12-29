@@ -1,0 +1,839 @@
+From c1f64a810e212f7895caf80e724da8e5c61ee04c Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 00:32:14 +1100
+Subject: [PATCH 09/20] synology: report DSM service health and guard TUN setup
+
+Use DSM status codes for bootstrap-pending and partial runtime states. Recover a missing reconciler on repeated start without tearing down the live daemon. Validate TUN node identity and directory paths before creating the device, and leave existing entries alone.
+
+Updates #16
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology/files/scripts/start-stop-status  | 226 ++++++++++--------
+ .../tests/start-stop-definitions-test.sh      | 140 ++++++++++-
+ .../dist/synology/tests/tun-device-test.sh    | 221 ++++++++++-------
+ 3 files changed, 395 insertions(+), 192 deletions(-)
+
+diff --git a/release/dist/synology/files/scripts/start-stop-status b/release/dist/synology/files/scripts/start-stop-status
+index 6ed98492d..285444b89 100755
+--- a/release/dist/synology/files/scripts/start-stop-status
++++ b/release/dist/synology/files/scripts/start-stop-status
+@@ -58,6 +58,7 @@ TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
+ RECONCILER_SCRIPT="${PKG_ROOT}/scripts/tailscale-netfilter-reconciler"
+ RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-/run/tailscale-synology}"
+ RECONCILER_PID_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.pid"
++# Used only for safe cleanup of state left by older releases.
+ RECONCILER_PENDING_FILE="${RECONCILER_RUNTIME_DIR}/repair.pending"
+ 
+ RECONCILER_START_ATTEMPTS="${TAILSCALE_SYNOLOGY_RECONCILER_START_ATTEMPTS:-10}"
+@@ -838,7 +839,28 @@ check_netfilter_prerequisites() {
+ }
+ 
+ tun_device_is_ready() {
+-    [ -c "${TUN_DEVICE}" ]
++    [ ! -L "${TUN_DEVICE}" ] &&
++        [ -c "${TUN_DEVICE}" ] &&
++        [ "$(stat -c %t:%T -- "${TUN_DEVICE}")" = "a:c8" ]
++}
++
++
++tun_directory_path_is_safe() {
++    local directory="$1"
++
++    while [ -n "${directory}" ]; do
++        [ ! -L "${directory}" ] || return 1
++        if [ -e "${directory}" ] && [ ! -d "${directory}" ]; then
++            return 1
++        fi
++
++        case "${directory}" in
++        */*) directory="${directory%/*}" ;;
++        *) break ;;
++        esac
++    done
++
++    return 0
+ }
+ 
+ 
+@@ -873,7 +895,9 @@ try_load_tun_driver() {
+ 
+ ensure_tun_created() {
+     local attempt=1
+-    local tun_directory="${TUN_DEVICE%/*}"
++    local tun_directory
++
++    tun_directory="$(dirname -- "${TUN_DEVICE}")" || return 1
+ 
+     case "${TUN_WAIT_ATTEMPTS}" in
+     ''|*[!0-9]*|0)
+@@ -892,62 +916,52 @@ ensure_tun_created() {
+     esac
+ 
+     while [ "${attempt}" -le "${TUN_WAIT_ATTEMPTS}" ]; do
+-        if tun_device_is_ready; then
+-            if ! chmod 0666 "${TUN_DEVICE}"; then
+-                log_message ERROR \
+-                    "cannot set permissions on ${TUN_DEVICE}"
+-                return 1
+-            fi
++        if ! tun_directory_path_is_safe "${tun_directory}"; then
++            log_message ERROR \
++                "unsafe TUN device directory path ${tun_directory}"
++            return 1
++        fi
+ 
++        if tun_device_is_ready; then
+             return 0
+         fi
+ 
++        if [ -e "${TUN_DEVICE}" ] || [ -L "${TUN_DEVICE}" ]; then
++            log_message ERROR \
++                "unexpected TUN device path ${TUN_DEVICE}; expected a 10:200 character device"
++            return 1
++        fi
++
+         if ! tun_driver_available; then
+             try_load_tun_driver ||
+                 true
+         fi
+ 
+         if tun_driver_available; then
+-            if ! mkdir -p -- "${tun_directory}"; then
++            if ! (
++                umask 022
++                mkdir -p -- "${tun_directory}"
++            ); then
+                 log_message ERROR \
+                     "cannot create TUN device directory ${tun_directory}"
+                 return 1
+             fi
+ 
+-            if ! chmod 0755 "${tun_directory}"; then
++            if ! tun_directory_path_is_safe "${tun_directory}"; then
+                 log_message ERROR \
+-                    "cannot set permissions on ${tun_directory}"
++                    "unsafe TUN device directory path ${tun_directory}"
+                 return 1
+             fi
+ 
+-            if [ -e "${TUN_DEVICE}" ] ||
+-                [ -L "${TUN_DEVICE}" ]
+-            then
+-                if ! rm -f -- "${TUN_DEVICE}"; then
+-                    log_message ERROR \
+-                        "cannot replace invalid TUN device path ${TUN_DEVICE}"
+-                    return 1
+-                fi
+-            fi
+-
+-            mknod \
+-                "${TUN_DEVICE}" \
+-                c \
+-                10 \
+-                200 \
+-                >/dev/null 2>&1 ||
+-                true
++            # Create with mode 0666 directly. Leave any existing node alone.
++            (
++                umask 000
++                mknod "${TUN_DEVICE}" c 10 200
++            ) >/dev/null 2>&1 || true
+ 
+             if tun_device_is_ready; then
+-                if ! chmod 0666 "${TUN_DEVICE}"; then
+-                    log_message ERROR \
+-                        "cannot set permissions on ${TUN_DEVICE}"
+-                    return 1
+-                fi
+-
+                 log_message INFO \
+-                    "created kernel TUN device ${TUN_DEVICE}"
+-
++                    "kernel TUN device is ready at ${TUN_DEVICE}"
+                 return 0
+             fi
+         fi
+@@ -1054,9 +1068,8 @@ wait_for_localapi() {
+ reconciler_pid() {
+     local pid=""
+ 
+-    if ! reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}"; then
+-        return 1
+-    fi
++    reconciler_runtime_dir_is_secure || return 1
++    reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
+ 
+     IFS= read -r pid <"${RECONCILER_PID_FILE}" ||
+         pid=""
+@@ -1122,14 +1135,7 @@ ensure_reconciler_runtime_dir() {
+         chown root:root "${RECONCILER_RUNTIME_DIR}" || return 1
+     fi
+ 
+-    reconciler_runtime_dir_is_secure || return 1
+-
+-    if [ -e "${RECONCILER_PENDING_FILE}" ] ||
+-        [ -L "${RECONCILER_PENDING_FILE}" ]; then
+-        reconciler_runtime_file_is_secure "${RECONCILER_PENDING_FILE}" || return 1
+-    fi
+-
+-    return 0
++    reconciler_runtime_dir_is_secure
+ }
+ 
+ 
+@@ -1141,6 +1147,7 @@ cleanup_stale_reconciler_pid() {
+         return 0
+     fi
+ 
++    reconciler_runtime_dir_is_secure || return 1
+     reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
+     reconciler_pid >/dev/null 2>&1 && return 0
+     rm -f -- "${RECONCILER_PID_FILE}"
+@@ -1252,7 +1259,6 @@ start_reconciler() {
+     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TAILSCALE_BIN}" \
+     TAILSCALE_RECONCILER_SOCKET_FILE="${SOCKET_FILE}" \
+     TAILSCALE_RECONCILER_PID_FILE="${RECONCILER_PID_FILE}" \
+-    TAILSCALE_RECONCILER_PENDING_FILE="${RECONCILER_PENDING_FILE}" \
+         "${RECONCILER_SCRIPT}" &
+ 
+     pid=$!
+@@ -1332,12 +1338,16 @@ stop_reconciler() {
+ 
+ 
+ service_status() {
+-    if daemon_status; then
+-        echo "${SERVICE_NAME} is running"
++    local uid
+ 
+-        if [ "$(id -u 2>/dev/null)" != "0" ]; then
++    uid="$(id -u 2>/dev/null)"
++
++    if daemon_pid >/dev/null 2>&1; then
++        echo "${SERVICE_NAME} daemon is running"
++
++        if [ "${uid}" != "0" ]; then
+             echo "netfilter reconciler status requires root"
+-            return 0
++            return 4
+         fi
+ 
+         if reconciler_status; then
+@@ -1345,14 +1355,25 @@ service_status() {
+             return 0
+         fi
+ 
+-        echo "netfilter reconciler is not running"
+-        return 1
++        echo "netfilter reconciler health could not be confirmed"
++        return 4
++    fi
++
++    if [ "${uid}" = "0" ] && reconciler_status; then
++        echo "${SERVICE_NAME} daemon is not running"
++        echo "netfilter reconciler is still running"
++        return 4
+     fi
+ 
+     if ! bootstrap_is_current; then
+         echo "${SERVICE_NAME} requires administrator bootstrap"
+         echo "Run: ${BOOTSTRAP_COMMAND}"
+-        return 0
++        return 3
++    fi
++
++    if [ "${uid}" != "0" ]; then
++        echo "${SERVICE_NAME} runtime status requires root"
++        return 4
+     fi
+ 
+     echo "${SERVICE_NAME} is not running"
+@@ -1360,61 +1381,76 @@ service_status() {
+ }
+ 
+ 
+-case $1 in
+-start)
+-    if daemon_status; then
+-        exit 0
+-    else
+-        if ! bootstrap_is_current; then
+-            log_bootstrap_required
+-            exit 0
+-        fi
+-
++start_service() {
++    if daemon_pid >/dev/null 2>&1; then
+         if [ "$(id -u 2>/dev/null)" != "0" ]; then
+             log_message ERROR \
+-                "bootstrap state is current, but DSM did not start the package as root"
+-            exit 1
++                "netfilter reconciler status requires root"
++            return 1
+         fi
+ 
+-        if ! ensure_reconciler_runtime_dir; then
+-            log_message ERROR \
+-                "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
+-            exit 1
++        if reconciler_status; then
++            return 0
+         fi
+ 
+-        if ! ensure_tun_created; then
+-            exit 1
++        if ! bootstrap_is_current; then
++            log_bootstrap_required
++            return 1
+         fi
+ 
+-        if ! apply_routing_sysctls; then
+-            exit 1
+-        fi
++        wait_for_localapi || return 1
++        start_reconciler
++        return $?
++    fi
+ 
+-        if ! check_netfilter_prerequisites; then
+-            exit 1
+-        fi
++    if ! bootstrap_is_current; then
++        log_bootstrap_required
++        return 0
++    fi
++
++    if [ "$(id -u 2>/dev/null)" != "0" ]; then
++        log_message ERROR \
++            "bootstrap state is current, but DSM did not start the package as root"
++        return 1
++    fi
+ 
+-        start_daemon
++    if ! ensure_reconciler_runtime_dir; then
++        log_message ERROR \
++            "cannot create or validate ${RECONCILER_RUNTIME_DIR}"
++        return 1
++    fi
+ 
+-        if ! wait_for_status 0; then
+-            log_message ERROR \
+-                "tailscaled did not remain running after startup"
+-            stop_daemon
+-            exit 1
+-        fi
++    ensure_tun_created || return 1
++    apply_routing_sysctls || return 1
++    check_netfilter_prerequisites || return 1
+ 
+-        if ! wait_for_localapi; then
+-            stop_daemon
+-            exit 1
+-        fi
++    start_daemon
+ 
+-        if ! start_reconciler; then
+-            stop_daemon
+-            exit 1
+-        fi
++    if ! wait_for_status 0; then
++        log_message ERROR \
++            "tailscaled did not remain running after startup"
++        stop_daemon
++        return 1
++    fi
+ 
+-        exit 0
++    if ! wait_for_localapi; then
++        stop_daemon
++        return 1
+     fi
++
++    if ! start_reconciler; then
++        stop_daemon
++        return 1
++    fi
++
++    return 0
++}
++
++
++case $1 in
++start)
++    start_service
++    exit $?
+     ;;
+ stop)
+     STOP_STATUS=0
+diff --git a/release/dist/synology/tests/start-stop-definitions-test.sh b/release/dist/synology/tests/start-stop-definitions-test.sh
+index d80f1e708..1ab4e2ddd 100755
+--- a/release/dist/synology/tests/start-stop-definitions-test.sh
++++ b/release/dist/synology/tests/start-stop-definitions-test.sh
+@@ -219,6 +219,10 @@ env \
+             command id "$@"
+         }
+ 
++        chown() {
++            [ "$*" = "root:root $RECONCILER_PID_FILE" ]
++        }
++
+         if start_reconciler 2>/dev/null; then
+             printf "ERROR: short-lived reconciler passed startup stability check\n" >&2
+             exit 45
+@@ -303,7 +307,7 @@ env \
+             command id "$@"
+         }
+ 
+-        daemon_status() {
++        daemon_pid() {
+             return 1
+         }
+ 
+@@ -314,15 +318,15 @@ env \
+         service_status >/dev/null 2>&1
+         bootstrap_pending_status=$?
+ 
+-        if [ "${bootstrap_pending_status}" -ne 0 ]; then
+-            printf "ERROR: bootstrap-pending service status returned %s, expected 0\n" \
++        if [ "${bootstrap_pending_status}" -ne 3 ]; then
++            printf "ERROR: bootstrap-pending service status returned %s, expected 3\n" \
+                 "${bootstrap_pending_status}" >&2
+             exit 46
+         fi
+ 
+         printf "bootstrap-pending-status-check-pass\n"
+ 
+-        daemon_status() {
++        daemon_pid() {
+             return 0
+         }
+ 
+@@ -333,8 +337,8 @@ env \
+         service_status >/dev/null 2>&1
+         privileged_status=$?
+ 
+-        if [ "${privileged_status}" -ne 0 ]; then
+-            printf "ERROR: non-root service status returned %s, expected 0\n" \
++        if [ "${privileged_status}" -ne 4 ]; then
++            printf "ERROR: non-root service status returned %s, expected 4\n" \
+                 "${privileged_status}" >&2
+             exit 47
+         fi
+@@ -400,6 +404,11 @@ env \
+         chmod 0700 "$RECONCILER_RUNTIME_DIR"
+         ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_PENDING_FILE"
+ 
++        if ! ensure_reconciler_runtime_dir; then
++            printf "ERROR: obsolete pending marker blocked startup\n" >&2
++            exit 63
++        fi
++
+         if cleanup_reconciler_runtime_dir; then
+             printf "ERROR: root lifecycle accepted a pending-marker symlink\n" >&2
+             exit 56
+@@ -418,13 +427,127 @@ env \
+         service_status >/dev/null 2>&1
+         degraded_status=$?
+ 
+-        if [ "${degraded_status}" -ne 1 ]; then
+-            printf "ERROR: root degraded service status returned %s, expected 1\n" \
++        if [ "${degraded_status}" -ne 4 ]; then
++            printf "ERROR: root degraded service status returned %s, expected 4\n" \
+                 "${degraded_status}" >&2
+             exit 49
+         fi
+ 
+         printf "degraded-status-check-pass\n"
++
++        daemon_running=0
++        reconciler_running=0
++        bootstrap_current=0
++        localapi_ready=1
++        reconciler_start_result=0
++        actions=""
++
++        daemon_pid() {
++            [ "$daemon_running" -eq 1 ]
++        }
++
++        reconciler_status() {
++            [ "$reconciler_running" -eq 1 ]
++        }
++
++        bootstrap_is_current() {
++            [ "$bootstrap_current" -eq 1 ]
++        }
++
++        ensure_reconciler_runtime_dir() {
++            return 0
++        }
++
++        ensure_tun_created() {
++            actions+=" tun"
++        }
++
++        apply_routing_sysctls() {
++            return 0
++        }
++
++        check_netfilter_prerequisites() {
++            return 0
++        }
++
++        start_daemon() {
++            actions+=" start-daemon"
++        }
++
++        wait_for_status() {
++            return 0
++        }
++
++        wait_for_localapi() {
++            actions+=" localapi"
++            [ "$localapi_ready" -eq 1 ]
++        }
++
++        start_reconciler() {
++            actions+=" start-reconciler"
++            [ "$reconciler_start_result" -eq 0 ] || return "$reconciler_start_result"
++            reconciler_running=1
++        }
++
++        stop_daemon() {
++            actions+=" stop-daemon"
++        }
++
++        check_service_status() {
++            local actual=0
++            service_status >"$2" 2>&1 || actual=$?
++            if [ "$actual" -ne "$1" ]; then
++                printf "ERROR: service status returned %s, expected %s\n" "$actual" "$1" >&2
++                cat "$2" >&2
++                exit 64
++            fi
++        }
++
++        check_start() {
++            local actual=0
++            actions=""
++            start_service >"$3" 2>&1 || actual=$?
++            if [ "$actual" -ne "$1" ] || [ "$actions" != "$2" ]; then
++                printf "ERROR: start returned %s and ran [%s], expected %s and [%s]\n" \
++                    "$actual" "$actions" "$1" "$2" >&2
++                cat "$3" >&2
++                exit 65
++            fi
++        }
++
++        check_start 0 "" "$2/start-result"
++        grep -q "requires administrator bootstrap" "$2/start-result" || exit 66
++        bootstrap_current=1
++        check_service_status 3 "$2/status-result"
++
++        reconciler_running=1
++        check_service_status 4 "$2/status-result"
++        daemon_running=1
++        check_service_status 0 "$2/status-result"
++        check_start 0 "" "$2/start-result"
++
++        reconciler_running=0
++        check_start 0 " localapi start-reconciler" "$2/start-result"
++        check_service_status 0 "$2/status-result"
++
++        reconciler_running=0
++        reconciler_start_result=1
++        check_start 1 " localapi start-reconciler" "$2/start-result"
++        check_service_status 4 "$2/status-result"
++
++        localapi_ready=0
++        check_start 1 " localapi" "$2/start-result"
++        localapi_ready=1
++
++        bootstrap_current=0
++        check_start 1 "" "$2/start-result"
++        grep -q "requires administrator bootstrap" "$2/start-result" || exit 67
++        bootstrap_current=1
++
++        daemon_running=0
++        check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
++
++        printf "repeat-start-checks-pass\n"
+     ' bash "${DEFINITIONS}" \
+     "${TEST_ROOT}" \
+     >"${STDOUT_FILE}" \
+@@ -472,6 +595,7 @@ printf '%s\n' \
+     privileged-status-check-pass \
+     runtime-contract-check-pass \
+     degraded-status-check-pass \
++    repeat-start-checks-pass \
+     >"${EXPECTED}"
+ 
+ if ! cmp -s \
+diff --git a/release/dist/synology/tests/tun-device-test.sh b/release/dist/synology/tests/tun-device-test.sh
+index 19160e171..c241cc658 100755
+--- a/release/dist/synology/tests/tun-device-test.sh
++++ b/release/dist/synology/tests/tun-device-test.sh
+@@ -60,131 +60,174 @@ fail() {
+ reset_case() {
+     CASE_ROOT="${TEST_ROOT}/$1"
+ 
+-    rm -rf -- "${CASE_ROOT}"
+-
+-    mkdir -p \
+-        "${CASE_ROOT}/dev" \
+-        "${CASE_ROOT}/pkgvar"
++    mkdir -p -- "${CASE_ROOT}/dev"
+ 
+     TUN_DEVICE="${CASE_ROOT}/dev/net/tun"
+     TUN_PROC_MISC="${CASE_ROOT}/proc-misc"
+     TUN_WAIT_ATTEMPTS=2
+     TUN_WAIT_SECONDS=0
++    TUN_DEVICE_NUMBERS=a:c8
+ 
++    printf '200 tun\n' >"${TUN_PROC_MISC}"
+     : >"${CASE_ROOT}/mknod.log"
+-    : >"${CASE_ROOT}/output.log"
++    : >"${CASE_ROOT}/chmod.log"
+ }
+ 
+-
+-printf 'TEST: existing TUN device is accepted ... '
+-
+-reset_case existing
+-
+-tun_device_is_ready() {
+-    return 0
++# Keep real file-type and symlink checks except for the simulated character
++# device. No test needs to open or create a kernel device.
++function [ {
++    if [[ "$1" == -c && "$2" == "${TUN_DEVICE}" ]]; then
++        [[ -n "${TUN_DEVICE_NUMBERS}" && -f "${TUN_DEVICE}" ]]
++    else
++        builtin [ "$@"
++    fi
+ }
+ 
+-tun_driver_available() {
+-    return 0
++stat() {
++    if [[ "$*" == "-c %t:%T -- ${TUN_DEVICE}" ]]; then
++        printf '%s\n' "${TUN_DEVICE_NUMBERS}"
++    else
++        command stat "$@"
++    fi
+ }
+ 
+ mknod() {
+     printf '%s\n' "$*" >>"${CASE_ROOT}/mknod.log"
+-    return 1
++    umask >"${CASE_ROOT}/mknod.umask"
++    [[ ! -e "${TUN_DEVICE}" && ! -L "${TUN_DEVICE}" ]] || return 1
++    touch -- "${TUN_DEVICE}"
+ }
+ 
+ chmod() {
+-    return 0
++    printf '%s\n' "$*" >>"${CASE_ROOT}/chmod.log"
++    return 1
+ }
+ 
+-ensure_tun_created \
+-    >"${CASE_ROOT}/output.log" \
+-    2>&1 ||
+-    fail "existing TUN device was rejected"
+-
+-[ ! -s "${CASE_ROOT}/mknod.log" ] ||
+-    fail "existing TUN device unexpectedly triggered mknod"
++try_load_tun_driver() {
++    return 1
++}
+ 
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
++run_tun_attempt() {
++    (
++        umask 077
++        ensure_tun_created
++    ) >"${CASE_ROOT}/output.log" 2>&1
++}
+ 
++expect_no_node_changes() {
++    [ ! -s "${CASE_ROOT}/mknod.log" ] || fail "existing path triggered mknod"
++    [ ! -s "${CASE_ROOT}/chmod.log" ] || fail "existing path triggered chmod"
++}
+ 
+-printf 'TEST: missing TUN node is created with major 10 minor 200 ... '
++expect_rejection() {
++    if run_tun_attempt; then
++        fail "unsafe path was accepted: ${TUN_DEVICE}"
++    fi
+ 
+-reset_case create
++    grep -Fq -- "$1" "${CASE_ROOT}/output.log" ||
++        fail "expected diagnostic not reported: $1"
+ 
+-tun_device_is_ready() {
+-    [ -e "${CASE_ROOT}/ready" ]
++    expect_no_node_changes
+ }
+ 
+-tun_driver_available() {
+-    return 0
++pass_case() {
++    printf 'PASS\n'
++    PASS_COUNT=$((PASS_COUNT + 1))
+ }
+ 
+-mknod() {
+-    printf '%s\n' "$*" >>"${CASE_ROOT}/mknod.log"
+-    touch "${CASE_ROOT}/ready"
+-    return 0
+-}
++printf 'TEST: existing TUN device is accepted and left alone ... '
++reset_case existing
++mkdir -m 0700 -- "${TUN_DEVICE%/*}"
++printf 'existing device\n' >"${TUN_DEVICE}"
+ 
+-chmod() {
+-    return 0
+-}
++run_tun_attempt || fail "existing TUN device was rejected"
++expect_no_node_changes
++grep -Fxq 'existing device' "${TUN_DEVICE}" || fail "existing TUN device changed"
++pass_case
++
++printf 'TEST: missing TUN node is created with major 10 minor 200 ... '
++reset_case create
+ 
+-ensure_tun_created \
+-    >"${CASE_ROOT}/output.log" \
+-    2>&1 ||
+-    fail "missing TUN device was not created"
++run_tun_attempt || fail "missing TUN device was not created"
+ 
+-grep -Fq -- \
+-    "${TUN_DEVICE} c 10 200" \
+-    "${CASE_ROOT}/mknod.log" ||
++grep -Fxq -- "${TUN_DEVICE} c 10 200" "${CASE_ROOT}/mknod.log" ||
+     fail "mknod did not receive character-device major/minor 10:200"
+-
+-grep -Fq -- \
+-    "created kernel TUN device ${TUN_DEVICE}" \
+-    "${CASE_ROOT}/output.log" ||
++grep -Fxq '0000' "${CASE_ROOT}/mknod.umask" ||
++    fail "mknod did not create the node with mode 0666"
++[ "$(stat -c %a -- "${TUN_DEVICE%/*}")" = 755 ] ||
++    fail "new device directory is not mode 0755"
++[ ! -s "${CASE_ROOT}/chmod.log" ] || fail "node creation triggered chmod"
++grep -Fq -- "kernel TUN device is ready at ${TUN_DEVICE}" "${CASE_ROOT}/output.log" ||
+     fail "successful TUN creation was not logged"
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
++pass_case
++
++printf 'TEST: existing TUN directory mode is preserved during creation ... '
++reset_case existing-directory
++mkdir -m 0700 -- "${TUN_DEVICE%/*}"
++
++run_tun_attempt || fail "TUN device was not created in existing directory"
++[ "$(stat -c %a -- "${TUN_DEVICE%/*}")" = 700 ] ||
++    fail "existing directory permissions changed"
++[ ! -s "${CASE_ROOT}/chmod.log" ] || fail "directory triggered chmod"
++pass_case
++
++printf 'TEST: regular files and wrong character devices are refused ... '
++for entry in regular wrong-device; do
++    reset_case "${entry}"
++    if [ "${entry}" = regular ]; then
++        TUN_DEVICE_NUMBERS=""
++    else
++        TUN_DEVICE_NUMBERS=1:3
++    fi
++    mkdir -- "${TUN_DEVICE%/*}"
++    printf 'original path\n' >"${TUN_DEVICE}"
++
++    expect_rejection "unexpected TUN device path"
++    grep -Fxq 'original path' "${TUN_DEVICE}" || fail "existing path changed"
++done
++pass_case
++
++printf 'TEST: symlinks are refused even when the target looks valid ... '
++for entry in valid-target missing-target; do
++    reset_case "${entry}"
++    mkdir -- "${TUN_DEVICE%/*}"
++    target="${CASE_ROOT}/target"
++    if [ "${entry}" = valid-target ]; then
++        printf 'original target\n' >"${target}"
++    fi
++    ln -s -- "${target}" "${TUN_DEVICE}"
++
++    expect_rejection "unexpected TUN device path"
++    [ "$(readlink -- "${TUN_DEVICE}")" = "${target}" ] || fail "existing symlink changed"
++    if [ "${entry}" = valid-target ]; then
++        grep -Fxq 'original target' "${target}" || fail "symlink target changed"
++    fi
++done
++pass_case
++
++printf 'TEST: symlink parents are refused before directory creation ... '
++for entry in symlink-parent symlink-ancestor; do
++    reset_case "${entry}"
++    target="${CASE_ROOT}/target"
++    mkdir -m 0700 -- "${target}"
++    if [ "${entry}" = symlink-parent ]; then
++        ln -s -- "${target}" "${TUN_DEVICE%/*}"
++    else
++        ln -s -- "${target}" "${CASE_ROOT}/dev/linked"
++        TUN_DEVICE="${CASE_ROOT}/dev/linked/net/tun"
++    fi
++
++    expect_rejection "unsafe TUN device directory path"
++    [ "$(stat -c %a -- "${target}")" = 700 ] || fail "symlink target mode changed"
++    [ -z "$(ls -A -- "${target}")" ] || fail "symlink target contents changed"
++done
++pass_case
+ 
+ printf 'TEST: unavailable TUN driver fails clearly ... '
+-
+ reset_case unavailable
++printf '42 other\n' >"${TUN_PROC_MISC}"
+ 
+-tun_device_is_ready() {
+-    return 1
+-}
+-
+-tun_driver_available() {
+-    return 1
+-}
+-
+-try_load_tun_driver() {
+-    return 1
+-}
+-
+-chmod() {
+-    return 0
+-}
+-
+-if ensure_tun_created \
+-    >"${CASE_ROOT}/output.log" \
+-    2>&1
+-then
+-    fail "unavailable TUN driver unexpectedly passed"
+-fi
+-
+-grep -Fq -- \
+-    'kernel TUN driver is unavailable' \
+-    "${CASE_ROOT}/output.log" ||
+-    fail "missing-driver error was not reported"
+-
+-printf 'PASS\n'
+-PASS_COUNT=$((PASS_COUNT + 1))
+-
++expect_rejection "kernel TUN driver is unavailable"
++pass_case
+ 
+-printf '\nResults: %d passed, 0 failed\n' \
+-    "${PASS_COUNT}"
++printf '\nResults: %d passed, 0 failed\n' "${PASS_COUNT}"

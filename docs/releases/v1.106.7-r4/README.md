@@ -1,9 +1,10 @@
 # Tailscale Synology DSM v1.106.7-r4
 
-**Unaccepted local source.** Product and SPK builds, hosted checks,
-integration and DSM runtime qualification remain pending. The
-[candidate input](../../../release/candidates/v1.106.7-r4.yaml) plans
-the revision. A build identity and release authorization do not yet exist.
+**Unaccepted local candidate.** Two builds of the signed source produced
+identical bytes for each role. Hosted verification, integration, DSM testing
+and publication remain pending. The [candidate input](../../../release/candidates/v1.106.7-r4.yaml)
+and [result](../../../tests/releases/v1.106.7-r4/release-identity.yaml)
+leave the accepted release unchanged.
 
 | Field | Verified source |
 | --- | --- |
@@ -15,8 +16,8 @@ the revision. A build identity and release authorization do not yet exist.
 | Local work branch | `work/v1.106.7-r4-synology` |
 | Signed tip | `ee4d1f74e323ba099e5d53a311b99faa0d4acdb9` |
 | Tip tree | `117a86258bc1cebfbb0fe21c313be6b785479154` |
-| Planned DSM 7 sideload | `1.106.7-700106166` |
-| Planned Package Center reference | `1.106.7-720106166` |
+| DSM 7 sideload | `1.106.7-700106166` |
+| Package Center reference | `1.106.7-720106166` |
 | Separate Geminilake companion | `1.1.0-4`, signed commit `7decdf4e550b9cf448b8fc28e37ae844b8963c60` |
 | Retained companion SHA-256 | `73e53edc36ebd30af803c34d985df8c3501c8b227b8bb4033ee2cd245b0641f9` |
 
@@ -115,10 +116,11 @@ The following checks passed on Docker-01, Linux amd64.
   in order and the exact final tree. A second replay from the retained series matched
   all 20 trees again. Both disposable checkouts were clean after replay.
 - The pinned `./tool/go` reported Go 1.27.4. Nine packages passed
-  `go test -mod=readonly -count=1` with the exclusions below. Focused
+  `go test -mod=readonly -count=1` including packaging fixtures. Focused
   checks in `util/linuxfw` and `wgengine/router/osrouter` also passed with
   `-tags ts_omit_iptables`. The pinned `gofmt` listed no changed Go files
-  requiring formatting. Only temporary test executables were authorized.
+  requiring formatting. The pinned Tailscale vet analyzer passed the
+  Synology packaging, linuxfw and osrouter packages.
 - Eight isolated product shell suites passed. All 12 selected product shell files
   passed `bash -n` and ShellCheck 0.11.0 at style severity. The
   startup tests use disposable executable providers. No live firewall
@@ -136,10 +138,10 @@ The following checks passed on Docker-01, Linux amd64.
   expected limitation of structural checks. No traffic was generated.
 - Control checks covered syntax, ShellCheck at error severity and shfmt
   for 28 shell files, plus 35 simulated release-branch scenarios. The
-  control checkout has pending local changes. The accepted source object
-  `0fad8b81a` exists locally, but no registered checkout is at that commit.
-  Full control validation requires that checkout and `go run` for the
-  text validator. Validation and the signed control commit are deferred.
+  historical checkout at `0fad8b81a` matched the accepted tree. The audit
+  verified all 58 downstream signatures and sign-offs. The pinned control
+  validators and offline repeat passed. Commits `defd364b9` and `780e149e8`
+  record the recovery controls and the candidate source input.
 
 The earlier full optional `ts_omit_iptables` run had two failures in
 `TestPickFirewallModeFromInstalledRules`. Both `using-iptables-legacy` and
@@ -148,8 +150,8 @@ A focused rerun reproduced both assertions on the corrected source and
 on the original signed `e6eb1a5d4` sources in a temporary test overlay.
 The standard configuration passed.
 
-The Go test run excluded every test calling `buildSPK`. Run all five
-before relying on any package result.
+All five previously deferred `buildSPK` cases passed in a focused run and
+in the full standard suite.
 
 - `TestDSM7StockBuildNumberDriftPreventsSPK`
 - `TestDSM7SPKContainsRootControlManifest`
@@ -170,15 +172,63 @@ before relying on any package result.
 The [ordered mail series](../../../patches/v1.106.7-r4/series) and its
 [checksums](../../../patches/v1.106.7-r4/SHA256SUMS) describe the complete
 stack. The validator and rollback hashes cover the local control files.
-The original signed Git objects remain authoritative. A source-only
-replay is separate from validation against the eventual sealed package
-manifest.
+The original signed Git objects remain authoritative. A restored incremental
+bundle passed strict Git integrity checks, signature verification and tree
+comparison when seeded from the pinned upstream commit.
+
+## 5I local build evidence
+
+Use the [source receipt](../../../tests/releases/v1.106.7-r4/source-validation/summary.json),
+[build record](../../../tests/releases/v1.106.7-r4/reproducible-build/manifest.json)
+and [asset ledger](../../../tests/releases/v1.106.7-r4/release-assets.tsv).
+The SHA-256 of [the evidence checksum file](../../../tests/releases/v1.106.7-r4/SHA256SUMS)
+is `94b00f8b944c70803f52358c93bd1178bd357fb2721c61e66aa6032c8af8b230`.
+
+On Docker-01 the retained directory is
+`tailscale-synology-dsm-v1.106.7-r4-artifacts-ee4d1f74e` beside the source
+checkout. Each SPK is 42,086,400 bytes. Verify the filename, directory,
+role and full checksum before any subsequent transfer.
+
+| Relative path | SHA-256 |
+| --- | --- |
+| `sideload/tailscale-x86_64-1.106.7-700106166-dsm7.spk` | `880b7e02325c97b255e7c54bb242e5f888bc37268eab5465fae2b59109229d9f` |
+| `package-center-reference/tailscale-x86_64-1.106.7-720106166-dsm7-2.spk` | `c725d6418936e97af21f31c37872817027e00aed7316ad74f627f348f7af9b3e` |
+
+Both offline builds used the same Linux amd64 host, Go 1.27.4, verified
+module cache and Git committer epoch `1798526653`. The first build used
+the source helper and existing compilation cache. The second used the
+candidate wrapper with a fresh compilation cache. The complete SPKs matched
+within each role. The shared inner archive has SHA-256
+`67b7910278fdbfd02064e64bde19078d348ed3fdc7649d8039cb0913e25ec882`.
+The binaries report `1.106.7-20-tee4d1f74e` and the exact clean r4 revision.
+
+Each archive passed the static inspector and an
+[independent comparison](../../../tests/releases/v1.106.7-r4/reproducible-build/static-package-review.json)
+against the signed templates. The two roles differ in INFO, the active
+and package privilege files and the root payload manifest. The sideload
+starts with package-account privileges. The reference grants additional
+daemon capabilities. Only the sideload is eligible for attended trials.
+The [comparison with r3](../../../tests/releases/v1.106.7-r4/reproducible-build/previous-package-comparison.json)
+found changes in the two binaries, startup and reconciler scripts and
+corresponding metadata. File ownership and modes remained stable.
+
+The [packaged CLI check](../../../tests/releases/v1.106.7-r4/reproducible-build/package-action.json)
+used a mock Unix socket for each role. Each CLI sent the expected
+reconciliation request and received HTTP 200. Live daemon behavior,
+firewall traversal and recovery remain separate hardware checks.
+
+For shell regressions, set `LC_ALL=C`, `TZ=UTC` and `TMPDIR=/tmp`.
+The initial `en_US.UTF-8` fixture sorted manifest paths differently from
+the verifier. A direct comparison reproduced the ordering difference.
+All 36 bootstrap fixture cases and all eight suites passed under the
+package's byte ordering. Check the locale in hosted runs.
 
 ## Remaining gates
 
 Follow the [attended qualification plan](HARDWARE.md) only after the
 [release procedure](../../runbooks/tailscale-synology-version-update.md)
-has supplied build evidence and the applicable approvals. Keep the signed
+has completed hosted validation and the owner has approved integration
+and the applicable hardware stage. Keep the signed
 r3 source and prior qualification records intact. Withdraw this local
 candidate by leaving its work branch unpromoted. No production rollback
 is required for these source changes.

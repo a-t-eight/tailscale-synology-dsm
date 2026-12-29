@@ -1,0 +1,56 @@
+{
+  "sideload": {
+    "outer_changed": [
+      "INFO",
+      "conf/root-payload.manifest",
+      "package.tgz",
+      "scripts/start-stop-status",
+      "scripts/tailscale-netfilter-reconciler"
+    ],
+    "inner_changed": [
+      "bin/tailscale",
+      "bin/tailscaled"
+    ],
+    "info_changed": [
+      "create_time",
+      "extractsize",
+      "version"
+    ],
+    "root_records_changed": [
+      "scripts/start-stop-status",
+      "scripts/tailscale-netfilter-reconciler",
+      "target/bin/tailscale",
+      "target/bin/tailscaled"
+    ],
+    "ownership_and_modes": "unchanged",
+    "source_lifecycle_byte_comparison": "PASS",
+    "inner_archive_sha256": "67b7910278fdbfd02064e64bde19078d348ed3fdc7649d8039cb0913e25ec882"
+  },
+  "package-center-reference": {
+    "outer_changed": [
+      "INFO",
+      "conf/root-payload.manifest",
+      "package.tgz",
+      "scripts/start-stop-status",
+      "scripts/tailscale-netfilter-reconciler"
+    ],
+    "inner_changed": [
+      "bin/tailscale",
+      "bin/tailscaled"
+    ],
+    "info_changed": [
+      "create_time",
+      "extractsize",
+      "version"
+    ],
+    "root_records_changed": [
+      "scripts/start-stop-status",
+      "scripts/tailscale-netfilter-reconciler",
+      "target/bin/tailscale",
+      "target/bin/tailscaled"
+    ],
+    "ownership_and_modes": "unchanged",
+    "source_lifecycle_byte_comparison": "PASS",
+    "inner_archive_sha256": "67b7910278fdbfd02064e64bde19078d348ed3fdc7649d8039cb0913e25ec882"
+  }
+}
