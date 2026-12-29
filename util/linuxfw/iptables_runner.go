@@ -44,8 +44,10 @@ type iptablesRunner struct {
 	v6NATAvailable    bool
 	v6FilterAvailable bool
 
-	synology          bool
-	reconcileProbeErr error // DSM provider or capability probe failed
+	synology              bool
+	reconcileProbeErr     error // DSM provider or capability probe failed
+	synologyRuleState     synologyRuleState
+	synologyManglePending [2]synologyManglePending
 }
 
 func checkIP6TablesExists() error {
@@ -84,7 +86,7 @@ func (i *iptablesRunner) getIPTByAddr(addr netip.Addr) iptablesInterface {
 // AddLoopbackRule adds an iptables rule to permit loopback traffic to
 // a local Tailscale IP.
 func (i *iptablesRunner) AddLoopbackRule(addr netip.Addr) error {
-	if err := i.getIPTByAddr(addr).Insert("filter", "ts-input", 1, "-i", "lo", "-s", addr.String(), "-j", "ACCEPT"); err != nil {
+	if err := i.getIPTByAddr(addr).Insert("filter", "ts-input", 1, loopbackRuleArgs(addr)...); err != nil {
 		return fmt.Errorf("adding loopback allow rule for %q: %w", addr, err)
 	}
 
@@ -104,7 +106,7 @@ func tsChain(chain string) string {
 // blocked by the absence of its loopback rule.
 func (i *iptablesRunner) DelLoopbackRule(addr netip.Addr) error {
 	ipt := i.getIPTByAddr(addr)
-	args := []string{"-i", "lo", "-s", addr.String(), "-j", "ACCEPT"}
+	args := loopbackRuleArgs(addr)
 	exists, err := ipt.Exists("filter", "ts-input", args...)
 	if err != nil {
 		return fmt.Errorf("checking loopback allow rule for %q: %w", addr, err)
@@ -263,7 +265,7 @@ func (i *iptablesRunner) AddBase(tunname string) error {
 // supplemented by later calls to other helpers.
 func (i *iptablesRunner) addBase4(tunname string) error {
 	// Explicitly allow all inbound traffic to the tun interface
-	args := []string{"-i", tunname, "-j", "ACCEPT"}
+	args := inputAcceptRuleArgs(tunname)
 	if err := i.ipt4.Append("filter", "ts-input", args...); err != nil {
 		return fmt.Errorf("adding %v in v4/filter/ts-input: %w", args, err)
 	}
@@ -279,19 +281,19 @@ func (i *iptablesRunner) addBase4(tunname string) error {
 	// POSTROUTING. So instead, we match on the inbound interface in
 	// filter/FORWARD, and set a packet mark that nat/POSTROUTING can
 	// use to effectively run that same test again.
-	args = []string{"-i", tunname, "-j", "MARK", "--set-mark", subnetRouteMark + "/" + fwmarkMask}
+	args = forwardMarkRuleArgs(tunname)
 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
 	}
-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
+	args = forwardMarkedAcceptRuleArgs()
 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
 	}
-	args = []string{"-o", tunname, "-s", tsaddr.CGNATRange().String(), "-j", "DROP"}
+	args = forwardCGNATDropRuleArgs(tunname)
 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
 	}
-	args = []string{"-o", tunname, "-j", "ACCEPT"}
+	args = forwardAcceptRuleArgs(tunname)
 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
 	}
@@ -389,22 +391,22 @@ func (i *iptablesRunner) addBase6(tunname string) error {
 	// from tailscale0.
 
 	// Explicitly allow all other inbound traffic to the tun interface
-	args := []string{"-i", tunname, "-j", "ACCEPT"}
+	args := inputAcceptRuleArgs(tunname)
 	if err := i.ipt6.Append("filter", "ts-input", args...); err != nil {
 		return fmt.Errorf("adding %v in v6/filter/ts-input: %w", args, err)
 	}
 
-	args = []string{"-i", tunname, "-j", "MARK", "--set-mark", subnetRouteMark + "/" + fwmarkMask}
+	args = forwardMarkRuleArgs(tunname)
 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
 	}
-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
+	args = forwardMarkedAcceptRuleArgs()
 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
 	}
 	// TODO: drop forwarded traffic to tailscale0 from tailscale's ULA
 	// (see corresponding IPv4 CGNAT rule).
-	args = []string{"-o", tunname, "-j", "ACCEPT"}
+	args = forwardAcceptRuleArgs(tunname)
 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
 	}
@@ -484,7 +486,7 @@ func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
 // AddSNATRule adds a netfilter rule to SNAT traffic destined for
 // local subnets.
 func (i *iptablesRunner) AddSNATRule() error {
-	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
+	args := subnetSNATRuleArgs()
 	for _, ipt := range i.getNATTables() {
 		if err := ipt.Append("nat", "ts-postrouting", args...); err != nil {
 			return fmt.Errorf("adding %v in nat/ts-postrouting: %w", args, err)
@@ -496,7 +498,7 @@ func (i *iptablesRunner) AddSNATRule() error {
 // DelSNATRule removes the netfilter rule to SNAT traffic destined for
 // local subnets. An error is returned if the rule does not exist.
 func (i *iptablesRunner) DelSNATRule() error {
-	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
+	args := subnetSNATRuleArgs()
 	for _, ipt := range i.getNATTables() {
 		if err := ipt.Delete("nat", "ts-postrouting", args...); err != nil {
 			return fmt.Errorf("deleting %v in nat/ts-postrouting: %w", args, err)
@@ -571,96 +573,45 @@ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
 // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
 // proper routing table lookups for exit nodes and subnet routers.
 func (i *iptablesRunner) AddConnmarkSaveRule() error {
-	ensureRule := func(ipt iptablesInterface, chain string, args []string) error {
-		exists, err := ipt.Exists("mangle", chain, args...)
+	if i.synology {
+		tables, err := i.readSynologyMangle(true, i.HasIPV6Filter())
 		if err != nil {
-			return fmt.Errorf("checking for %v in mangle/%s: %w", args, chain, err)
+			return err
 		}
-		if !exists {
-			if err := ipt.Insert("mangle", chain, 1, args...); err != nil {
-				return fmt.Errorf("adding %v in mangle/%s: %w", args, chain, err)
+		return changeSynologyMangle(tables, true)
+	}
+	for _, rule := range connmarkRules {
+		args := rule.args()
+		for _, ipt := range i.getTables() {
+			exists, err := ipt.Exists("mangle", rule.builtin, args...)
+			if err != nil {
+				return fmt.Errorf("checking for %v in mangle/%s: %w", args, rule.builtin, err)
+			}
+			if !exists {
+				if err := ipt.Insert("mangle", rule.builtin, 1, args...); err != nil {
+					return fmt.Errorf("adding %v in mangle/%s: %w", args, rule.builtin, err)
+				}
 			}
 		}
-		return nil
 	}
-
-	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
-	// This runs BEFORE routing decision and rp_filter check
-	// The connmark check ensures we only restore when Tailscale has marked the connection,
-	// preventing us from wiping mark bits set by other systems when ct mark is zero.
-	for _, ipt := range i.getTables() {
-		args := []string{
-			"-m", "conntrack",
-			"--ctstate", "ESTABLISHED,RELATED",
-			"-m", "connmark",
-			"!", "--mark", "0x0/" + fwmarkMask, // Only restore if ct mark has Tailscale bits set
-			"-j", "CONNMARK",
-			"--restore-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
-		if err := ensureRule(ipt, "PREROUTING", args); err != nil {
-			return err
-		}
-	}
-
-	// mangle/OUTPUT: Save mark to conntrack for NEW connections with non-zero marks
-	for _, ipt := range i.getTables() {
-		args := []string{
-			"-m", "conntrack",
-			"--ctstate", "NEW",
-			"-m", "mark",
-			"!", "--mark", "0x0/" + fwmarkMask,
-			"-j", "CONNMARK",
-			"--save-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
-		if err := ensureRule(ipt, "OUTPUT", args); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
 // DelConnmarkSaveRule removes conntrack marking rules added by AddConnmarkSaveRule.
 func (i *iptablesRunner) DelConnmarkSaveRule() error {
+	if i.synology {
+		tables, err := i.readSynologyMangle(true, i.HasIPV6Filter())
+		if err != nil {
+			return err
+		}
+		return changeSynologyMangle(tables, false)
+	}
 	for _, ipt := range i.getTables() {
-		// Delete PREROUTING rule
-		args := []string{
-			"-m", "conntrack",
-			"--ctstate", "ESTABLISHED,RELATED",
-			"-m", "connmark",
-			"!", "--mark", "0x0/" + fwmarkMask,
-			"-j", "CONNMARK",
-			"--restore-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
-		if err := ipt.Delete("mangle", "PREROUTING", args...); err != nil {
-			if !isNotExistError(err) {
-				return fmt.Errorf("deleting connmark rule in mangle/PREROUTING: %w", err)
+		for _, rule := range connmarkRules {
+			err := ipt.Delete("mangle", rule.builtin, rule.args()...)
+			if err != nil && !isNotExistError(err) {
+				return fmt.Errorf("deleting connmark rule in mangle/%s: %w", rule.builtin, err)
 			}
-			// Rule doesn't exist - this is fine for idempotency
-		}
-
-		// Delete OUTPUT rule
-		args = []string{
-			"-m", "conntrack",
-			"--ctstate", "NEW",
-			"-m", "mark",
-			"!", "--mark", "0x0/" + fwmarkMask,
-			"-j", "CONNMARK",
-			"--save-mark",
-			"--nfmask", fwmarkMask,
-			"--ctmask", fwmarkMask,
-		}
-		if err := ipt.Delete("mangle", "OUTPUT", args...); err != nil {
-			if !isNotExistError(err) {
-				return fmt.Errorf("deleting connmark rule in mangle/OUTPUT: %w", err)
-			}
-			// Rule doesn't exist - this is fine for idempotency
 		}
 	}
 	return nil

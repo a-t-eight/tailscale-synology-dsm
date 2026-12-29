@@ -7,6 +7,7 @@ package linuxfw
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -31,10 +32,11 @@ type synologyHook struct {
 }
 
 type synologyHookTable struct {
-	ipt    synologyTableReader
-	family string
-	name   string
-	hooks  []synologyHook
+	ipt     synologyTableReader
+	family  string
+	name    string
+	hooks   []synologyHook
+	listing synologyTableListing
 }
 
 func (t *synologyHookTable) read() error {
@@ -42,7 +44,10 @@ func (t *synologyHookTable) read() error {
 	if err != nil {
 		return fmt.Errorf("listing DSM %s %s table: %w", t.family, t.name, err)
 	}
-	t.hooks, err = parseSynologyTable(t.name, out)
+	t.listing, err = decodeSynologyTable(t.name, out)
+	if err == nil {
+		t.hooks, err = t.listing.hooks(t.name)
+	}
 	if err != nil {
 		return fmt.Errorf("checking DSM %s %s table: %w", t.family, t.name, err)
 	}
@@ -53,55 +58,95 @@ func (t *synologyHookTable) read() error {
 // about an absent hook. A hook must be an exact jump to its declared child
 // from the builtin or via the builtin's single exact DSM delegation.
 func parseSynologyTable(table, output string) ([]synologyHook, error) {
-	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
-	parents := builtins[:2]
-	if table == "nat" {
-		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
-		parents = builtins[3:]
+	listing, err := decodeSynologyTable(table, output)
+	if err != nil {
+		return nil, err
 	}
+	return listing.hooks(table)
+}
 
+type synologyTableListing struct {
+	chains map[string]string // "-N" or the builtin policy
+	rules  map[string][][]string
+}
+
+func (s synologyTableListing) equal(other synologyTableListing) bool {
+	return maps.Equal(s.chains, other.chains) &&
+		maps.EqualFunc(s.rules, other.rules, func(a, b [][]string) bool {
+			return slices.EqualFunc(a, b, slices.Equal)
+		})
+}
+
+func (s synologyTableListing) clone() synologyTableListing {
+	return synologyTableListing{maps.Clone(s.chains), maps.Clone(s.rules)}
+}
+
+func decodeSynologyTable(table, output string) (synologyTableListing, error) {
+	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
+	switch table {
+	case "nat":
+		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
+	case "mangle":
+		builtins = []string{"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"}
+	}
 	if !strings.HasSuffix(output, "\n") {
-		return nil, fmt.Errorf("missing complete table listing")
+		return synologyTableListing{}, fmt.Errorf("missing complete table listing")
 	}
 	chains := make(map[string]string)
 	rules := make(map[string][][]string)
 	for lineNo, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
 		fields, err := shellquote.Split(line)
 		if err != nil || len(fields) < 2 || fields[1] == "" {
-			return nil, fmt.Errorf("invalid table listing line %d", lineNo+1)
+			return synologyTableListing{}, fmt.Errorf("invalid table listing line %d", lineNo+1)
 		}
 		op, chain := fields[0], fields[1]
 		switch op {
 		case "-P", "-N":
 			if _, exists := chains[chain]; exists {
-				return nil, fmt.Errorf("duplicate declaration of %s", chain)
+				return synologyTableListing{}, fmt.Errorf("duplicate declaration of %s", chain)
 			}
 			if op == "-P" && (len(fields) != 3 || !slices.Contains(builtins, chain) || fields[2] != "ACCEPT" && fields[2] != "DROP") ||
 				op == "-N" && (len(fields) != 2 || slices.Contains(builtins, chain)) {
-				return nil, fmt.Errorf("invalid declaration of %s", chain)
+				return synologyTableListing{}, fmt.Errorf("invalid declaration of %s", chain)
 			}
-			chains[chain] = op
+			chains[chain] = fields[len(fields)-1]
+			if op == "-N" {
+				chains[chain] = op
+			}
 		case "-A":
 			if chains[chain] == "" {
-				return nil, fmt.Errorf("rule in undeclared chain %s", chain)
+				return synologyTableListing{}, fmt.Errorf("rule in undeclared chain %s", chain)
 			}
 			args := fields[2:]
-			if len(args) > 0 {
-				switch args[len(args)-1] {
+			if len(args) > 0 && (len(args) == 1 || !synologyOpaqueValueOption(args[len(args)-2])) {
+				last := args[len(args)-1]
+				switch last {
 				case "-j", "-g", "--jump", "--goto", "!":
-					return nil, fmt.Errorf("incomplete rule in %s", chain)
+					return synologyTableListing{}, fmt.Errorf("incomplete rule in %s", chain)
+				}
+				if synologyOpaqueValueOption(last) {
+					return synologyTableListing{}, fmt.Errorf("incomplete rule in %s", chain)
 				}
 			}
 			rules[chain] = append(rules[chain], args)
 		default:
-			return nil, fmt.Errorf("unexpected table listing line %d", lineNo+1)
+			return synologyTableListing{}, fmt.Errorf("unexpected table listing line %d", lineNo+1)
 		}
 	}
 	for _, chain := range builtins {
-		if chains[chain] != "-P" {
-			return nil, fmt.Errorf("missing builtin policy for %s", chain)
+		if chains[chain] == "" {
+			return synologyTableListing{}, fmt.Errorf("missing builtin policy for %s", chain)
 		}
 	}
+	return synologyTableListing{chains, rules}, nil
+}
+
+func (s synologyTableListing) hooks(table string) ([]synologyHook, error) {
+	parents := []string{"INPUT", "FORWARD"}
+	if table == "nat" {
+		parents = []string{"POSTROUTING"}
+	}
+	chains, rules := s.chains, s.rules
 
 	var hooks []synologyHook
 	for _, builtin := range parents {
@@ -155,12 +200,24 @@ func parseSynologyTable(table, output string) ([]synologyHook, error) {
 	return hooks, nil
 }
 
+func synologyOpaqueValueOption(arg string) bool {
+	switch arg {
+	case "--comment", "--string", "--hex-string":
+		return true
+	}
+	return false
+}
+
 func countSynologyReferences(rules map[string][][]string, target string) int {
 	n := 0
 	for _, chainRules := range rules {
 		for _, args := range chainRules {
 			for j := 0; j+1 < len(args); j++ {
 				arg := args[j]
+				if synologyOpaqueValueOption(arg) {
+					j++
+					continue
+				}
 				if (arg == "-j" || arg == "--jump" || arg == "-g" || arg == "--goto") && args[j+1] == target {
 					n++
 					break

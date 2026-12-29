@@ -94,12 +94,14 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if systemDistro == distro.Synology {
+		return newSynologyIPTablesRunner(ipt4, "/proc/net/ip6_tables_names", logf), nil
+	}
 
 	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
 	v6err := CheckIPv6(logf)
 	ip6terr := checkIP6TablesExists()
 	var ipt6 *iptablesProvider
-	var probeErr error
 	switch {
 	case v6err != nil:
 		logf("disabling tunneled IPv6 due to system IPv6 config: %v", v6err)
@@ -114,13 +116,8 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 			logf("disabling tunneled IPv6 due to ip6tables init failure: %v", err)
 		} else {
 			supportsV6 = true
-			if systemDistro == distro.Synology {
-				probeErr = synologyIPTablesProbeError(ipt6)
-			}
-			if probeErr == nil {
-				supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
-				supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
-			}
+			supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
+			supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
 		}
 	}
@@ -131,17 +128,35 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 		v6NATAvailable:    supportsV6NAT,
 		v6FilterAvailable: supportsV6Filter,
 	}
-	if systemDistro == distro.Synology {
-		runner.synology = true
-		filterActive, natActive, err := synologyActiveIPv6Tables()
-		runner.v6FilterAvailable = supportsV6Filter || filterActive && v6err == nil
-		runner.v6NATAvailable = supportsV6NAT || natActive && v6err == nil
-		if (runner.v6FilterAvailable || runner.v6NATAvailable) && ipt6 == nil {
-			probeErr = fmt.Errorf("active DSM IPv6 table has no ip6tables provider")
-		}
-		runner.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), probeErr, err)
-	}
 	return runner, nil
+}
+
+func newSynologyIPTablesRunner(ipt4 *iptablesProvider, ipv6TablesPath string, logf logger.Logf) *iptablesRunner {
+	r := &iptablesRunner{ipt4: ipt4, synology: true}
+	active, err := readSynologyActiveTables(ipv6TablesPath)
+	r.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), err)
+	if err != nil {
+		return r
+	}
+	if err := CheckIPv6(logf); err != nil {
+		logf("disabling tunneled IPv6 due to system IPv6 config: %v", err)
+		return r
+	}
+	r.v6Available = true
+	r.v6FilterAvailable, r.v6NATAvailable = active.filter, active.nat
+	if active.filter || active.nat {
+		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
+		if err != nil {
+			r.reconcileProbeErr = errors.Join(r.reconcileProbeErr, fmt.Errorf("active DSM IPv6 table has no usable ip6tables provider: %w", err))
+			r.v6Available = false
+			r.v6FilterAvailable, r.v6NATAvailable = false, false
+			return r
+		}
+		r.ipt6 = ipt6
+		r.reconcileProbeErr = errors.Join(r.reconcileProbeErr, synologyIPTablesProbeError(ipt6))
+	}
+	logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", r.v6Available, r.v6FilterAvailable, r.v6NATAvailable)
+	return r
 }
 
 const synologyIPTablesWaitSeconds = 5
@@ -202,10 +217,10 @@ func (p *iptablesProvider) listTable(table string) (string, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("%s %v: %w: %s", p.path, args, err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("provider listing failed: %w", err)
 	}
 	if stderr.Len() > 0 {
-		return "", fmt.Errorf("%s %v: %s", p.path, args, strings.TrimSpace(stderr.String()))
+		return "", errors.New("provider emitted a diagnostic while listing the table")
 	}
 	return string(out), nil
 }
@@ -289,9 +304,11 @@ func init() {
 func ipTablesCleanUp(logf logger.Logf) {
 	switch distro.Get() {
 	case distro.Synology:
-		filter, nat, err := synologyActiveIPv6Tables()
+		active4, v4Err := readSynologyActiveTables("/proc/net/ip_tables_names")
+		active6, v6Err := readSynologyActiveTables("/proc/net/ip6_tables_names")
+		err := errors.Join(v4Err, v6Err)
 		if err == nil {
-			err = clearSynologyRules(filter, nat, logf)
+			err = clearSynologyRules(active4, active6)
 		}
 		if err != nil {
 			logf("linuxfw: clear DSM iptables: %v", err)
@@ -313,41 +330,43 @@ func ipTablesCleanUp(logf logger.Logf) {
 	}
 }
 
-// synologyActiveIPv6Tables reports the DSM kernel's loaded IPv6 xtables
-// tables. Standalone cleanup checks these without autoloading a module or
-// probing IPv6 routing support.
-func synologyActiveIPv6Tables() (filter, nat bool, err error) {
-	out, err := os.ReadFile("/proc/net/ip6_tables_names")
-	if errors.Is(err, os.ErrNotExist) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	for _, table := range strings.Fields(string(out)) {
-		filter = filter || table == "filter"
-		nat = nat || table == "nat"
-	}
-	return filter, nat, nil
+type synologyActiveTables struct {
+	filter, nat, mangle bool
 }
 
-func clearSynologyRules(filter, nat bool, logf logger.Logf) error {
+// readSynologyActiveTables reads loaded legacy xtables tables without
+// autoloading a module or probing routing support.
+func readSynologyActiveTables(path string) (synologyActiveTables, error) {
+	var active synologyActiveTables
+	out, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return active, nil
+	}
+	if err != nil {
+		return active, err
+	}
+	for _, table := range strings.Fields(string(out)) {
+		active.filter = active.filter || table == "filter"
+		active.nat = active.nat || table == "nat"
+		active.mangle = active.mangle || table == "mangle"
+	}
+	return active, nil
+}
+
+func clearSynologyRules(active4, active6 synologyActiveTables) error {
 	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
 	if err != nil {
 		return err
 	}
-	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: filter, v6NATAvailable: nat}
-	if filter || nat {
+	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: active6.filter, v6NATAvailable: active6.nat}
+	if active6.filter || active6.nat || active6.mangle {
 		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
 		if err != nil {
 			return err
 		}
 		r.ipt6 = ipt6
 	}
-	if err := r.DelHooks(logf); err != nil {
-		return err
-	}
-	return r.DelChains()
+	return r.clearSynologyOwnedRules(active4.mangle, active6.mangle)
 }
 
 // clearRules clears all the iptables rules created by Tailscale for the given
