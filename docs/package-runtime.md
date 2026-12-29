@@ -25,27 +25,38 @@ build of one does not validate the other.
 
 ## Privilege model
 
+Before Tailscale bootstrap, complete the
+[netfilter companion preflight](runbooks/tailscale-synology-companion.md).
+Package Center can report success while the companion's privileged integration
+is absent. Stop if readiness is incomplete or cannot be verified.
+
 The package is installed with its package-account privilege configuration and
 `tailscale:tailscale` target ownership. Full routing and netfilter operation
 requires one attended administrator bootstrap.
 
-The initial privileged operation must use the root-owned package-script copy:
+Run `install` with the root-owned package script.
 
 ```text
 sudo /var/packages/Tailscale/scripts/tailscale-synology-bootstrap install
-sudo /usr/local/bin/tailscale-synology-bootstrap status
 ```
 
-The first `install` intentionally rejects the `/usr/local/bin` entry while it
-resolves to the package-owned target copy. After successful bootstrap:
+On the v1.106.7-r3 candidate, use the root-owned package script for both
+`install` and `remove` even after bootstrap. Use the linked copy for `status`
+only.
 
-- the active privilege manifest uses effective `run-as: root`;
-- the manifest retains the `tailscale` username and group metadata;
-- the package target, including the target bootstrap, is `root:root`;
-- the target bootstrap mode is `0755`;
-- the package is restarted and verified as UID 0.
+```text
+/usr/local/bin/tailscale-synology-bootstrap status
+```
 
-Expected status:
+The status output reports the bootstrap mode, approval and runtime. Use the
+trusted package script with root privileges if status needs access to
+protected runtime files. After successful bootstrap, check that the active
+privilege manifest selects `run-as: root` and retains the `tailscale` username
+and group metadata. Confirm the package target and the target bootstrap are
+`root:root` and the target bootstrap has mode `0755`. The bootstrap restarts
+Tailscale and verifies UID 0.
+
+Expected status when inspected with sufficient privileges.
 
 ```text
 Privilege mode: root
@@ -85,8 +96,7 @@ but a compromise of the daemon, package files, or lifecycle scripts could
 compromise the NAS.
 
 Bootstrap restarts Tailscale and updates networking and firewall state. Perform
-it from a LAN or out-of-band session rather than relying solely on the Tailscale
-connection being restarted.
+it from a LAN or out-of-band session independent of the Tailscale connection.
 
 Immediately after bootstrap, `tailscale status` may briefly report
 `Tailscale is starting` or `unexpected state: NoState`. Retry after startup has
@@ -94,22 +104,24 @@ settled.
 
 ## Removing administrator bootstrap
 
-```text
-sudo /usr/local/bin/tailscale-synology-bootstrap remove
-```
-
-Removal:
-
-- stops Tailscale;
-- restores the package-account privilege configuration;
-- restores `tailscale:tailscale` target ownership;
-- removes the current bootstrap state;
-- leaves the package stopped.
-
-Removal is a privilege-removal operation, not a supported unprivileged runtime
-mode for this build. Re-enable the service through the trusted root-owned
-package script:
+For v1.106.7-r3, run removal from an attended LAN or out-of-band session.
 
 ```text
-sudo /var/packages/Tailscale/scripts/tailscale-synology-bootstrap install
+sudo /var/packages/Tailscale/scripts/tailscale-synology-bootstrap remove
 ```
+
+Removal stops Tailscale, restores the package-account privilege configuration
+and `tailscale:tailscale` target ownership, and removes the bootstrap approval.
+The package stays stopped. The published v1.98.96-r2 uses the root-owned
+package script for the initial `install`. Its procedure allowed the linked
+copy to run `remove` after validating its root ownership, mode and match to
+the root-owned package script.
+[Historical r2 trust boundary](adr/0002-privileged-bootstrap-trust-boundary.md)
+
+On v1.106.7-r3, a failed bootstrap transaction attempts to restore the prior
+privilege manifest, approval and target ownership. If recovery fails and a
+transaction remains, stop and preserve it for attended recovery. The
+transaction covers those bootstrap files and ownership. Deployment rollback
+also requires the prior SPK, the prior daemon state and verification of the DSM
+network baseline. Follow the [deployment rollback runbook](runbooks/tailscale-synology-deployment-rollback.md)
+for that procedure.

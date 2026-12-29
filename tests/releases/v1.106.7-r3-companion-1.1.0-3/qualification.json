@@ -1,0 +1,250 @@
+{
+  "status": "unaccepted",
+  "scope": "5E companion artifact and offline preflight for the r3 sideload",
+  "safety": {
+    "allow_stable_publication": false,
+    "allow_production_install": false,
+    "allow_root_bootstrap": false,
+    "allow_firewall_mutation": false,
+    "allow_reboot": false
+  },
+  "target": {
+    "model": "DS920+",
+    "platform": "geminilake",
+    "architecture": "x86_64",
+    "dsm": "7.4.1-90080",
+    "kernel": "4.4.302+",
+    "iptables": "/usr/sbin/iptables",
+    "resolved_iptables": "/usr/bin/iptables",
+    "xtables_library": "/usr/lib/libxtables.so.12.2.0",
+    "extension_directory": "/usr/lib/iptables"
+  },
+  "verified_source_signatures": {
+    "format": "ssh",
+    "fingerprint": "SHA256:4qubngt4lNpUoxmyR48OoabwcBlzK67n5nr136xBPrU",
+    "allowed_signers_sha256": "7f6e0b0e70dd002171512380426103ca322c28a30ed2bde5815395f3c7e329c8"
+  },
+  "tailscale": {
+    "identity": "tests/releases/v1.106.7-r3/release-identity.yaml",
+    "identity_sha256": "aade5acdb358be18e6d6fabb15d29005d64d30ba893bc790f957bdb0c406d8b9",
+    "evidence_index_sha256": "cfc35144319bd7635f786ec5622081b7910738c6dea1b55ac414c5b568363215",
+    "upstream": {
+      "repository": "tailscale/tailscale",
+      "tag": "v1.106.7",
+      "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+      "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+    },
+    "commit": "597aefc4008074c716be4e98a58f100885aa7cb4",
+    "tree": "714280ee23faf32d22ee4c900f613651b0c61a23",
+    "role": "sideload",
+    "version": "1.106.7-700106165",
+    "filename": "tailscale-x86_64-1.106.7-700106165-dsm7.spk",
+    "sha256": "ae7d926ad19f895eebae0a7b5a2b0fefe80831b96f0fc7d3c5591604b660cd8f",
+    "declared_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+    "required_for_trial": "iptables-netfilter-extensions = 1.1.0-3"
+  },
+  "companion": {
+    "repository": "spksrc",
+    "commit": "bc15e52c74b6e5259900caa7aaf259f47bcc70a4",
+    "tree": "b98b492e90f04e9a5b563771e2a03a124dd2d9f2",
+    "framework_base": "8a767a1abf2c1a96a55cca69878fe417681c4cb8",
+    "recipe_tree": "72524f1dd6792ec35fbea892902a926a0a7d9ff1",
+    "filename": "iptables-netfilter-extensions_geminilake-7.3_1.1.0-3.spk",
+    "sha256": "c5ff001647176eb7e29ef075137ee8a5c428e5bff2dd8432981043d8ada5e572",
+    "size_bytes": 184320,
+    "info": {
+      "package": "iptables-netfilter-extensions",
+      "version": "1.1.0-3",
+      "arch": "geminilake",
+      "os_min_ver": "7.3-86009",
+      "checksum": "4cd0b700039dd12aee79b202f9460d0f"
+    },
+    "checksum_scope": "MD5 of package.tgz",
+    "package_tgz_sha256": "b0c600bd95755bbd8fa1e0c2aa7d68f95a95d45cf673f6712238dd89a71ff719",
+    "controller_sha256": "e593a32fb5de9e582123985f39f7b685bbf60a49e0c09dfe16858bfe8814fbaf",
+    "package_manifest_sha256": "e25254e27f622167208a19f45a0f3096706b851bc55575c6b12bd71cdc3afa11",
+    "promoted_manifest_sha256": "18ad1c3bbb33f41a999730cf1ee69ae56471bb733d72d680544aac4e19ced843",
+    "files_in_promotion_order": [
+      {
+        "installed": "lib/modules/geminilake/4.4.302+/net/netfilter/xt_connmark.ko",
+        "promoted": "xt_connmark.ko",
+        "installed_mode": "644",
+        "promoted_mode": "644",
+        "sha256": "77842814e2d0ea77df6f87506e480256898b97234e937c725913d07bf343dfe1"
+      },
+      {
+        "installed": "libexec/iptables-netfilter-extensions/root-runtime",
+        "promoted": "root-runtime",
+        "installed_mode": "755",
+        "promoted_mode": "755",
+        "sha256": "3b2dc9e84e57c8f19d1e37701ba0859a17e8be6ac0b0fae7ff88f52f6e5a13ef"
+      },
+      {
+        "installed": "share/iptables-netfilter-extensions/build-info",
+        "promoted": "build-info",
+        "installed_mode": "644",
+        "promoted_mode": "644",
+        "sha256": "8df2ec51877c041d7d017a5801dfddcc0cafeba6a4d16fc1e4258dc66d6998af"
+      },
+      {
+        "installed": "lib/iptables/libxt_mark.so",
+        "promoted": "lib/iptables/libxt_mark.so",
+        "installed_mode": "755",
+        "promoted_mode": "644",
+        "sha256": "907ab3696dd8f06d195db427d674bec574ece84eb6e81423bdf3b78fa77214c0"
+      },
+      {
+        "installed": "lib/iptables/libxt_connmark.so",
+        "promoted": "lib/iptables/libxt_connmark.so",
+        "installed_mode": "755",
+        "promoted_mode": "644",
+        "sha256": "64e69fd38c4ad9c4e23b1ea7905a6eec6cfb4d4f975dcc5e11594835eacfb8f5"
+      },
+      {
+        "installed": "lib/iptables/libxt_CONNMARK.so",
+        "promoted": "lib/iptables/libxt_CONNMARK.so",
+        "installed_mode": "755",
+        "promoted_mode": "644",
+        "sha256": "e44dc483882f14d067ff27226745885b2bfcf3f4f620a9419cf5ce49c3224c38"
+      },
+      {
+        "installed": "share/iptables-netfilter-extensions/systemd/iptables-netfilter-extensions.service.in",
+        "promoted": "systemd/iptables-netfilter-extensions.service.in",
+        "installed_mode": "644",
+        "promoted_mode": "644",
+        "sha256": "80f6ead0c67131b2819542a4f32c2229bec856b745680f8e668ca87e934b5b10"
+      },
+      {
+        "installed": "share/iptables-netfilter-extensions/systemd/tailscale-package-dropin.conf.in",
+        "promoted": "systemd/tailscale-package-dropin.conf.in",
+        "installed_mode": "644",
+        "promoted_mode": "644",
+        "sha256": "935da08f6fc4652b9e2be61abc9c36ddacfc3abc48e8bf16cbdcc91a30a5140d"
+      }
+    ],
+    "elf": {
+      "lib/iptables/libxt_mark.so": {
+        "needed": [
+          "libxtables.so.12",
+          "libc.so.6"
+        ],
+        "elf": "x86_64 DYN",
+        "rpath_or_runpath": false
+      },
+      "lib/iptables/libxt_connmark.so": {
+        "needed": [
+          "libxtables.so.12",
+          "libc.so.6"
+        ],
+        "elf": "x86_64 DYN",
+        "rpath_or_runpath": false
+      },
+      "lib/iptables/libxt_CONNMARK.so": {
+        "needed": [
+          "libxtables.so.12",
+          "libc.so.6"
+        ],
+        "elf": "x86_64 DYN",
+        "rpath_or_runpath": false
+      },
+      "lib/modules/geminilake/4.4.302+/net/netfilter/xt_connmark.ko": {
+        "name": "xt_connmark",
+        "vermagic": "4.4.302+ SMP mod_unload",
+        "elf": "x86_64 REL"
+      }
+    },
+    "module_depends": [
+      "x_tables",
+      "nf_conntrack"
+    ],
+    "module_signed": false,
+    "comparison_to_installed_1.1.0-2_manifest": {
+      "matching_files": 6,
+      "changes": [
+        "libexec/iptables-netfilter-extensions/root-runtime",
+        "share/iptables-netfilter-extensions/build-info"
+      ],
+      "original_spk_sha256": null,
+      "recovery_rebuild_sha256": "229b9e5822cee35045a56758985cef8d2cfc6573ed907653c9eff03730ad69e2"
+    }
+  },
+  "companion_build": {
+    "image": "ghcr.io/synocommunity/spksrc@sha256:2793f57e0d8ad742ed6d83da4d317baf1cb6aa6fcf5b5ca6b041e295332c0eba",
+    "platform": "linux/amd64",
+    "source": "git archive",
+    "archive_mtime": 1798482043,
+    "entrypoint": "spk/iptables-netfilter-extensions/build-package.sh",
+    "entrypoint_sha256": "eb7bcf676d148a3925ec852f196b23c8d9d1151693cf43318bd5a9a109cb6496",
+    "makefile_sha256": "388a0ff59f04d1704393ea4da40935ce5e55425e6fef9fb7367be798684d3abc",
+    "uid_gid": "1000:1000",
+    "environment": {
+      "HOME": "/tmp",
+      "ARCH": "geminilake",
+      "TCVERSION": "7.3",
+      "ICON_VARIANT": "dark",
+      "PARALLEL_MAKE": "2",
+      "V": "1",
+      "TAR_CMD": "fakeroot tar"
+    },
+    "archive_inputs_sha256": {
+      "distrib/iptables-1.8.3.tar.bz2": "a23cac034181206b4545f4e7e730e76e08b5f3dd78771ba9645a6756de9cdd80",
+      "distrib/toolchain/7.3/geminilake-gcc1220_glibc236_x86_64-GPL.txz": "0d12018dffbf94a01b52abaebe4d840af581dfaf6c49ccb16595ccbfffae028d",
+      "distrib/kernel/7.3/geminilake-linux-4.4.x.txz": "052359f42ac8bd311fa99286ff97d576eab747a8242ea5765c3b1c78b002f2de"
+    },
+    "kernel_config_sha256": "bb47672086f4b9d691b7603b0e3dc50e4f01e782fa343fa762390f1863170ed9",
+    "kernel_config": {
+      "CONFIG_NETFILTER_XT_CONNMARK": "m",
+      "CONFIG_NF_CONNTRACK": "m",
+      "CONFIG_NETFILTER_XTABLES": "m",
+      "CONFIG_SMP": "y",
+      "CONFIG_MODULE_UNLOAD": "y",
+      "CONFIG_MODVERSIONS": "n",
+      "CONFIG_MODULE_SIG": "y",
+      "CONFIG_MODULE_SIG_FORCE": "n",
+      "CONFIG_MODULE_SIG_ALL": "n"
+    },
+    "retained_build_index_sha256": "c132b991194f0650082bd5ae09bdbfe87f1258cd429e6342c5a1efb5a18c22a2",
+    "retained_build_log_gz_sha256": "6b0e9492296fe20419887cf372075268ce912cdeae65526702ae6290f472eb3b",
+    "clean_rebuild": {
+      "sha256": "c5ff001647176eb7e29ef075137ee8a5c428e5bff2dd8432981043d8ada5e572",
+      "byte_equal": true,
+      "same_kernel_config": true,
+      "same_three_archive_inputs": true,
+      "network": "Both successful builds allowed framework network access. A network-disabled attempt stopped at the rustup stable channel lookup."
+    }
+  },
+  "offline_verification": {
+    "preflight_sha256": "d5bbb9cb0ce36955853e0b0737b3b3931bb612208cbd7aba85f9983b8226f2f2",
+    "preflight_tests_sha256": "1486af82394e8ebf8a97ff399118f9eb0f9887f7162341ac0ba2ed22c79c87cb",
+    "runbook_sha256": "1e59214628de2eedec55ebf1e5cc2d6fe2b5fead7f3f282394b8ef877266111f",
+    "runtime_validator_sha256": "c759f540ea1500f86405f48accff962cb48c18d3773ac976a7ad6391c616dc40",
+    "runtime_tests_sha256": "d7fc548083f32868990c4b18695ce4fab5c6965eed4c06aab6c2ffe8d41963d5",
+    "passed": {
+      "modinfo_compatibility": 7,
+      "integration_transaction": 27,
+      "companion_with_retained_spk": 23,
+      "runtime_validator": 12
+    },
+    "independent_fixture": {
+      "installed_only_exit": 1,
+      "old_info_rejected": true,
+      "altered_installed_files_rejected": 8,
+      "altered_promoted_files_rejected": 8,
+      "restored_exit": 0
+    },
+    "shell_checks": [
+      "bash -n",
+      "ShellCheck 0.11.0 style",
+      "shfmt 3.13.1 -d -ln bash -i 2 -ci -sr"
+    ],
+    "warning": "Kernel preparation lacked top-level Module.symvers. Unsigned module acceptance, symbol resolution and Xtables runtime support require attended DSM checks."
+  },
+  "pending": [
+    "5F fresh host and recovery inventory",
+    "5F attended package upgrade",
+    "5F separately authorized privileged activation and live extension checks",
+    "5G separately authorized bootstrap and runtime acceptance",
+    "Reboot testing",
+    "Release decision"
+  ]
+}

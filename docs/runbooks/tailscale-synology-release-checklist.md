@@ -39,10 +39,14 @@
 
 - [ ] Installation or upgrade passed on target hardware.
 - [ ] Binary and source identity match.
+- [ ] The [companion preflight](tailscale-synology-companion.md) passed before
+  bootstrap, including separate verification of live extension support.
 - [ ] State and node identity were preserved as intended.
 - [ ] Routing and netfilter behaviour passed.
 - [ ] Lifecycle and reboot testing passed when required.
-- [ ] Rollback remains viable.
+- [ ] The [deployment rollback runbook](tailscale-synology-deployment-rollback.md)
+  was rehearsed on designated hardware with the exact fallback SPK and a
+  verified state restore.
 - [ ] Runtime evidence was sanitised.
 
 ## Acceptance closeout
