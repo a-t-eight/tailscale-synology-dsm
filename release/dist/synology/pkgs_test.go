@@ -390,9 +390,9 @@ func TestDSM7Info(t *testing.T) {
 		target target
 		want   string
 	}{
-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106165"`},
-		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106165"`},
-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106165"`},
+		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106166"`},
+		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106166"`},
+		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106166"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -418,12 +418,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
 		{
 			"sideload",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
-			"tailscale-x86_64-1.106.7-700106165-dsm7.spk",
+			"tailscale-x86_64-1.106.7-700106166-dsm7.spk",
 		},
 		{
 			"package-center",
 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
-			"tailscale-x86_64-1.106.7-720106165-dsm7-2.spk",
+			"tailscale-x86_64-1.106.7-720106166-dsm7-2.spk",
 		},
 	}
 	previousLogOutput := log.Writer()
