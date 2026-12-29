@@ -128,7 +128,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 v6/filter/FORWARD -j ts-forward
@@ -138,7 +138,7 @@ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 `,
@@ -168,7 +168,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 v6/filter/FORWARD -j ts-forward
@@ -177,7 +177,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 `,
@@ -204,7 +204,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v6/filter/FORWARD -j ts-forward
 v6/filter/INPUT -j ts-input
@@ -212,7 +212,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 `,
 		},
@@ -241,7 +241,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v6/filter/FORWARD -j ts-forward
 v6/filter/INPUT -j ts-input
@@ -249,7 +249,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 `,
 		},
@@ -275,7 +275,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v6/filter/FORWARD -j ts-forward
 v6/filter/INPUT -j ts-input
@@ -283,7 +283,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 `,
 		},
@@ -334,7 +334,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v6/filter/FORWARD -j ts-forward
 v6/filter/INPUT -j ts-input
@@ -342,7 +342,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 `,
 		},
@@ -370,7 +370,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v6/filter/FORWARD -j ts-forward
 v6/filter/INPUT -j ts-input
@@ -378,7 +378,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 `,
 		},
@@ -421,7 +421,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 v6/filter/FORWARD -j ts-forward
@@ -430,7 +430,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 `,
@@ -458,7 +458,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 v6/filter/FORWARD -j ts-forward
@@ -467,7 +467,7 @@ v6/filter/ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 `,
@@ -497,7 +497,7 @@ v4/filter/ts-input -i lo -s 100.101.102.104 -j ACCEPT
 v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
 v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v4/nat/POSTROUTING -j ts-postrouting
 v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 v6/filter/FORWARD -j ts-forward
@@ -507,7 +507,7 @@ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
 v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
 v6/filter/ts-forward -o tailscale0 -j ACCEPT
 v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
 v6/nat/POSTROUTING -j ts-postrouting
 v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 `,
@@ -620,6 +620,13 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 		NetfilterMode:     netfilterOn,
 	}
 
+	// Port events can arrive before the first Set.
+	if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
+		t.Fatal(err)
+	}
+	if linuxRouter.magicsockPortV4 != 0 || linuxRouter.synologyPortV4 != 41641 {
+		t.Fatal("early port event must retain intent without recording an installed rule")
+	}
 	if err := rtr.Set(cfg); err != nil {
 		t.Fatalf("initial router Set: %v", err)
 	}
@@ -631,6 +638,78 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 		t.Fatal(err)
 	}
 	nfr := fake.nfr.(*fakeIPTablesRunner)
+
+	input := nfr.ipt4["filter/ts-input"]
+	cgnat := slices.Index(input, "! -i tailscale0 -s 100.64.0.0/10 -j DROP")
+	udp := slices.Index(input, buildMagicsockPortRule(41641))
+	if cgnat < 0 || udp < 0 || cgnat > udp {
+		t.Fatal("early port event changed the expected CGNAT-before-UDP order")
+	}
+
+	// Keep the hooks while removing one managed rule, as a partial DSM
+	// reload can do. The first worker cycle must restore exactly that row.
+	for _, tc := range []struct {
+		name        string
+		ipt         map[string][]string
+		chain, rule string
+	}{
+		{"mark", nfr.ipt4, "filter/ts-forward", "-i tailscale0 -j MARK --set-mark 0x40000/0xff0000"},
+		{"stateful", nfr.ipt4, "filter/ts-forward", "-o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP"},
+		{"snat", nfr.ipt4, "nat/ts-postrouting", "-m mark --mark 0x40000/0xff0000 -j MASQUERADE"},
+		{"port", nfr.ipt4, "filter/ts-input", buildMagicsockPortRule(41641)},
+		{"loopback", nfr.ipt4, "filter/ts-input", "-i lo -s 100.101.102.104 -j ACCEPT"},
+		{"cgnat", nfr.ipt4, "filter/ts-input", "! -i tailscale0 -s 100.64.0.0/10 -j DROP"},
+		{"ipv4-save", nfr.ipt4, "mangle/OUTPUT", fakeConnmarkSave},
+		{"ipv4-restore", nfr.ipt4, "mangle/PREROUTING", fakeConnmarkRestore},
+		{"ipv6-save", nfr.ipt6, "mangle/OUTPUT", fakeConnmarkSave},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := fmt.Sprint(nfr.ipt4, nfr.ipt6)
+			row := slices.Index(tc.ipt[tc.chain], tc.rule)
+			if row < 0 {
+				t.Fatalf("fixture missing %s/%s", tc.chain, tc.rule)
+			}
+			original := slices.Clone(tc.ipt[tc.chain])
+			t.Cleanup(func() { tc.ipt[tc.chain] = original })
+			tc.ipt[tc.chain] = slices.Delete(tc.ipt[tc.chain], row, row+1)
+			rebuildsBefore := nfr.addChainsCalls
+			if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != want {
+				t.Fatalf("repair did not restore the complete expected state")
+			}
+			mangleCalls := nfr.addConnmarkSaveCalls
+			if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if nfr.addChainsCalls != rebuildsBefore || nfr.addConnmarkSaveCalls != mangleCalls {
+				t.Fatal("targeted repair or its healthy follow-up rebuilt the firewall")
+			}
+		})
+	}
+
+	t.Run("port_change_retry", func(t *testing.T) {
+		failed := errors.New("mock UDP rule write failed")
+		nfr.failInitialRule, nfr.initialRuleErr = "port", failed
+		if err := linuxRouter.updateMagicsockPort(41643, "udp4"); !errors.Is(err, failed) {
+			t.Fatalf("port update error = %v, want %v", err, failed)
+		}
+		if linuxRouter.magicsockPortV4 != 41641 || linuxRouter.synologyPortV4 != 41643 {
+			t.Fatal("failed write lost desired port or promoted the recorded installed port")
+		}
+		nfr.initialRuleErr = nil
+		if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41641)) ||
+			!slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41643)) {
+			t.Fatal("retry did not install the desired port")
+		}
+		if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	// Simulate DSM replacing the filter and NAT tables after tailscaled
 	// completed its initial router configuration.
@@ -690,7 +769,7 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
 		t.Fatalf("retrying partial reconstruction: %v", err)
 	}
-	if nfr.addChainsCalls != addChainsBefore+1 || linuxRouter.netfilterRepairPending {
+	if nfr.addChainsCalls != addChainsBefore || linuxRouter.netfilterRepairPending {
 		t.Fatal("partial reconstruction was not retried and cleared")
 	}
 
@@ -698,7 +777,7 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
 		t.Fatalf("checking healthy netfilter: %v", err)
 	}
-	if nfr.addChainsCalls != addChainsBefore+1 {
+	if nfr.addChainsCalls != addChainsBefore {
 		t.Fatal("healthy netfilter was rebuilt")
 	}
 
@@ -801,6 +880,72 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
 	}
 }
 
+func TestSynologyPortUpdateAfterBlockedTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       preftype.NetfilterMode
+		newBackend string
+	}{
+		{name: "off", mode: netfilterOff},
+		{name: "nodivert", mode: netfilterNoDivert},
+		{name: "backend", mode: netfilterOn, newBackend: "nftables"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
+			bus := eventbustest.NewBus(t)
+			fake := NewFakeOS(t)
+			rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := rtr.(*linuxRouter)
+			nfr := fake.nfr.(*fakeIPTablesRunner)
+			r.nfr = nfr
+			if err := r.Up(); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &Config{NetfilterMode: netfilterOn}
+			if err := r.Set(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.updateMagicsockPort(41641, "udp4"); err != nil {
+				t.Fatal(err)
+			}
+			before := fmt.Sprint(nfr.ipt4, nfr.ipt6)
+			probeErr := errors.New("mock DSM table unreadable")
+			nfr.hookProbeErr = probeErr
+			cfg.NetfilterMode, cfg.NetfilterKind = tc.mode, tc.newBackend
+			if err := r.Set(cfg); !errors.Is(err, probeErr) {
+				t.Fatalf("transition error = %v, want %v", err, probeErr)
+			}
+			if err := r.updateMagicsockPort(41642, "udp4"); err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != before {
+				t.Fatal("port update mutated the firewall after blocked teardown")
+			}
+			if r.synologyPortV4 != 41642 || r.magicsockPortV4 != 41641 {
+				t.Fatal("port update lost intent or falsely recorded installation")
+			}
+
+			nfr.hookProbeErr = nil
+			cfg.NetfilterKind = ""
+			if tc.newBackend == "" {
+				if err := r.Set(cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.NetfilterMode = netfilterOn
+			if err := r.Set(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if r.magicsockPortV4 != 41642 || !slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41642)) {
+				t.Fatal("verified re-enable did not use the newest desired port")
+			}
+		})
+	}
+}
+
 type synologyTeardownReadFailure struct {
 	*fakeIPTablesRunner
 }
@@ -890,6 +1035,33 @@ func TestSynologyNetfilterReadFailureKeepsRoutingCleanup(t *testing.T) {
 	slices.Sort(fake.ruleDeletes)
 	if !slices.Equal(fake.ruleDeletes, wantDeletes) {
 		t.Errorf("Close issued %v policy-rule deletes, want %v", fake.ruleDeletes, wantDeletes)
+	}
+}
+
+func TestSynologyCloseOffAllowsVerifiedConnmarkRemoval(t *testing.T) {
+	tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
+	bus := eventbustest.NewBus(t)
+	fake := NewFakeOS(t)
+	rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rtr.(*linuxRouter)
+	nfr := fake.nfr.(*fakeIPTablesRunner)
+	r.nfr = nfr
+	if err := r.Up(); err != nil {
+		t.Fatal(err)
+	}
+	// Model an outstanding placement error while already off.
+	// Managed observation fails, but exact physical deletion can proceed.
+	nfr.connmarkPlacementErr = errors.New("mock unresolved DSM connmark placement")
+	foreign := "-p tcp -j ACCEPT"
+	nfr.ipt4["mangle/PREROUTING"] = []string{foreign, fakeConnmarkRestore}
+	if err := r.Close(); err != nil {
+		t.Fatalf("close while off: %v", err)
+	}
+	if got := nfr.ipt4["mangle/PREROUTING"]; !slices.Equal(got, []string{foreign}) {
+		t.Fatalf("close removed the wrong mangle rules: %q", got)
 	}
 }
 
@@ -1006,14 +1178,14 @@ func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
 				}
 				nfr.hookProbeErr = nil
 			}
-			if r.netfilterMode != netfilterOn || r.netfilterRepairPending || nfr.addChainsCalls != starts+1 {
+			if !tt.postErr && (r.netfilterMode != netfilterOn || r.netfilterRepairPending || nfr.addChainsCalls != starts) {
 				t.Fatal("initial failed setup was not fully repaired")
 			}
 			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if nfr.addChainsCalls != starts+1 {
-				t.Fatal("healthy follow-up probe repeated completed writes")
+			if nfr.addChainsCalls != starts || r.netfilterMode != netfilterOn || r.netfilterRepairPending {
+				t.Fatal("verified follow-up repeated writes or did not update router state")
 			}
 
 			for _, rule := range []iptRule{
@@ -1087,6 +1259,7 @@ type fakeIPTablesRunner struct {
 	failInitialRule       string
 	initialRuleErr        error
 	connmarkErr           error
+	connmarkPlacementErr  error
 	addConnmarkSaveCalls  int
 	addExternalCGNATCalls int
 }
@@ -1467,13 +1640,16 @@ func (n *fakeIPTablesRunner) DelMagicsockPortRule(port uint16, network string) e
 	return nil
 }
 
+const fakeConnmarkSave = "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
+const fakeConnmarkRestore = "-m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+
 func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
 	n.addConnmarkSaveCalls++
 	if n.connmarkErr != nil {
 		return n.connmarkErr
 	}
 	// PREROUTING rule: restore mark from conntrack
-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+	prerouteRule := fakeConnmarkRestore
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		if slices.Contains(ipt["mangle/PREROUTING"], prerouteRule) {
 			continue
@@ -1484,7 +1660,7 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
 	}
 
 	// OUTPUT rule: save mark to conntrack for NEW connections
-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
+	outputRule := fakeConnmarkSave
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		if slices.Contains(ipt["mangle/OUTPUT"], outputRule) {
 			continue
@@ -1497,12 +1673,12 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
 }
 
 func (n *fakeIPTablesRunner) DelConnmarkSaveRule() error {
-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
+	prerouteRule := fakeConnmarkRestore
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		deleteRule(n, ipt, "mangle/PREROUTING", prerouteRule) // ignore errors
 	}
 
-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
+	outputRule := fakeConnmarkSave
 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
 		deleteRule(n, ipt, "mangle/OUTPUT", outputRule) // ignore errors
 	}
@@ -1558,6 +1734,118 @@ func (n *fakeIPTablesRunner) DelExternalCGNATRules(mode linuxfw.CGNATMode, tunna
 func (n *fakeIPTablesRunner) HasIPV6() bool       { return !n.noV6 }
 func (n *fakeIPTablesRunner) HasIPV6NAT() bool    { return true }
 func (n *fakeIPTablesRunner) HasIPV6Filter() bool { return true }
+
+func (n *fakeIPTablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, _ *linuxfw.SynologyRuleConfig) error {
+	if _, err := n.HasTailscaleHooks(); err != nil {
+		return err
+	}
+	if ownHooks {
+		if err := n.DelHooks(n.t.Logf); err != nil {
+			return err
+		}
+	}
+	if removeChains {
+		if err := n.DelChains(); err != nil {
+			return err
+		}
+	}
+	return n.DelConnmarkSaveRule()
+}
+
+func (n *fakeIPTablesRunner) CheckSynologyConnmark() (bool, error) {
+	if n.connmarkPlacementErr != nil {
+		return false, n.connmarkPlacementErr
+	}
+	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+		if !slices.Contains(ipt["mangle/OUTPUT"], fakeConnmarkSave) ||
+			!slices.Contains(ipt["mangle/PREROUTING"], fakeConnmarkRestore) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ReconcileSynologyRules models the backend contract for router tests. The
+// production parser, ownership checks and mutation fences are tested in linuxfw.
+func (n *fakeIPTablesRunner) ReconcileSynologyRules(cfg linuxfw.SynologyRuleConfig, _ *linuxfw.SynologyRuleConfig) error {
+	return n.reconcileSynologyRules(cfg, true)
+}
+
+func (n *fakeIPTablesRunner) SetSynologyNoDivertRules(cfg linuxfw.SynologyRuleConfig) error {
+	return n.reconcileSynologyRules(cfg, false)
+}
+
+func (n *fakeIPTablesRunner) reconcileSynologyRules(cfg linuxfw.SynologyRuleConfig, attach bool) error {
+	complete, err := n.HasTailscaleHooks()
+	if err != nil {
+		return err
+	}
+	if attach && !complete {
+		if n.addChainsErr != nil {
+			return n.addChainsErr
+		}
+		n.addChainsCalls++
+		if err := n.AddHooks(); err != nil {
+			return err
+		}
+	}
+	for family, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+		forward := []string{
+			fmt.Sprintf("-i %s -j MARK --set-mark %s/%s", cfg.Tunnel, tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask),
+			fmt.Sprintf("-m mark --mark %s/%s -j ACCEPT", tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask),
+		}
+		if family == 0 {
+			forward = append(forward, fmt.Sprintf("-o %s -s %s -j DROP", cfg.Tunnel, tsaddr.CGNATRange()))
+		}
+		if cfg.Stateful {
+			forward = append(forward, fmt.Sprintf("-o %s -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP", cfg.Tunnel))
+		}
+		forward = append(forward, fmt.Sprintf("-o %s -j ACCEPT", cfg.Tunnel))
+		var input, snat []string
+		for _, addr := range cfg.LocalAddrs {
+			if addr.Is6() == (family == 1) {
+				input = append(input, fmt.Sprintf("-i lo -s %s -j ACCEPT", addr))
+			}
+		}
+		input = append(input, fmt.Sprintf("-i %s -j ACCEPT", cfg.Tunnel))
+		port := cfg.PortV6
+		if family == 0 {
+			port = cfg.PortV4
+			rules, err := buildExternalCGNATRules(cfg.CGNAT, cfg.Tunnel)
+			if err != nil {
+				return err
+			}
+			for _, rule := range rules {
+				input = append(input, rule.rule)
+			}
+		}
+		if port != 0 {
+			input = append(input, buildMagicsockPortRule(port))
+		}
+		if cfg.SNAT {
+			snat = []string{fmt.Sprintf("-m mark --mark %s/%s -j MASQUERADE", tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask)}
+		}
+		if n.initialRuleErr != nil && n.failInitialRule != "connmark" &&
+			(n.failInitialRule != "loopback" || len(cfg.LocalAddrs) != 0) {
+			if n.failInitialRule == "port" {
+				ipt["filter/ts-input"] = slices.DeleteFunc(ipt["filter/ts-input"], func(row string) bool {
+					return strings.HasPrefix(row, "-p udp --dport ")
+				})
+			}
+			return n.initialRuleErr
+		}
+		ipt["filter/ts-input"] = input
+		ipt["filter/ts-forward"] = forward
+		ipt["nat/ts-postrouting"] = snat
+	}
+	if complete, _ := n.CheckSynologyConnmark(); attach && !complete {
+		if err := n.AddConnmarkSaveRule(); err != nil {
+			return err
+		}
+	}
+	_, err = n.HasTailscaleHooks()
+	return err
+}
 
 func (n *fakeIPTablesRunner) HasTailscaleHooks() (bool, error) {
 	n.hookProbeCalls++
