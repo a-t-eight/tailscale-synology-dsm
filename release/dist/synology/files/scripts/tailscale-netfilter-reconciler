@@ -11,9 +11,15 @@ PKGVAR="${TAILSCALE_RECONCILER_PKGVAR:-${SYNOPKG_PKGVAR:-${PKG_ROOT}/var}}"
 
 TAILSCALE_BIN="${TAILSCALE_RECONCILER_TAILSCALE_BIN:-${SYNOPKG_PKGDEST:-${PKG_ROOT}/target}/bin/tailscale}"
 SOCKET_FILE="${TAILSCALE_RECONCILER_SOCKET_FILE:-${PKGVAR}/tailscaled.sock}"
-RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-/run/tailscale-synology}"
+TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
+RUNTIME_DIR="/run/tailscale-synology"
 
-PID_FILE="${TAILSCALE_RECONCILER_PID_FILE:-${RUNTIME_DIR}/reconciler.pid}"
+if [ "${TEST_MODE}" = "1" ]; then
+    RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-}"
+fi
+
+PID_FILE="${RUNTIME_DIR}/reconciler.pid"
+HEALTH_FILE="${RUNTIME_DIR}/reconciler.health"
 LOGGER_BIN="${TAILSCALE_RECONCILER_LOGGER_BIN:-/usr/bin/logger}"
 LOGGER_TAG="tailscale-netfilter-reconciler"
 
@@ -21,7 +27,6 @@ BOOT_PHASE_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_SECONDS:-120}"
 BOOT_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL:-2}"
 STEADY_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_STEADY_INTERVAL:-30}"
 
-TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
 TEST_MAX_ITERATIONS="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS:-0}"
 TEST_NO_SLEEP="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP:-0}"
 
@@ -29,6 +34,9 @@ STOP_REQUESTED=0
 CHILD_PID=""
 LAST_STATE=""
 LAST_PHASE=""
+COMPLETED_ITERATIONS=0
+FAILED_ITERATIONS=0
+HEALTH_WRITE_FAILED=0
 
 
 log_message() {
@@ -145,17 +153,78 @@ stop_child() {
 }
 
 
-cleanup_pid_file() {
-    local stored_pid=""
+runtime_owner_is_root() {
+    [ "${TEST_MODE}" = "1" ] || [ "$(stat -c '%u:%g' -- "$1")" = "0:0" ]
+}
 
-    if [ -r "${PID_FILE}" ]; then
-        IFS= read -r stored_pid <"${PID_FILE}" ||
-            stored_pid=""
 
-        if [ "${stored_pid}" = "$$" ]; then
-            rm -f -- "${PID_FILE}"
-        fi
+runtime_dir_is_secure() {
+    [ -n "${RUNTIME_DIR}" ] &&
+        [ -d "${RUNTIME_DIR}" ] &&
+        [ ! -L "${RUNTIME_DIR}" ] &&
+        [ "$(stat -c %a -- "${RUNTIME_DIR}")" = "700" ] &&
+        runtime_owner_is_root "${RUNTIME_DIR}"
+}
+
+
+runtime_file_is_private() {
+    local path="$1"
+
+    [ -f "${path}" ] &&
+        [ ! -L "${path}" ] &&
+        [ "$(stat -c '%a:%h' -- "${path}")" = "600:1" ]
+}
+
+
+runtime_file_is_secure() {
+    runtime_file_is_private "$1" && runtime_owner_is_root "$1"
+}
+
+
+write_health() {
+    local status="$1"
+    local temporary
+
+    runtime_dir_is_secure || return 1
+
+    if [ -e "${HEALTH_FILE}" ] || [ -L "${HEALTH_FILE}" ]; then
+        runtime_file_is_secure "${HEALTH_FILE}" || return 1
     fi
+
+    temporary="$(
+        umask 077
+        mktemp "${HEALTH_FILE}.tmp.XXXXXX"
+    )" || return 1
+
+    if runtime_file_is_private "${temporary}" &&
+        { runtime_owner_is_root "${temporary}" || chown root:root "${temporary}"; } &&
+        printf '%s %s %s %s\n' "$$" "${COMPLETED_ITERATIONS}" "${FAILED_ITERATIONS}" "${status}" >"${temporary}" &&
+        mv -f -- "${temporary}" "${HEALTH_FILE}"; then
+        return 0
+    fi
+
+    if runtime_dir_is_secure && runtime_file_is_private "${temporary}"; then
+        rm -f -- "${temporary}"
+    fi
+    return 1
+}
+
+
+cleanup_runtime_state() {
+    local path
+    local stored_pid
+
+    runtime_dir_is_secure || return 0
+
+    # Remove health before the PID handoff so the supervisor still recognizes
+    # this worker while it cleans up.
+    for path in "${HEALTH_FILE}" "${PID_FILE}"; do
+        runtime_file_is_secure "${path}" || continue
+        IFS=' ' read -r stored_pid _ <"${path}" || continue
+        if [ "${stored_pid}" = "$$" ]; then
+            rm -f -- "${path}"
+        fi
+    done
 }
 
 
@@ -208,6 +277,18 @@ reconcile_once() {
         return 0
     fi
 
+    COMPLETED_ITERATIONS=$((COMPLETED_ITERATIONS + 1))
+    if [ "${status}" -ne 0 ]; then
+        FAILED_ITERATIONS=$((FAILED_ITERATIONS + 1))
+    fi
+
+    if write_health "${status}"; then
+        HEALTH_WRITE_FAILED=0
+    elif [ "${HEALTH_WRITE_FAILED}" -eq 0 ]; then
+        log_message WARNING "could not write netfilter reconciler health state"
+        HEALTH_WRITE_FAILED=1
+    fi
+
     if [ "${status}" -ne 0 ]; then
         if [ "${LAST_STATE}" != "failed" ]; then
             log_message WARNING \
@@ -229,13 +310,17 @@ main() {
     local elapsed
     local phase
     local interval
-    local iterations=0
 
     validate_configuration ||
         return 1
 
     trap handle_stop TERM INT HUP
-    trap cleanup_pid_file EXIT
+    trap cleanup_runtime_state EXIT
+
+    if ! write_health 0; then
+        log_message ERROR "cannot initialize netfilter reconciler health state"
+        return 1
+    fi
 
     start_epoch="$(date +%s)"
 
@@ -262,11 +347,9 @@ main() {
 
         reconcile_once
 
-        iterations=$((iterations + 1))
-
         if [ "${TEST_MODE}" = "1" ] &&
             [ "${TEST_MAX_ITERATIONS}" -gt 0 ] &&
-            [ "${iterations}" -ge "${TEST_MAX_ITERATIONS}" ]
+            [ "${COMPLETED_ITERATIONS}" -ge "${TEST_MAX_ITERATIONS}" ]
         then
             break
         fi

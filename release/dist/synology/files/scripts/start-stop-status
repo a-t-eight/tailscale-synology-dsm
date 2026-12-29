@@ -62,8 +62,14 @@ TUN_WAIT_ATTEMPTS="${TAILSCALE_SYNOLOGY_TUN_WAIT_ATTEMPTS:-10}"
 TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
 
 RECONCILER_SCRIPT="${PKG_ROOT}/scripts/tailscale-netfilter-reconciler"
-RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-/run/tailscale-synology}"
+RECONCILER_RUNTIME_DIR="/run/tailscale-synology"
+
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+    RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-}"
+fi
+
 RECONCILER_PID_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.pid"
+RECONCILER_HEALTH_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.health"
 # Used only for safe cleanup of state left by older releases.
 RECONCILER_PENDING_FILE="${RECONCILER_RUNTIME_DIR}/repair.pending"
 
@@ -1122,19 +1128,31 @@ reconciler_runtime_dir_is_secure() {
 }
 
 
-reconciler_runtime_file_is_secure() {
+reconciler_runtime_file_is_private() {
     local path="$1"
 
     [ -f "${path}" ] &&
         [ ! -L "${path}" ] &&
-        [ "$(stat -c %h -- "${path}")" = "1" ] &&
-        [ "$(stat -c %a -- "${path}")" = "600" ] &&
-        reconciler_runtime_owner_is_root "${path}"
+        [ "$(stat -c '%a:%h' -- "${path}")" = "600:1" ]
+}
+
+
+reconciler_runtime_file_is_secure() {
+    reconciler_runtime_file_is_private "$1" && reconciler_runtime_owner_is_root "$1"
+}
+
+
+reconciler_runtime_health_temp_is_secure() {
+    reconciler_runtime_file_is_private "$1" || return 1
+
+    # The worker may be killed before changing its temporary file's group.
+    [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ] || [ "$(stat -c %u -- "$1")" = "0" ]
 }
 
 
 ensure_reconciler_runtime_dir() {
     [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+    [ -n "${RECONCILER_RUNTIME_DIR}" ] || return 1
 
     if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
         [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
@@ -1146,18 +1164,41 @@ ensure_reconciler_runtime_dir() {
 }
 
 
-cleanup_stale_reconciler_pid() {
+cleanup_stale_reconciler_state() {
+    local path
+    local files=()
+
     [ "$(id -u 2>/dev/null)" = "0" ] || return 1
 
-    if [ ! -e "${RECONCILER_PID_FILE}" ] &&
-        [ ! -L "${RECONCILER_PID_FILE}" ]; then
+    if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
+        [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
         return 0
     fi
 
     reconciler_runtime_dir_is_secure || return 1
-    reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
-    reconciler_pid >/dev/null 2>&1 && return 0
-    rm -f -- "${RECONCILER_PID_FILE}"
+    reconciler_status && return 1
+
+    # A SIGKILL can interrupt the worker between creating and renaming its
+    # temporary health file. Validate all stale files before removing them.
+    for path in "${RECONCILER_PID_FILE}" "${RECONCILER_HEALTH_FILE}" "${RECONCILER_HEALTH_FILE}.tmp."??????; do
+        if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then
+            continue
+        fi
+
+        case "${path}" in
+        "${RECONCILER_HEALTH_FILE}.tmp."??????)
+            reconciler_runtime_health_temp_is_secure "${path}" || return 1
+            ;;
+        *)
+            reconciler_runtime_file_is_secure "${path}" || return 1
+            ;;
+        esac
+        files+=("${path}")
+    done
+
+    if [ "${#files[@]}" -gt 0 ]; then
+        rm -f -- "${files[@]}"
+    fi
 }
 
 
@@ -1169,9 +1210,7 @@ cleanup_reconciler_runtime_dir() {
         return 0
     fi
 
-    reconciler_runtime_dir_is_secure || return 1
-    reconciler_status && return 1
-    cleanup_stale_reconciler_pid || return 1
+    cleanup_stale_reconciler_state || return 1
 
     if [ -e "${RECONCILER_PENDING_FILE}" ] ||
         [ -L "${RECONCILER_PENDING_FILE}" ]; then
@@ -1258,14 +1297,15 @@ start_reconciler() {
         return 1
     }
 
-    cleanup_stale_reconciler_pid ||
+    cleanup_stale_reconciler_state || {
+        log_message ERROR "cannot clean stale netfilter reconciler state"
         return 1
+    }
 
     TAILSCALE_RECONCILER_PKGVAR="${PKGVAR}" \
     TAILSCALE_RECONCILER_RUNTIME_DIR="${RECONCILER_RUNTIME_DIR}" \
     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TAILSCALE_BIN}" \
     TAILSCALE_RECONCILER_SOCKET_FILE="${SOCKET_FILE}" \
-    TAILSCALE_RECONCILER_PID_FILE="${RECONCILER_PID_FILE}" \
         "${RECONCILER_SCRIPT}" &
 
     pid=$!
@@ -1281,7 +1321,7 @@ start_reconciler() {
         terminate_reconciler_process "${pid}" 2 ||
             log_message ERROR \
                 "cannot stop reconciler after PID-state failure"
-        cleanup_stale_reconciler_pid ||
+        cleanup_stale_reconciler_state ||
             true
         return 1
     fi
@@ -1313,7 +1353,7 @@ start_reconciler() {
         log_message ERROR \
             "cannot stop unstable netfilter reconciler"
 
-    cleanup_stale_reconciler_pid ||
+    cleanup_stale_reconciler_state ||
         true
 
     return 1
@@ -1324,7 +1364,7 @@ stop_reconciler() {
     local pid=""
 
     pid="$(reconciler_pid)" || {
-        cleanup_stale_reconciler_pid
+        cleanup_stale_reconciler_state
         return $?
     }
 
@@ -1337,7 +1377,7 @@ stop_reconciler() {
         return 1
     }
 
-    cleanup_stale_reconciler_pid ||
+    cleanup_stale_reconciler_state ||
         return 1
 
     return 0
@@ -1463,13 +1503,8 @@ stop)
     STOP_STATUS=0
 
     if [ "$(id -u 2>/dev/null)" = "0" ]; then
-        if reconciler_status; then
-            stop_reconciler ||
-                STOP_STATUS=1
-        else
-            cleanup_stale_reconciler_pid ||
-                STOP_STATUS=1
-        fi
+        stop_reconciler ||
+            STOP_STATUS=1
     fi
 
     if daemon_status; then

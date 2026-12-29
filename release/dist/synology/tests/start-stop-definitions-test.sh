@@ -151,6 +151,7 @@ env \
             "$BOOTSTRAP_STATE_FILE" \
             "$RECONCILER_RUNTIME_DIR" \
             "$RECONCILER_PID_FILE" \
+            "$RECONCILER_HEALTH_FILE" \
             "$RECONCILER_PENDING_FILE" \
             "$SOCKET_FILE" \
             "${RECONCILER_LOG_FILE-unset}"
@@ -196,6 +197,14 @@ env \
             exit 44
         fi
 
+        printf "%s 1 0 0\n" "$$" >"$RECONCILER_HEALTH_FILE"
+        chmod 0600 "$RECONCILER_HEALTH_FILE"
+        if cleanup_stale_reconciler_state >/dev/null 2>&1 ||
+            [ ! -f "$RECONCILER_HEALTH_FILE" ] || [ ! -f "$RECONCILER_PID_FILE" ]; then
+            printf "ERROR: stale-state cleanup accepted a live reconciler\n" >&2
+            exit 64
+        fi
+
         printf "identity-checks-pass\n"
 
         PROC_ROOT=/proc
@@ -226,6 +235,11 @@ env \
         if start_reconciler 2>/dev/null; then
             printf "ERROR: short-lived reconciler passed startup stability check\n" >&2
             exit 45
+        fi
+
+        if [ -e "$RECONCILER_HEALTH_FILE" ]; then
+            printf "ERROR: startup left stale health state\n" >&2
+            exit 65
         fi
 
         printf "stability-check-pass\n"
@@ -278,7 +292,9 @@ env \
             command sleep 0.01
         done
         printf "%s\n" "$sigkill_pid" >"$RECONCILER_PID_FILE"
-        chmod 0600 "$RECONCILER_PID_FILE"
+        printf "%s 2 1 7\n" "$sigkill_pid" >"$RECONCILER_HEALTH_FILE"
+        printf "partial\n" >"$RECONCILER_HEALTH_FILE.tmp.stale1"
+        chmod 0600 "$RECONCILER_PID_FILE" "$RECONCILER_HEALTH_FILE" "$RECONCILER_HEALTH_FILE.tmp.stale1"
 
         sleep() {
             return 0
@@ -292,8 +308,9 @@ env \
         unset -f sleep
         wait "$sigkill_pid" >/dev/null 2>&1 || true
 
-        if [ "$stop_status" -ne 0 ] || [ -e "$RECONCILER_PID_FILE" ]; then
-            printf "ERROR: SIGKILL shutdown did not observe exit before cleanup\n" >&2
+        if [ "$stop_status" -ne 0 ] || [ -e "$RECONCILER_PID_FILE" ] ||
+            [ -e "$RECONCILER_HEALTH_FILE" ] || [ -e "$RECONCILER_HEALTH_FILE.tmp.stale1" ]; then
+            printf "ERROR: SIGKILL shutdown did not clean stale PID and health state after exit\n" >&2
             exit 62
         fi
 
@@ -391,7 +408,9 @@ env \
         printf "999999\n" >"$RECONCILER_PID_FILE"
         chmod 0600 "$RECONCILER_PID_FILE"
         printf "pending\n" >"$RECONCILER_PENDING_FILE"
-        chmod 0600 "$RECONCILER_PENDING_FILE"
+        printf "999999 3 1 0\n" >"$RECONCILER_HEALTH_FILE"
+        printf "partial\n" >"$RECONCILER_HEALTH_FILE.tmp.stale1"
+        chmod 0600 "$RECONCILER_PENDING_FILE" "$RECONCILER_HEALTH_FILE" "$RECONCILER_HEALTH_FILE.tmp.stale1"
 
         cleanup_reconciler_runtime_dir
 
@@ -402,6 +421,49 @@ env \
 
         mkdir -p "$RECONCILER_RUNTIME_DIR"
         chmod 0700 "$RECONCILER_RUNTIME_DIR"
+        printf "protected\n" >"$2/protected-health"
+        chmod 0600 "$2/protected-health"
+        printf "999999 3 1 0\n" >"$RECONCILER_HEALTH_FILE"
+        chmod 0600 "$RECONCILER_HEALTH_FILE"
+        for unsafe in symlink hardlink mode; do
+            temporary="$RECONCILER_HEALTH_FILE.tmp.stale1"
+            case "$unsafe" in
+            symlink) ln -s "$2/protected-health" "$temporary" ;;
+            hardlink) ln "$2/protected-health" "$temporary" ;;
+            mode) install -m 0644 "$2/protected-health" "$temporary" ;;
+            esac
+            if cleanup_reconciler_runtime_dir || [ ! -e "$temporary" ] ||
+                [ ! -e "$RECONCILER_HEALTH_FILE" ] || [ "$(cat "$2/protected-health")" != protected ]; then
+                printf "ERROR: lifecycle mutated unsafe temporary health state (%s)\n" "$unsafe" >&2
+                exit 66
+            fi
+            rm -f "$temporary"
+        done
+        rm -f "$RECONCILER_HEALTH_FILE"
+
+        printf "partial\n" >"$temporary"
+        chmod 0600 "$temporary"
+        if ! (
+            TAILSCALE_SYNOLOGY_TEST_MODE=0
+            stat() {
+                case "$2" in
+                %u) printf "0\n" ;;
+                %g)
+                    if [ "$4" = "$temporary" ]; then
+                        printf "65534\n"
+                    else
+                        printf "0\n"
+                    fi
+                    ;;
+                *) command stat "$@" ;;
+                esac
+            }
+            cleanup_stale_reconciler_state
+        ) || [ -e "$temporary" ]; then
+            printf "ERROR: lifecycle left a root-owned temporary file with a non-root group\n" >&2
+            exit 67
+        fi
+
         ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_PENDING_FILE"
 
         if ! ensure_reconciler_runtime_dir; then
@@ -584,6 +646,7 @@ printf '%s\n' \
     "${TEST_ROOT}/package/conf/root-control/root-bootstrap.state" \
     "${TEST_ROOT}/run/tailscale-synology" \
     "${TEST_ROOT}/run/tailscale-synology/reconciler.pid" \
+    "${TEST_ROOT}/run/tailscale-synology/reconciler.health" \
     "${TEST_ROOT}/run/tailscale-synology/repair.pending" \
     "${TEST_ROOT}/pkgvar/tailscaled.sock" \
     unset \

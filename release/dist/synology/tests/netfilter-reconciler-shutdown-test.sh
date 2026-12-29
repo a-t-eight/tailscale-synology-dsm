@@ -46,18 +46,20 @@ chmod 0755 "${TEST_ROOT}/tailscale"
 for block_request in 0 1; do
     request_pid_file="${TEST_ROOT}/request-pid"
     pid_file="${TEST_ROOT}/reconciler.pid"
+    health_file="${TEST_ROOT}/reconciler.health"
     rm -f -- "${request_pid_file}"
 
     MOCK_ROOT="${TEST_ROOT}" \
     MOCK_BLOCK_REQUEST="${block_request}" \
     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
     TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
-    TAILSCALE_RECONCILER_PID_FILE="${pid_file}" \
+    TAILSCALE_RECONCILER_RUNTIME_DIR="${TEST_ROOT}" \
+    TAILSCALE_SYNOLOGY_TEST_MODE=1 \
     TAILSCALE_RECONCILER_LOGGER_BIN=/bin/true \
     TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL=30 \
         bash "${RECONCILER}" &
     RUNNER_PID=$!
-    printf '%s\n' "${RUNNER_PID}" >"${pid_file}"
+    (umask 077 && printf '%s\n' "${RUNNER_PID}" >"${pid_file}")
 
     for ((attempt = 0; attempt < 50; attempt++)); do
         children=()
@@ -80,8 +82,12 @@ for block_request in 0 1; do
     request_pid="$(cat "${request_pid_file}")"
     if [ "${block_request}" = 1 ]; then
         [ "${request_pid}" = "${CHILD_PID}" ] || fail 'blocked child is not the request'
+        [ "$(cat "${health_file}")" = "${RUNNER_PID} 0 0 0" ] ||
+            fail 'a blocked request was counted as a completion'
     else
         [ "${request_pid}" != "${CHILD_PID}" ] || fail 'idle child is not the interval sleep'
+        [ "$(cat "${health_file}")" = "${RUNNER_PID} 1 0 0" ] ||
+            fail 'health state was not updated after the successful request'
     fi
 
     kill -TERM "${RUNNER_PID}"
@@ -99,6 +105,8 @@ for block_request in 0 1; do
     ! kill -0 "${CHILD_PID}" 2>/dev/null || fail 'child remained live after worker exit'
     CHILD_PID=""
     [ ! -e "${pid_file}" ] || fail 'worker left its owned PID file'
+    [ ! -e "${health_file}" ] || fail 'worker left its owned health file'
+    ! compgen -G "${health_file}.tmp.*" >/dev/null || fail 'worker left a temporary health file'
 done
 
 printf 'PASS: SIGTERM interrupts the worker during idle sleep and a blocked LocalAPI request\n'
