@@ -5,6 +5,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 import json
 import os
@@ -27,9 +28,28 @@ MANDATORY = 21244761
 WORKFLOW = 21299880
 ZERO_SHA = "0" * 40
 RELEASE_PATTERN = "refs/heads/release/*-synology"
+LEGACY_RELEASE_REF = "refs/heads/release/v1.98.9-synology"
 MANDATORY_RULES = {"deletion", "non_fast_forward", "required_linear_history", "required_signatures"}
 WORKFLOW_RULES = {"pull_request", "required_status_checks"}
 LOCK_RULES = (MANDATORY_RULES - {"required_linear_history"}) | {"update"}
+OWNER_BYPASS = [{"actor_id": OWNER_ID, "actor_type": "User", "bypass_mode": "always"}]
+LAYERED_WORKFLOW = [
+    {"type": "pull_request", "parameters": {
+        "allowed_merge_methods": ["squash", "rebase"],
+        "dismiss_stale_reviews_on_push": False,
+        "require_code_owner_review": False,
+        "require_extra_approval_for_unattributed_changes": False,
+        "require_last_push_approval": False,
+        "required_approving_review_count": 0,
+        "required_review_thread_resolution": True,
+        "required_reviewers": [],
+    }},
+    {"type": "required_status_checks", "parameters": {
+        "do_not_enforce_on_create": True,
+        "required_status_checks": [{"context": "synology-product"}],
+        "strict_required_status_checks_policy": False,
+    }},
+]
 RULESET_FIELDS = ("name", "target", "enforcement", "conditions", "bypass_actors", "rules")
 CONTROL = Path(__file__).resolve().parents[2]
 
@@ -123,8 +143,7 @@ def ruleset_settings(data):
     return settings
 
 
-def get_ruleset(identifier, bypass):
-    data = read(f"rulesets/{identifier}")
+def checked_ruleset(data, identifier, bypass):
     require(
         data["id"] == identifier and data["source_type"] == "Repository" and data["source"] == REPO
         and data["target"] == "branch" and data["enforcement"] == "active"
@@ -134,15 +153,18 @@ def get_ruleset(identifier, bypass):
     return ruleset_settings(data)
 
 
+def get_ruleset(identifier, bypass):
+    return checked_ruleset(read(f"rulesets/{identifier}"), identifier, bypass)
+
+
 def policy(settings):
     return {key: settings[key] for key in RULESET_FIELDS}
 
 
 def check_policy(mandatory, workflow):
-    owner_bypass = {"actor_id": OWNER_ID, "actor_type": "User", "bypass_mode": "always"}
     require(mandatory["bypass_actors"] == [] and rule_types(mandatory["rules"]) == Counter(MANDATORY_RULES),
             "mandatory ruleset must have the four integrity rules and no bypass")
-    require(workflow["bypass_actors"] == [owner_bypass] and rule_types(workflow["rules"]) == Counter(WORKFLOW_RULES),
+    require(workflow["bypass_actors"] == OWNER_BYPASS and rule_types(workflow["rules"]) == Counter(WORKFLOW_RULES),
             "workflow ruleset must require PR and CI with sole owner bypass")
     status = next(rule["parameters"] for rule in workflow["rules"] if rule["type"] == "required_status_checks")
     require([check["context"] for check in status["required_status_checks"]] == ["synology-product"]
@@ -154,6 +176,73 @@ def check_policy(mandatory, workflow):
                 and RELEASE_PATTERN in conditions["ref_name"]["include"]
                 and isinstance(conditions["ref_name"]["exclude"], list),
                 "release ruleset conditions differ")
+
+
+def literal_release_ref(ref):
+    return ref == LEGACY_RELEASE_REF or (
+        ".." not in ref and re.fullmatch(
+            r"refs/heads/release/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-r[1-9][0-9]*-synology", ref
+        ) is not None
+    )
+
+
+def normalize_conditions(settings):
+    conditions = settings["conditions"]
+    require(set(conditions) == {"ref_name"} and set(conditions["ref_name"]) == {"include", "exclude"},
+            "layered ruleset must use only ref-name conditions")
+    refs = conditions["ref_name"]
+    for field in ("include", "exclude"):
+        values = refs[field]
+        require(isinstance(values, list) and all(isinstance(value, str) for value in values)
+                and len(set(values)) == len(values), "layered ref membership must be an exact set")
+        refs[field] = sorted(values)
+    return refs
+
+
+def get_layered_policy(ids):
+    creation, lock, linear = ids
+    settings = {
+        MANDATORY: get_ruleset(MANDATORY, "never"),
+        WORKFLOW: get_ruleset(WORKFLOW, "always"),
+        creation: get_ruleset(creation, "always"),
+        lock: get_ruleset(lock, "never"),
+        linear: get_ruleset(linear, "never"),
+    }
+    refs = {identifier: normalize_conditions(row) for identifier, row in settings.items()}
+    for identifier in (MANDATORY, WORKFLOW, creation):
+        require(refs[identifier] == {"include": [RELEASE_PATTERN], "exclude": []},
+                f"ruleset {identifier} must cover the exact release wildcard without exclusions")
+    require(refs[lock]["include"] == [RELEASE_PATTERN] and not refs[linear]["exclude"]
+            and all(literal_release_ref(ref) for ref in refs[lock]["exclude"] + refs[linear]["include"]),
+            "layered update lock and linear enrollment must use exact release refs")
+    require(set(refs[lock]["exclude"]) <= set(refs[linear]["include"]),
+            "an update lock exclusion lacks linear enrollment")
+    expected = {
+        MANDATORY: [{"type": rule} for rule in sorted(MANDATORY_RULES - {"required_linear_history"})],
+        WORKFLOW: LAYERED_WORKFLOW,
+        creation: [{"type": "creation"}],
+        lock: [{"type": "update", "parameters": {"update_allows_fetch_and_merge": False}}],
+        linear: [{"type": "required_linear_history"}],
+    }
+    for identifier, rules in expected.items():
+        require(json.dumps(settings[identifier]["rules"], sort_keys=True) == json.dumps(rules, sort_keys=True)
+                and settings[identifier]["bypass_actors"] == (OWNER_BYPASS if identifier in {WORKFLOW, creation} else []),
+                f"layered ruleset {identifier} rules or bypass differ")
+    return settings
+
+
+def release_refs():
+    data, headers = api("GET", "git/matching-refs/" + quote("heads/release/", safe="") + "?per_page=100")
+    require(isinstance(data, list) and 'rel="next"' not in headers.get("link", ""),
+            "release ref inventory is incomplete")
+    refs = {}
+    for row in data:
+        ref = row["ref"]
+        require(isinstance(ref, str) and ref.startswith("refs/heads/release/") and ref not in refs
+                and row["object"]["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", row["object"]["sha"]),
+                "release ref inventory has unexpected or duplicate entries")
+        refs[ref] = row["object"]["sha"]
+    return refs
 
 
 class Preparation:
@@ -260,8 +349,9 @@ class Preparation:
     def absent_target(self):
         require(get_ref(self.target) is None, "target release ref already exists")
 
-    def effective(self, rulesets):
-        path = quote(self.branch, safe="")
+    def effective(self, rulesets, *, ref=None):
+        branch = ref.removeprefix("refs/heads/") if ref is not None else self.branch
+        path = quote(branch, safe="")
         rules, headers = api("GET", f"rules/branches/{path}?per_page=100")
         require('rel="next"' not in headers.get("link", ""), "effective protection list is incomplete")
         require(all(rule["ruleset_source"] == REPO and rule["ruleset_source_type"] == "Repository" for rule in rules),
@@ -286,7 +376,7 @@ class Preparation:
         require('rel="next"' not in headers.get("link", ""), "too many rule suites to attribute this request")
         return data, parsedate_to_datetime(headers["date"])
 
-    def creation_suite(self, baseline, result, rule_sets, *, failure=None):
+    def creation_suite(self, baseline, result, rule_sets, *, failure=None, owner_creation=None):
         previous, start = baseline
         previous_ids = {suite["id"] for suite in previous}
         identity = {
@@ -312,13 +402,18 @@ class Preparation:
                 evaluations = suite["rule_evaluations"]
                 actual = Counter((rule["rule_source"].get("id"), rule["rule_type"], rule["result"])
                                  for rule in evaluations)
-                receipt("rule-suite", id=suite["id"], ref=self.target, before_sha=ZERO_SHA, after_sha=self.base,
+                receipt("rule-suite", id=suite["id"], pushed_at=suite["pushed_at"], **identity,
                         result=suite["result"], evaluations=[{"ruleset_id": identifier, "type": rule, "result": state}
                                                             for identifier, rule, state in actual])
-                require(suite["result"] == result and actual == expected
-                        and all(rule["enforcement"] == "active" and rule["rule_source"]["type"] == "ruleset"
-                                for rule in evaluations), "creation rule suite differs from the expected rule results")
-                return
+                allowed = suite["result"] == result and actual == expected
+                if owner_creation is not None and suite["result"] == "bypass":
+                    bypassed = expected.copy()
+                    del bypassed[(owner_creation, "creation", "pass")]
+                    bypassed[(owner_creation, "creation", "fail")] = 1
+                    allowed = actual == bypassed
+                require(allowed and all(rule["enforcement"] == "active" and rule["rule_source"]["type"] == "ruleset"
+                                        for rule in evaluations), "creation rule suite differs from the expected rule results")
+                return suite["id"]
         raise Stop("no fresh, attributable rule suite for the exact creation")
 
     def post_ref(self):
@@ -455,6 +550,104 @@ class Preparation:
                     message += f" Preparation stopped with: {preparation_error}"
                 raise Stop(message) from None
 
+    def layered_effective(self, settings, *, ref=None):
+        creation, lock, linear = self.args.layered_rulesets
+        target = ref or self.target
+        ids = [MANDATORY, WORKFLOW, creation]
+        if target not in settings[lock]["conditions"]["ref_name"]["exclude"]:
+            ids.append(lock)
+        if target in settings[linear]["conditions"]["ref_name"]["include"]:
+            ids.append(linear)
+        return {identifier: settings[identifier]["rules"] for identifier in ids}
+
+    def layered_checkpoint(self, settings, refs, *, enrolled=False):
+        self.check_owner()
+        self.check_local()
+        self.lookup_work()
+        require(release_refs() == refs, "release ref inventory changed")
+        if enrolled:
+            _, _, linear = self.args.layered_rulesets
+            for ref in settings[linear]["conditions"]["ref_name"]["include"]:
+                if ref != self.target:
+                    self.effective(self.layered_effective(settings, ref=ref), ref=ref)
+        self.effective(self.layered_effective(settings))
+        require(get_layered_policy(self.args.layered_rulesets) == settings,
+                "layered ruleset settings changed concurrently")
+        require(get_ref(self.target) == refs.get(self.target), "target release ref changed")
+
+    def layered_membership(self, settings, identifier, field, refs):
+        desired = deepcopy(settings[identifier])
+        desired["conditions"]["ref_name"][field].append(self.target)
+        normalize_conditions(desired)
+        receipt("membership-planned", ref=self.target, ruleset_id=identifier,
+                conditions=desired["conditions"])
+        data, _ = api("PUT", f"rulesets/{identifier}", body={"conditions": desired["conditions"]})
+        reply = checked_ruleset(data, identifier, "never")
+        normalize_conditions(reply)
+        require(policy(reply) == policy(desired), "layered membership write did not return the exact policy")
+        updated = {**settings, identifier: reply}
+        self.layered_checkpoint(updated, refs, enrolled=True)
+        receipt("membership-verified", ref=self.target, ruleset_id=identifier, conditions=reply["conditions"])
+        return updated
+
+    def layered(self):
+        if not self.args.confirm_create:
+            return self.layered_run()
+        common = self.git(CONTROL, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        descriptor = os.open(common, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                flock(descriptor, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another layered writer holds the local repository lock") from None
+            self.layered_run()
+        finally:
+            os.close(descriptor)
+
+    def layered_run(self):
+        creation, lock, linear = self.args.layered_rulesets
+        settings = get_layered_policy(self.args.layered_rulesets)
+        refs = release_refs()
+        if self.target in refs or get_ref(self.target) is not None:
+            receipt("recovery-required", policy="layered", phase="existing-target", ref=self.target,
+                    base=self.base, ruleset_ids=self.args.layered_rulesets)
+            raise Stop("target release ref already exists; verify its exact creation suite and policy manually")
+        covered = {ref for ref in refs if re.fullmatch(r"refs/heads/release/[^/]*-synology", ref)}
+        roster = set(settings[linear]["conditions"]["ref_name"]["include"])
+        require(covered == roster == set(settings[lock]["conditions"]["ref_name"]["exclude"]),
+                "existing release refs, update lock exclusions and linear enrollments must match exactly")
+        self.layered_checkpoint(settings, refs, enrolled=True)
+        receipt("layered-policy-before", repository=REPO, repository_id=REPO_ID, owner=OWNER, owner_id=OWNER_ID,
+                ref=self.target, base=self.base, work_ref=self.work_ref, head=self.head, tree=self.tree,
+                evidence_sha256=self.args.expected_evidence_sha256, commit_ids=[line[0] for line in self.stack],
+                rulesets=settings, creation_id=creation, update_lock_id=lock, linear_id=linear, release_refs=refs,
+                mode="create" if self.args.confirm_create else "dry-run")
+        if not self.args.confirm_create:
+            receipt("dry-run-passed", ref=self.target, sha=self.base)
+            return
+
+        baseline = self.suites()
+        self.layered_checkpoint(settings, refs)
+        phase = "create"
+        suite_id = None
+        try:
+            receipt("creation-planned", ref=self.target, after_sha=self.base, before_sha=ZERO_SHA)
+            response = self.post_ref()
+            self.verify_created_ref(response)
+            suite_id = self.creation_suite(baseline, "pass", self.layered_effective(settings),
+                                           owner_creation=creation)
+            expected_refs = {**refs, self.target: self.base}
+            self.layered_checkpoint(settings, expected_refs)
+            phase = "enroll-linear"
+            settings = self.layered_membership(settings, linear, "include", expected_refs)
+            phase = "unlock"
+            self.layered_membership(settings, lock, "exclude", expected_refs)
+        except (Stop, KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError):
+            receipt("recovery-required", policy="layered", phase=phase, ref=self.target, base=self.base,
+                    ruleset_ids=self.args.layered_rulesets, creation_suite_id=suite_id)
+            raise
+        receipt("prepared", ref=self.target, sha=self.base, creation_suite_id=suite_id)
+
     def run(self):
         approval = self.args.approve_linear_history_exception
         require(not approval or (self.args.confirm_create and approval == [self.target, self.base]),
@@ -464,6 +657,9 @@ class Preparation:
         self.rehearse()
         self.lookup_work()
         self.compare()
+        if self.args.layered_rulesets:
+            self.layered()
+            return
         self.absent_target()
         permanent = get_ruleset(MANDATORY, "never")
         workflow = get_ruleset(WORKFLOW, "always")
@@ -523,9 +719,22 @@ def main():
     parser.add_argument("--expected-head", required=True)
     parser.add_argument("--expected-evidence-sha256", required=True)
     parser.add_argument("--confirm-create", action="store_true", help="authorize exact owner GitHub branch creation")
-    parser.add_argument("--approve-linear-history-exception", nargs=2, metavar=("EXACT_REF", "EXACT_BASE"),
-                        help="owner approval for the one-ref fallback after a verified sole linear-history rejection")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--approve-linear-history-exception", nargs=2, metavar=("EXACT_REF", "EXACT_BASE"),
+                      help="owner approval for the one-ref fallback after a verified sole linear-history rejection")
+    mode.add_argument("--layered-rulesets", nargs=3, type=int, metavar=("CREATION_ID", "UPDATE_LOCK_ID", "LINEAR_ID"),
+                      help="opt in to the migrated creation, update lock and linear history layers")
+    parser.add_argument("--confirm-serialized-writer", action="store_true",
+                        help="confirm exclusive release and ruleset administration for a layered creation")
     args = parser.parse_args()
+    if args.layered_rulesets:
+        if any(identifier <= 0 for identifier in args.layered_rulesets) or len(set(
+                [MANDATORY, WORKFLOW, *args.layered_rulesets])) != 5:
+            parser.error("layered mode requires three distinct new ruleset IDs")
+        if args.confirm_create and not args.confirm_serialized_writer:
+            parser.error("layered creation requires --confirm-serialized-writer")
+    if args.confirm_serialized_writer and not (args.layered_rulesets and args.confirm_create):
+        parser.error("--confirm-serialized-writer requires layered mode and --confirm-create")
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (args.expected_base, args.expected_head)):
         parser.error("expected base and head must be full lowercase Git SHAs")
     if not re.fullmatch(r"[0-9a-f]{64}", args.expected_evidence_sha256):

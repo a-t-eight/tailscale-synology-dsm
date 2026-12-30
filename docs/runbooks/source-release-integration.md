@@ -65,8 +65,11 @@ Each downstream signature and sign-off is checked separately.
 [Upstream tag evidence](../../release/upstream/v1.106.7/README.md)
 · [GitHub signature rules at branch creation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-signed-commits)
 
-For an absent release ref, run the default dry run first. Without
-`--confirm-create`, the helper reruns the local rehearsal and reads hosted state.
+### Current rulesets and legacy procedure
+
+Use the default helper mode under the current two rulesets. For an absent
+release ref, run the dry run first. Without `--confirm-create`, the helper
+reruns the local rehearsal and reads hosted state.
 Keep the JSONL receipts outside the clean checkouts and capture diagnostics
 from standard error separately.
 
@@ -93,8 +96,9 @@ policy.
    and grants the designated owner its named `User` bypass. Integrity
    ruleset `21244761` requires verified signatures and linear history and
    blocks deletion and non-fast-forward changes with an empty bypass list.
-   Stop on a changed identity, a conflicting target, unexpected effective
-   rules, or other protection such as a closed-branch freeze.
+   The normal target has six effective rules. Stop on a changed identity,
+   a conflicting target, unexpected effective rules, or other protection
+   such as a closed-branch freeze.
 2. For an absent ref, the owner can authorize ordinary creation at the
    exact base. Repeat with `--confirm-create` and retain a fresh receipt.
    During either live creation path, avoid concurrent changes to the refs
@@ -115,8 +119,9 @@ policy.
 4. On the exception path, the helper records the live rules, creates and
    verifies a temporary exact-ref ruleset that blocks updates, deletion and
    non-fast-forward changes and requires signatures. It then applies the
-   exact-ref exclusion to `21244761`. It creates the ref at the approved upstream SHA while
-   the temporary lock is active. It restores the original `21244761`
+   exact-ref exclusion to `21244761`. It creates the ref at the approved
+   upstream SHA with four temporary lock rules and two workflow rules
+   active on the target. It restores the original `21244761`
    conditions, verifies the permanent rules and `21299880`, and removes
    only the verified temporary lock after restoration. Review the receipt
    against live readback and confirm the target, actor, before SHA, after
@@ -127,7 +132,7 @@ policy.
    auto-merge disabled and retain the exact hosted check and policy receipts.
    [v1.106.7-r2 hosted example](../releases/v1.106.7-r2/HOSTED-VERIFICATION.md)
 
-### Recovery after an interrupted creation
+#### Recovery after an interrupted creation
 
 Any failed or uncertain protection restoration blocks further release work.
 Keep the temporary lock in place and retain the receipts. The `policy-before`
@@ -147,6 +152,141 @@ temporary ruleset and re-read both permanent rulesets, the target branch
 protections and the temporary ruleset's absence. Retain the restoration,
 cleanup, exact ref readback and creation suite evidence. An unresolved read
 or conflicting state keeps the operation blocked.
+
+### Opt in to layered mode after migration
+
+Qualify the [release initialization policy](../governance/release-initialization.md)
+in a disposable hosted repository before a separately approved migration.
+Use the current procedure until that migration. The three verified ruleset
+IDs in creation, update lock and linear history order select layered mode.
+
+#### Policy migration and rollback
+
+1. Serialize release ref and ruleset administration across hosts, operators
+   and automation. Record every matching full ref and commit, the complete
+   active policies, ruleset IDs, versions and bypass lists. Reconcile the
+   inventory and confirm capacity for the three additional rulesets.
+2. While the four-rule wildcard integrity ruleset remains active, add the
+   wildcard creation layer, then the wildcard update lock excluding the
+   reviewed existing refs, then the exact-ref linear layer for that same
+   inventory. The wildcard is `refs/heads/release/*-synology`. The creation
+   layer contains only `creation` and grants the owner the `User` bypass
+   with mode `always`. The existing workflow owner bypass stays in its own
+   ruleset. The linear layer contains only `required_linear_history` and the
+   lock contains only `update` with `update_allows_fetch_and_merge=false`.
+   Both have empty bypass lists. Use literal full refs for exclusions and
+   enrollments and leave absent refs out of both lists.
+3. Read back the new settings and effective rules for each existing ref and
+   a future absent name. Confirm both lists match the reviewed inventory.
+   Only then remove `required_linear_history` from `21244761`. Verify the
+   remaining three rules, the unchanged workflow policy, and the effective
+   rules for the existing refs and absent name again. Save the policy and
+   inventory receipts from both sides of the migration.
+4. For an approved rollback, pause writers and resolve any interrupted
+   creation with the applicable lock in place. First restore and verify
+   wildcard `required_linear_history` in `21244761` while all three layers
+   still apply. Confirm all four integrity rules, the empty bypass list and
+   wildcard coverage for existing refs and an absent name. Under the same
+   serialization, retire the exact-ref linear layer, update lock and
+   creation layer in that order. Read back the policy and protections after
+   each step. Resume the current procedure after verifying the original
+   effective integrity and workflow protections.
+
+After migration, `21244761` enforces `required_signatures`, `deletion`
+and `non_fast_forward`. `21299880` still enforces the pull request and
+`synology-product` rules. The creation rule applies throughout.
+
+| Target state after migration | Update lock | Linear history | Total rules |
+| --- | --- | --- | --- |
+| Absent or seeded at the approved base before enrollment | Active | Pending | 7 |
+| Enrolled at the approved base before unlock | Active | Active | 8 |
+| Enrolled and unlocked at the approved base | Excluded for this ref | Active | 7 |
+
+#### Dry run and approved creation
+
+Use the manifest-defined target and the same candidate pins as above.
+Replace `CREATION_ID`, `UPDATE_LOCK_ID` and `LINEAR_ID` with the distinct
+positive IDs recorded and read back after migration. The dry run repeats the
+local rehearsal, verifies the hosted signed work tip and reads the complete
+release ref inventory, policy and target absence. Save stdout and stderr
+separately outside the clean checkouts.
+
+```bash
+bash scripts/governance/prepare-release-branch.sh \
+  --source-worktree /path/to/candidate-source \
+  --manifest tests/releases/RELEASE_ID/release-identity.yaml \
+  --expected-base UPSTREAM_COMMIT_SHA \
+  --expected-head REVIEWED_SOURCE_SHA \
+  --expected-evidence-sha256 REVIEWED_SHA256SUMS_SHA256 \
+  --layered-rulesets CREATION_ID UPDATE_LOCK_ID LINEAR_ID \
+  > /path/to/layered-preflight.jsonl 2> /path/to/layered-preflight.stderr
+```
+
+After `dry-run-passed`, obtain written owner approval tied to the exact
+repository, full release ref and upstream base, reviewed work tip and tree,
+evidence checksum and three ruleset IDs. Reference the saved dry run and
+record who controls the serialized window. That window covers ref and policy
+writes from other hosts, automation and the GitHub UI. The helper's local
+lock covers layered helper runs that share the same Git common directory.
+
+Repeat the exact invocation with `--confirm-create` and
+`--confirm-serialized-writer` before the redirections. Use fresh execution
+receipt and diagnostic files. The legacy `--approve-linear-history-exception`
+applies only under the current policy. Retain the approval, policy and ref
+inventories, creation suite and both membership write receipts.
+
+1. The helper creates the absent release ref at the approved upstream SHA
+   with the update lock active and reads back the exact ref. It requires
+   one fresh rule suite whose summary and detail agree on repository, owner,
+   full ref, an old SHA of 40 zeroes and the approved new SHA. All seven
+   evaluations must come from the expected active rulesets. An overall pass
+   requires seven passes. An overall bypass is expected only when the
+   creation rule reports failure and the other six evaluations pass.
+2. The helper enrolls only the target in the linear ruleset. Before unlocking,
+   require a readback of the full policies, unchanged ref inventory and
+   approved base. Effective linear history and the update lock must both
+   apply, yielding eight rules on the target. Recheck the effective rules
+   of every earlier enrolled ref before removing the target's lock.
+3. The helper adds only the target to the update lock exclusion list. Verify
+   both memberships, every matching release ref and its effective rules,
+   and the unchanged target base and signed work tip. The two lists must
+   match the reviewed inventory and the target must have seven effective
+   rules. Require `prepared` and retain the receipt before opening
+   the draft PR. Keep auto-merge disabled.
+
+#### Recovery after an interrupted layered write
+
+Stop and retain the original receipts on an uncertain reply, missing
+completion receipt or existing ref. The helper rejects an existing target.
+Recover manually under the same serialized control with the owner.
+Use `layered-policy-before`, `creation-planned`, `rule-suite`,
+`membership-planned` and `membership-verified` as available, and consult
+`recovery-required` for the interrupted phase. Read the exact target and
+work refs, full live ref roster, all five policies and versions, both
+memberships, effective rules and suite detail before deciding which write
+took effect.
+
+- If the target is absent and both memberships and policies match the
+  reviewed baseline, resolve the previous attempt before obtaining a fresh
+  dry run and owner decision.
+- If the exact target exists at the approved base, establish one attributable
+  creation suite with the actor, ref, before and after SHAs and evaluations
+  required above. Compare all other refs and settings to the baseline. With
+  the update lock in place, complete only a missing exact-ref linear
+  inclusion. Require the eight-rule readback and verify earlier enrolled
+  refs before adding the lock exclusion. If the exclusion is already
+  present and linear coverage is effective, verify the seven-rule final
+  state and record recovery.
+- If the target moved, the suite is missing or ambiguous, or policy differs
+  beyond the recorded transition, keep the operation blocked. Preserve the
+  lock. If the target was unlocked without verified protection, have the
+  owner restore its update lock after a fresh policy read by removing only
+  the target's exclusion. Retain the ref and keep promotion blocked until
+  the discrepancy is resolved.
+
+Read and compare the complete policies before and after each manual write.
+A timeout may follow a successful write. Retain evidence from each verified
+transition and require the final readback before opening the draft.
 
 ## Promote the exact signed source
 
@@ -171,17 +311,22 @@ or conflicting state keeps the operation blocked.
    non-forced expected-old fast-forward. Preserve the exact reviewed signed
    tip, including every commit ID. If using the workflow exception, the owner
    records its scope and reason for this update under ruleset `21299880`.
-   Passing validation remains a release requirement and the mandatory
-   ruleset continues to apply.
+   Passing validation remains a release requirement. Under the current
+   policy verify the four integrity rules on `21244761`. After migration
+   verify its three integrity rules and effective `required_linear_history`
+   in the separate enrolled-ref ruleset, with the target excluded from the
+   update lock.
    Automation may prepare evidence and rehearse the operation. The owner makes
    the decision and performs any authorized live exception. Stop if a check
    fails or disappears, the inputs move, or GitHub rejects the update.
 4. Read back the exact release ref, signatures and terminal PR state. Archive
    the rule suite for the actor, ref, old SHA and new SHA with the PR and
-   check-run IDs. Require passing evaluations for the mandatory ruleset and
-   any other mandatory protections. Record the ordinary pass or the documented
-   owner bypass of workflow ruleset `21299880` only. Missing, mismatched or
-   bypassed mandatory results block further release actions.
+   check-run IDs. Require passing evaluations for every integrity rule,
+   including the separate linear history ruleset after migration, and
+   any other mandatory protections. Record the ordinary pass or the
+   documented owner bypass of workflow ruleset `21299880` only. Creation
+   authorization applies to the upstream seed operation. Missing,
+   mismatched or bypassed mandatory results block further release actions.
    [GitHub rule suite API](https://docs.github.com/en/rest/repos/rule-suites)
 
 Historical [release PR #8](https://github.com/a-t-eight/tailscale-synology-dsm/pull/8)

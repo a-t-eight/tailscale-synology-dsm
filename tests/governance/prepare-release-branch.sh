@@ -4,6 +4,7 @@ set -euo pipefail
 CONTROL="$(cd "$(dirname -- "$0")/../.." && pwd -P)"
 python3 -I - "$CONTROL" << 'PY'
 from copy import deepcopy
+from fcntl import LOCK_EX, flock
 from hashlib import sha256
 import json
 import os
@@ -21,6 +22,10 @@ SLUG = "v9.9.9-r1-synology"
 TARGET = f"refs/heads/release/{SLUG}"
 WORK = f"refs/heads/work/{SLUG}"
 CONTROL = Path(sys.argv[1])
+CREATION, UPDATE_LOCK, LINEAR = 9001, 9002, 9003
+HISTORIC = "refs/heads/release/v1.98.9-synology"
+ENROLLED = "refs/heads/release/v1.106.7-r4-synology"
+OUTSIDE = "refs/heads/release/unrelated"
 
 # The local rehearsal has its own real-Git regression suite. This fixture
 # isolates the preparation command's GitHub API and rollback flow.
@@ -31,6 +36,8 @@ import sys
 args = sys.argv[1:]
 if args == ["rev-parse", "--local-env-vars"]:
     pass
+elif args[-3:] == ["rev-parse", "--path-format=absolute", "--git-common-dir"]:
+    print(os.environ["FIXTURE_GIT_COMMON"])
 elif args[-2:] == ["rev-parse", "HEAD"]:
     print(os.environ["FIXTURE_HEAD"])
 elif args[-2:] == ["rev-parse", "HEAD^{tree}"]:
@@ -65,6 +72,7 @@ OWNER_ID = 169643290
 MANDATORY = 21244761
 WORKFLOW = 21299880
 LOCK = 9000
+CREATION, UPDATE_LOCK, LINEAR = 9001, 9002, 9003
 TARGET = os.environ["FIXTURE_TARGET"]
 WORK = os.environ["FIXTURE_WORK"]
 BASE = os.environ["FIXTURE_BASE"]
@@ -82,6 +90,7 @@ body = json.load(sys.stdin) if args[-2:] == ["--input", "-"] else None
 mandatory = state["mandatory"]
 workflow = state["workflow"]
 state["calls"].append([method, path])
+layered = state.get("layered")
 
 def respond(status, data=None):
     fixture.write_text(json.dumps(state))
@@ -92,7 +101,16 @@ def respond(status, data=None):
         print(json.dumps(data))
     raise SystemExit(int(status >= 400))
 
-def active():
+def active(refname=TARGET):
+    if layered:
+        rows = [mandatory, workflow, layered[str(CREATION)]]
+        lock = layered[str(UPDATE_LOCK)]
+        linear = layered[str(LINEAR)]
+        if refname not in lock["conditions"]["ref_name"]["exclude"]:
+            rows.append(lock)
+        if refname in linear["conditions"]["ref_name"]["include"]:
+            rows.append(linear)
+        return rows
     rows = [workflow]
     if TARGET not in mandatory["conditions"]["ref_name"]["exclude"]:
         rows.append(mandatory)
@@ -113,6 +131,9 @@ def suite(result):
                 verdict = "fail"
             if CASE == "unverified-exception" and result == "pass" and rule["type"] == "update":
                 verdict = "bypass"
+            if layered and result == "bypass" and (rule["type"] == "creation"
+                                                  or CASE == "layered-bad-bypass" and rule["type"] == "required_signatures"):
+                verdict = "fail"
             evaluations.append({
                 "rule_type": rule["type"], "rule_source": {"type": "ruleset", "id": ruleset["id"]},
                 "enforcement": "active", "result": verdict,
@@ -131,6 +152,12 @@ if method == "GET" and path == "":
         "id": REPO_ID, "full_name": REPO, "owner": {"login": OWNER, "id": OWNER_ID},
         "permissions": {"admin": True},
     })
+if method == "GET" and path == "/git/matching-refs/heads/release/":
+    assert layered is not None
+    refs = [ref(name, sha) for name, sha in state["release_refs"].items()]
+    if state["ref"]:
+        refs.append(ref(TARGET, state["ref"]))
+    respond(200, refs)
 if method == "GET" and path.startswith("/git/ref/"):
     refname = path.removeprefix("/git/ref/")
     if refname == WORK.removeprefix("refs/"):
@@ -149,24 +176,40 @@ if method == "GET" and path.startswith("/compare/"):
         }],
     })
 if method == "GET" and path.startswith("/rules/branches/"):
-    assert path == "/rules/branches/" + TARGET.removeprefix("refs/heads/"), path
+    queried = "refs/heads/" + path.removeprefix("/rules/branches/")
+    assert queried == TARGET or layered and queried in state["release_refs"], path
     rules = [{
         **rule, "ruleset_source": REPO, "ruleset_source_type": "Repository", "ruleset_id": ruleset["id"],
-    } for ruleset in active() for rule in ruleset["rules"]]
+    } for ruleset in active(queried) for rule in ruleset["rules"]]
+    if CASE == "layered-missing-lock" and queried == TARGET:
+        rules = [rule for rule in rules if rule["type"] != "update"]
+    if CASE == "layered-linear-not-effective" and queried == TARGET:
+        rules = [rule for rule in rules if rule["type"] != "required_linear_history"]
+    if (CASE == "layered-historical-linear-not-effective" and queried == os.environ["FIXTURE_HISTORIC"]
+            and TARGET in layered[str(LINEAR)]["conditions"]["ref_name"]["include"]):
+        rules = [rule for rule in rules if rule["type"] != "required_linear_history"]
+    if CASE == "layered-unlock-ineffective" and queried == TARGET and state["unlocked"]:
+        rules.append({"type": "update", "parameters": {"update_allows_fetch_and_merge": False},
+                      "ruleset_source": REPO, "ruleset_source_type": "Repository", "ruleset_id": UPDATE_LOCK})
     if CASE == "lock-not-effective":
         rules = [rule for rule in rules if rule["type"] != "update"]
     if CASE == "unexpected-rule":
         rules.append({"type": "update", "ruleset_source": REPO, "ruleset_source_type": "Repository", "ruleset_id": 42})
-    state["effective_read"] = sorted(row["id"] for row in active())
+    if queried == TARGET:
+        state["effective_read"] = sorted(row["id"] for row in active()) if not layered else sorted(
+            {rule["ruleset_id"] for rule in rules})
     respond(200, rules)
 if method == "GET" and path.startswith("/branches/"):
-    assert path == "/branches/" + TARGET.removeprefix("refs/heads/") + "/protection"
-    message = "Branch not protected" if state["ref"] else "Branch not found"
+    queried = "refs/heads/" + path.removeprefix("/branches/").removesuffix("/protection")
+    assert queried == TARGET or layered and queried in state["release_refs"], path
+    message = "Branch not protected" if state["ref"] or queried != TARGET else "Branch not found"
     respond(200, {}) if CASE == "classic-protection" else respond(404, {"message": message})
 if method == "GET" and path == "/rulesets/rule-suites":
     assert parse_qs(endpoint.query)["ref"] == [TARGET]
     if CASE == "ordinary-policy-drift" and not state["posts"]:
         mandatory["name"] = "concurrent edit before creation"
+    if CASE == "layered-policy-drift" and not state["posts"]:
+        layered[str(UPDATE_LOCK)]["updated_at"] = "concurrent"
     respond(200, [{k: v for k, v in item.items() if k != "rule_evaluations"} for item in state["suites"]])
 if method == "GET" and path.startswith("/rulesets/rule-suites/"):
     identifier = int(path.rsplit("/", 1)[1])
@@ -177,13 +220,27 @@ if method == "GET" and path.startswith("/rulesets/"):
         if CASE == "lock-delete-unknown":
             respond(404, {"message": "Could not verify"})
         respond(404, {"message": "Not Found"})
-    settings = deepcopy({MANDATORY: mandatory, WORKFLOW: workflow, LOCK: state["lock"]}[identifier])
+    settings = deepcopy({MANDATORY: mandatory, WORKFLOW: workflow, LOCK: state["lock"],
+                         **{int(key): value for key, value in (layered or {}).items()}}[identifier])
+    if CASE == "layered-reordered" and identifier in {UPDATE_LOCK, LINEAR}:
+        field = "include" if identifier == LINEAR else "exclude"
+        settings["conditions"]["ref_name"][field].reverse()
     if identifier == LOCK and CASE == "reordered-lock":
         settings["rules"].reverse()
     respond(200, settings)
 if method == "POST" and path == "/git/refs":
     assert body == {"ref": TARGET, "sha": BASE}, body
     state["posts"] += 1
+    if layered:
+        assert state["posts"] == 1 and state["ref"] is None
+        assert state["effective_read"] == sorted([MANDATORY, WORKFLOW, CREATION, UPDATE_LOCK])
+        state["ref"] = BASE
+        suite("pass" if CASE == "layered-ordinary-pass" else "bypass")
+        if CASE == "layered-ambiguous-suite":
+            suite("bypass")
+        if CASE == "layered-create-response-lost":
+            respond(500, {"message": "Unknown result"})
+        respond(201, ref(TARGET, BASE))
     if CASE == "other-http-error":
         respond(403, {"message": "Forbidden"})
     if CASE not in {"normal", "ordinary-approval"} and not state["excluded"]:
@@ -204,6 +261,32 @@ if method == "POST" and path == "/git/refs":
     state["ref"] = BASE
     suite("pass")
     respond(201, ref(TARGET, BASE))
+if layered and method == "PUT" and path in {f"/rulesets/{UPDATE_LOCK}", f"/rulesets/{LINEAR}"}:
+    identifier = int(path.rsplit("/", 1)[1])
+    field = "include" if identifier == LINEAR else "exclude"
+    policy = layered[str(identifier)]
+    desired = deepcopy(policy["conditions"])
+    desired["ref_name"][field].append(TARGET)
+    desired["ref_name"][field].sort()
+    assert body == {"conditions": desired} and state["ref"] == BASE, (path, body, state)
+    assert ["GET", "/rulesets/rule-suites/100"] in state["calls"], state
+    if identifier == LINEAR:
+        assert state["effective_read"] == sorted([MANDATORY, WORKFLOW, CREATION, UPDATE_LOCK]), state
+    else:
+        assert state["effective_read"] == sorted([MANDATORY, WORKFLOW, CREATION, UPDATE_LOCK, LINEAR]), state
+        assert TARGET in layered[str(LINEAR)]["conditions"]["ref_name"]["include"]
+        if CASE == "layered-unlock-rejected":
+            respond(403, {"message": "Forbidden"})
+    policy["conditions"] = desired
+    policy["updated_at"] = "membership-written"
+    if identifier == UPDATE_LOCK:
+        state["unlocked"] = True
+    if CASE == "layered-concurrent-roster":
+        state["release_refs"]["refs/heads/release/v9.8.7-r1-synology"] = BASE
+    if (CASE == "layered-enroll-response-lost" and identifier == LINEAR
+            or CASE == "layered-unlock-response-lost" and identifier == UPDATE_LOCK):
+        respond(500, {"message": "Unknown result"})
+    respond(200, policy)
 if method == "POST" and path == "/rulesets":
     assert state["posts"] == 1 and state["lock"] is None
     assert body["name"].startswith("Source release preparation ")
@@ -272,7 +355,55 @@ def ruleset(identifier, bypass, rules, excludes):
     }
 
 
-def run(root, case, *, success=False, writes=(), events=(), retained=False, excluded=False, flags=None, exits=None):
+def layered_fixture(state, case):
+    roster = [HISTORIC, ENROLLED]
+    state["release_refs"] = {HISTORIC: "d" * 40, ENROLLED: "e" * 40, OUTSIDE: "f" * 40}
+    state["unlocked"] = False
+    state["ref"] = BASE if case == "layered-existing" else None
+    mandatory = state["mandatory"]
+    mandatory["rules"] = [rule for rule in mandatory["rules"] if rule["type"] != "required_linear_history"]
+    mandatory["conditions"]["ref_name"]["exclude"] = []
+    workflow = state["workflow"]
+    workflow["rules"][0]["parameters"] = {
+        "allowed_merge_methods": ["squash", "rebase"],
+        "dismiss_stale_reviews_on_push": False,
+        "require_code_owner_review": False,
+        "require_extra_approval_for_unattributed_changes": False,
+        "require_last_push_approval": False,
+        "required_approving_review_count": 0,
+        "required_review_thread_resolution": True,
+        "required_reviewers": [],
+    }
+    workflow["rules"][1]["parameters"]["strict_required_status_checks_policy"] = False
+    creation = ruleset(CREATION, deepcopy(workflow["bypass_actors"]), [{"type": "creation"}], [])
+    lock = ruleset(UPDATE_LOCK, [], [{"type": "update", "parameters": {"update_allows_fetch_and_merge": False}}], roster[:])
+    linear = ruleset(LINEAR, [], [{"type": "required_linear_history"}], [])
+    linear["conditions"]["ref_name"]["include"] = roster[:]
+    if case == "layered-glob":
+        lock["conditions"]["ref_name"]["exclude"].append("refs/heads/release/v*-synology")
+    if case == "layered-missing-linear":
+        linear["conditions"]["ref_name"]["include"].remove(HISTORIC)
+    if case == "layered-overbroad":
+        lock["conditions"]["ref_name"]["include"].append("refs/heads/main")
+    if case == "layered-no-update-restriction":
+        lock["rules"][0]["parameters"]["update_allows_fetch_and_merge"] = True
+    if case == "layered-omitted-update-parameters":
+        del lock["rules"][0]["parameters"]
+    if case == "layered-duplicate-roster":
+        linear["conditions"]["ref_name"]["include"].append(HISTORIC)
+    if case == "layered-owner-lock-bypass":
+        lock["bypass_actors"] = deepcopy(workflow["bypass_actors"])
+    if case == "layered-uncovered":
+        state["release_refs"]["refs/heads/release/v9.8.7-r1-synology"] = BASE
+    if case == "layered-absent-enrollment":
+        state["release_refs"].pop(HISTORIC)
+    if case == "layered-workflow-drift":
+        workflow["rules"][0]["parameters"]["required_review_thread_resolution"] = False
+    state["layered"] = {str(row["id"]): row for row in (creation, lock, linear)}
+
+
+def run(root, case, *, success=False, writes=(), events=(), retained=False, excluded=False, flags=None, exits=None,
+        layered_state=None):
     state_path = root / "state.json"
     prior_conditions = {"ref_name": {
         "include": ["refs/heads/release/*-synology"], "exclude": ["refs/heads/release/prior-synology"],
@@ -290,10 +421,13 @@ def run(root, case, *, success=False, writes=(), events=(), retained=False, excl
             }},
         ], []),
     }
+    layered = case.startswith("layered-")
+    if layered:
+        layered_fixture(state, case)
     state_path.write_text(json.dumps(state))
     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", FIXTURE_STATE=str(state_path),
                FIXTURE_CASE=case, FIXTURE_TARGET=TARGET, FIXTURE_WORK=WORK, FIXTURE_BASE=BASE,
-               FIXTURE_HEAD=HEAD, FIXTURE_TREE=TREE)
+               FIXTURE_HEAD=HEAD, FIXTURE_TREE=TREE, FIXTURE_GIT_COMMON=str(root), FIXTURE_HISTORIC=HISTORIC)
     seal = sha256((root / "SHA256SUMS").read_bytes()).hexdigest()
     command = [
         "bash", str(root / "scripts/governance/prepare-release-branch.sh"),
@@ -302,7 +436,15 @@ def run(root, case, *, success=False, writes=(), events=(), retained=False, excl
         seal if case != "wrong-evidence" else sha256(b"wrong").hexdigest(),
         *(flags if flags is not None else ("--confirm-create", "--approve-linear-history-exception", TARGET, BASE)),
     ]
-    result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=60, check=False)
+    descriptor = None
+    try:
+        if case == "layered-active-writer":
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            flock(descriptor, LOCK_EX)
+        result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=60, check=False)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     actual = json.loads(state_path.read_text())
     audit = [json.loads(line) for line in result.stdout.splitlines()]
     actual_writes = tuple(f"{method} {path}" for method, path in actual["calls"] if method != "GET")
@@ -313,9 +455,26 @@ def run(root, case, *, success=False, writes=(), events=(), retained=False, excl
         assert set(events) <= observed_events
         if "recovery-required" in events:
             assert not observed_events.intersection({"lock-removed", "prepared"})
+        if case == "layered-historical-linear-not-effective":
+            recovery_receipt = next(entry for entry in audit if entry["event"] == "recovery-required")
+            assert recovery_receipt["phase"] == "enroll-linear" and recovery_receipt["creation_suite_id"] == 100
+            assert "membership-verified" not in observed_events
         assert (actual["lock"] is not None) == retained
         assert actual["excluded"] == excluded
-        if not excluded:
+        if layered:
+            assert actual["mandatory"] == state["mandatory"]
+            for identifier, field in ((LINEAR, "include"), (UPDATE_LOCK, "exclude")):
+                old = set(state["layered"][str(identifier)]["conditions"]["ref_name"][field])
+                new = set(actual["layered"][str(identifier)]["conditions"]["ref_name"][field])
+                assert new - {TARGET} == old
+            for ref, sha in state["release_refs"].items():
+                assert actual["release_refs"][ref] == sha
+            if layered_state is not None:
+                created, enrolled, unlocked = layered_state
+                assert (actual["ref"] is not None) == created
+                assert (TARGET in actual["layered"][str(LINEAR)]["conditions"]["ref_name"]["include"]) == enrolled
+                assert (TARGET in actual["layered"][str(UPDATE_LOCK)]["conditions"]["ref_name"]["exclude"]) == unlocked
+        elif not excluded:
             assert actual["mandatory"]["conditions"] == state["prior_conditions"]
         if case != "workflow-drift":
             assert actual["workflow"] == state["workflow"]
@@ -377,4 +536,29 @@ with TemporaryDirectory(prefix="test-prepare-release-branch.") as tmp:
     run(root, "unverified-exception", writes=restore, retained=True, events=("policy-restored", *recovery))
     run(root, "lock-delete-misleading", writes=(*restore, remove), retained=True, events=("policy-restored", *recovery))
     run(root, "lock-delete-unknown", writes=(*restore, remove), events=("policy-restored", *recovery))
+
+    layered = ("--layered-rulesets", str(CREATION), str(UPDATE_LOCK), str(LINEAR))
+    live = (*layered, "--confirm-create", "--confirm-serialized-writer")
+    enroll = (*post, f"PUT /rulesets/{LINEAR}")
+    unlock = (*enroll, f"PUT /rulesets/{UPDATE_LOCK}")
+    run(root, "layered-dry-run", flags=layered, success=True, events=("dry-run-passed",),
+        layered_state=(False, False, False))
+    run(root, "layered-no-attestation", flags=(*layered, "--confirm-create"), exits=2)
+    run(root, "layered-duplicate-ids", flags=("--layered-rulesets", str(CREATION), str(CREATION), str(LINEAR)), exits=2)
+    run(root, "layered-legacy-combination", flags=(*live, "--approve-linear-history-exception", TARGET, BASE), exits=2)
+    for case in ("existing", "policy-drift", "glob", "missing-linear", "overbroad", "no-update-restriction",
+                 "owner-lock-bypass", "uncovered", "absent-enrollment", "workflow-drift", "missing-lock",
+                 "omitted-update-parameters", "duplicate-roster", "active-writer"):
+        run(root, f"layered-{case}", flags=live)
+    for case in ("normal", "ordinary-pass", "reordered"):
+        run(root, f"layered-{case}", flags=live, success=True, writes=unlock,
+            events=("rule-suite", "membership-verified", "prepared"), layered_state=(True, True, True))
+    for case in ("bad-bypass", "ambiguous-suite", "create-response-lost"):
+        run(root, f"layered-{case}", flags=live, writes=post, events=recovery, layered_state=(True, False, False))
+    for case in ("enroll-response-lost", "linear-not-effective", "historical-linear-not-effective",
+                 "concurrent-roster"):
+        run(root, f"layered-{case}", flags=live, writes=enroll, events=recovery, layered_state=(True, True, False))
+    run(root, "layered-unlock-rejected", flags=live, writes=unlock, events=recovery, layered_state=(True, True, False))
+    for case in ("unlock-response-lost", "unlock-ineffective"):
+        run(root, f"layered-{case}", flags=live, writes=unlock, events=recovery, layered_state=(True, True, True))
 PY
