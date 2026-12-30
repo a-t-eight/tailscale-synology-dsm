@@ -1,0 +1,1947 @@
+From 05154c902675b8aa522aa71a88ad94f7d754e3c9 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 17:43:57 +1100
+Subject: [PATCH 18/25] synology: probe exact startup rules and verify
+ temporary chain removal
+
+Check required tables through the selected provider with a bounded wait.
+Exercise guarded CONNMARK save and restore on active filter families and
+keep optional IPv6 NAT independent. Check the result of interrupted probe
+creation and deletion. Preserve command failures and stop on ambiguous
+ownership.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology/files/scripts/start-stop-status  | 692 +++++++++++-------
+ .../tests/netfilter-preflight-test.sh         | 309 +++++++-
+ .../tests/netfilter-rule-support-test.sh      | 545 +++++++++++++-
+ 3 files changed, 1248 insertions(+), 298 deletions(-)
+
+diff --git a/release/dist/synology/files/scripts/start-stop-status b/release/dist/synology/files/scripts/start-stop-status
+index 52b0991c9bfac5797c3fdf0e8706be92300ea797..fe1aabe54683c615f9caf5d9aa86f784b3823819 100755
+--- a/release/dist/synology/files/scripts/start-stop-status
++++ b/release/dist/synology/files/scripts/start-stop-status
+@@ -399,255 +399,268 @@ log_bootstrap_required() {
+ }
+ 
+ 
+-check_iptables_chain() {
+-    local table="$1"
+-    local chain="$2"
+-    local output
+-    local status
++resolve_iptables_preflight_provider() {
++    local name="$1"
++    local provider
++    local version
++    local version_pattern="^${name} v([0-9]+)\\.([0-9]+)\\.[0-9]+([[:space:]].*)?$"
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t "${table}" \
+-            -S \
+-            2>&1
+-    )"
+-    status=$?
++    provider="$(type -P "${name}")" || {
++        log_message ERROR "${name} was not found in PATH"
++        return 1
++    }
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot access iptables ${table} table: ${output}"
++    if ! version="$(LC_ALL=C /usr/bin/timeout -k 2 10 "${provider}" --version 2>&1)" ||
++        [[ ! "${version}" =~ ${version_pattern} ]]
++    then
++        log_message ERROR "cannot determine ${name} provider version"
+         return 1
+     fi
+ 
+-    if ! printf '%s\n' "${output}" |
+-        awk -v wanted="${chain}" '
+-            ($1 == "-P" || $1 == "-N") &&
+-            $2 == wanted {
+-                found = 1
+-                exit
+-            }
+-
+-            END {
+-                exit found ? 0 : 1
+-            }
+-        '
++    # The go-iptables writer and DSM validator use a five-second lock wait.
++    # Older providers cannot run this startup probe with a timed --wait.
++    if ((10#${BASH_REMATCH[1]} < 1 ||
++        (10#${BASH_REMATCH[1]} == 1 && 10#${BASH_REMATCH[2]} < 6)))
+     then
+         log_message ERROR \
+-            "required iptables chain ${table}/${chain} is unavailable"
++            "${version} does not support the bounded xtables lock wait required by startup (iptables >= 1.6)"
+         return 1
+     fi
+ 
+-    return 0
++    printf '%s\n' "${provider}"
+ }
+ 
+ 
+-cleanup_iptables_rule_preflight() {
+-    local table="$1"
+-    local chain="$2"
+-    local failed=0
+-
+-    "${IPTABLES_BIN}" \
+-        -t "${table}" \
+-        -F "${chain}" \
+-        >/dev/null 2>&1 ||
+-        failed=1
+-
+-    "${IPTABLES_BIN}" \
+-        -t "${table}" \
+-        -X "${chain}" \
+-        >/dev/null 2>&1 ||
+-        failed=1
+-
+-    return "${failed}"
++iptables_preflight() {
++    LC_ALL=C /usr/bin/timeout -k 2 10 "${IPTABLES_BIN}" "$@" --wait 5
+ }
+ 
+ 
+-check_iptables_rule_support() {
+-    local description="$1"
+-    local table="$2"
+-    local intended_chain="$3"
+-    local chain="ts-pf-rule-$$"
++read_iptables_preflight_table() {
++    local table="$1"
++    local builtins
+     local output
+-    local status
+ 
+-    shift 3
++    case "${table}" in
++    filter) builtins="INPUT FORWARD OUTPUT" ;;
++    mangle) builtins="PREROUTING INPUT FORWARD OUTPUT POSTROUTING" ;;
++    nat) builtins="PREROUTING INPUT OUTPUT POSTROUTING" ;;
++    *) return 1 ;;
++    esac
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t "${table}" \
+-            -N "${chain}" \
+-            2>&1
+-    )"
+-    status=$?
++    # DSM can list a full table even when its named built-in reads fail.
++    # Require its complete built-in set and reject mixed warning output.
++    output="$(iptables_preflight -t "${table}" -S 2>&1)" || {
++        log_message ERROR "cannot access ${IPTABLES_BIN##*/} ${table} table (exit $?)"
++        return 1
++    }
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot create temporary ${table} preflight chain for ${description}: ${output}"
++    if ! awk -v builtins="${builtins}" '
++        BEGIN {
++            count = split(builtins, wanted, " ")
++            for (i = 1; i <= count; i++) required[wanted[i]] = 1
++        }
++        $1 == "-P" && NF == 3 && ($2 in required) &&
++            ($3 == "ACCEPT" || $3 == "DROP") && !($2 in chains) {
++            chains[$2] = 1
++            next
++        }
++        $1 == "-N" && NF == 2 && !($2 in required) && !($2 in chains) {
++            chains[$2] = 1
++            next
++        }
++        $1 == "-A" && ($2 in chains) &&
++            (NF == 2 || $3 ~ /^--?[[:alnum:]]/ || ($3 == "!" && $4 ~ /^--?[[:alnum:]]/)) {
++            next
++        }
++        { invalid = 1 }
++        END {
++            for (chain in required) if (!(chain in chains)) invalid = 1
++            exit invalid
++        }
++    ' <<<"${output}"
++    then
++        log_message ERROR "incomplete or invalid ${IPTABLES_BIN##*/} ${table} table listing"
+         return 1
+     fi
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t "${table}" \
+-            -A "${chain}" \
+-            "$@" \
+-            2>&1
+-    )"
+-    status=$?
++    printf '%s\n' "${output}"
++}
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        cleanup_iptables_rule_preflight \
+-            "${table}" \
+-            "${chain}" ||
+-            true
+ 
+-        log_message ERROR \
+-            "iptables prerequisite ${description} for ${table}/${intended_chain} failed: ${output}"
+-        return 1
+-    fi
++iptables_preflight_chain_name() {
++    local kind="$1"
++    local pid="$2"
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t "${table}" \
+-            -C "${chain}" \
+-            "$@" \
+-            2>&1
+-    )"
+-    status=$?
++    # A Linux PID plus one Bash RANDOM value fits the 28-byte chain name.
++    printf 'ts-pf-%s-%s-%s\n' "${kind}" "${pid}" "${RANDOM}"
++}
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        cleanup_iptables_rule_preflight \
+-            "${table}" \
+-            "${chain}" ||
+-            true
+ 
+-        log_message ERROR \
+-            "cannot verify iptables prerequisite ${description}: ${output}"
+-        return 1
+-    fi
++read_iptables_preflight_chain_state() {
++    local table="$1"
++    local chain="$2"
++    local output
+ 
+-    if ! cleanup_iptables_rule_preflight \
+-        "${table}" \
+-        "${chain}"
++    output="$(read_iptables_preflight_table "${table}")" || return 1
++
++    # Report the declaration, child rule count and the only type of parent
++    # reference this package creates. Treat other references as ambiguous.
++    if ! awk -v table="${table}" -v wanted="${chain}" '
++        BEGIN { parent = "-" }
++        $1 == "-N" && $2 == wanted { declared = 1 }
++        $1 == "-A" {
++            if ($2 == wanted) rows++
++            exact = (NF == 4 && $3 == "-j" && $4 == wanted)
++            gsub(/"([^"\\]|\\.)*"/, "", $0)
++            for (i = 3; i < NF; i++) {
++                if ($i !~ /^(-j|-g|--jump|--goto)$/ || $(i + 1) != wanted) continue
++                if (table != "nat" || !exact || parent != "-" ||
++                    ($2 != "POSTROUTING" && $2 != "DEFAULT_POSTROUTING")) {
++                    invalid = 1
++                } else {
++                    parent = $2
++                }
++            }
++        }
++        END {
++            if (invalid || (!declared && (rows || parent != "-"))) exit 1
++            print declared + 0, rows + 0, parent
++        }
++    ' <<<"${output}"
+     then
+-        log_message ERROR \
+-            "cannot remove temporary ${table} preflight chain for ${description}"
++        log_message ERROR "ambiguous ${IPTABLES_BIN##*/} ${table}/${chain} preflight state"
+         return 1
+     fi
+-
+-    return 0
+ }
+ 
+ 
+-cleanup_tailscale_nat_preflight() {
+-    local chain="$1"
+-    local after_count
+-    local before_count
+-    local failed=0
+-    local parent
+-    local parents
+-    local updated_parents
+-
+-    parents="$(tailscale_nat_hook_parents "${chain}")" ||
+-        failed=1
+-
+-    while [ "${failed}" -eq 0 ] && [ -n "${parents}" ]; do
+-        before_count="$(
+-            printf '%s\n' "${parents}" |
+-                awk 'NF { count++ } END { print count + 0 }'
+-        )"
+-        parent="$(printf '%s\n' "${parents}" | awk 'NF { print; exit }')"
+-
+-        if ! "${IPTABLES_BIN}" \
+-            -t nat \
+-            -D "${parent}" \
+-            -j "${chain}" \
+-            >/dev/null 2>&1
+-        then
+-            failed=1
+-            break
+-        fi
+-
+-        updated_parents="$(tailscale_nat_hook_parents "${chain}")" || {
+-            failed=1
+-            break
+-        }
+-        after_count="$(
+-            printf '%s\n' "${updated_parents}" |
+-                awk 'NF { count++ } END { print count + 0 }'
+-        )"
++require_unused_iptables_preflight_chain() {
++    local table="$1"
++    local chain="$2"
++    local state
+ 
+-        if [ "${after_count}" -ge "${before_count}" ]; then
+-            log_message ERROR \
+-                "iptables reported successful deletion from nat/${parent}, but the ${chain} hook did not change"
+-            failed=1
+-            break
+-        fi
++    state="$(read_iptables_preflight_chain_state "${table}" "${chain}")" ||
++        return 1
++    if [ "${state}" != "0 0 -" ]; then
++        log_message ERROR "${IPTABLES_BIN##*/} ${table}/${chain} already exists"
++        return 1
++    fi
++}
+ 
+-        parents="${updated_parents}"
+-    done
+ 
+-    "${IPTABLES_BIN}" \
+-        -t nat \
+-        -F "${chain}" \
+-        >/dev/null 2>&1 ||
+-        failed=1
++verify_iptables_preflight_child_rule() {
++    local table="$1"
++    local chain="$2"
++    local state="$3"
+ 
+-    "${IPTABLES_BIN}" \
+-        -t nat \
+-        -X "${chain}" \
+-        >/dev/null 2>&1 ||
+-        failed=1
++    shift 3
+ 
+-    return "${failed}"
++    # The provider compares the exact arguments against the rule's
++    # normalized rendering. Confirm scope again before a deletion.
++    iptables_preflight -t "${table}" -C "${chain}" "$@" >/dev/null 2>&1 ||
++        return 1
++    [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" = "${state}" ]
+ }
+ 
+ 
+-tailscale_nat_hook_parents() {
+-    local chain="$1"
+-    local output
+-    local status
++cleanup_iptables_rule_preflight() {
++    local table="$1"
++    local chain="$2"
++    local hook_attempted="$3"
++    local parent
++    local present
++    local rows
++    local state
++    local status=0
+ 
+-    output="$("${IPTABLES_BIN}" -t nat -S 2>&1)"
+-    status=$?
++    shift 3
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot inspect temporary NAT hooks for ${chain}: ${output}"
++    state="$(read_iptables_preflight_chain_state "${table}" "${chain}")" ||
++        return 1
++    [ "${state}" != "0 0 -" ] || return 0
++    read -r present rows parent <<<"${state}"
++
++    if [ "${present}" -ne 1 ] || [ "${rows}" -gt 1 ] ||
++        { [ "${parent}" != "-" ] && [ "${hook_attempted}" -ne 1 ]; }
++    then
+         return 1
+     fi
+ 
+-    printf '%s\n' "${output}" |
+-        awk -v wanted="${chain}" '
+-            $1 == "-A" &&
+-            ($2 == "POSTROUTING" || $2 == "DEFAULT_POSTROUTING") {
+-                for (field = 3; field < NF; field++) {
+-                    if ($field == "-j" && $(field + 1) == wanted) {
+-                        print $2
+-                        break
+-                    }
+-                }
+-            }
+-        '
+-}
++    # During uncertain creation no rule or hook has been attempted. Leave
++    # any populated or referenced chain alone and only delete an empty one.
++    if [ "${rows}" -eq 1 ]; then
++        [ "$#" -gt 0 ] || return 1
++        verify_iptables_preflight_child_rule "${table}" "${chain}" "${state}" "$@" ||
++            return 1
++    fi
++
++    # A provider can commit a deletion before reporting a timeout or error.
++    # Observe the exact expected transition before any further deletion.
++    # Preserve a failed command status even when the observation is clean.
++    if [ "${parent}" != "-" ]; then
++        iptables_preflight -t "${table}" -D "${parent}" -j "${chain}" >/dev/null 2>&1 || {
++            status=$?
++            log_message ERROR "preflight hook deletion from ${table}/${parent} returned exit ${status}"
++        }
++        state="1 ${rows} -"
++        if [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" != "${state}" ]; then
++            log_message ERROR "cannot verify removal of preflight hook from ${table}/${parent}"
++            return 1
++        fi
++        if [ "${rows}" -eq 1 ] &&
++            ! verify_iptables_preflight_child_rule "${table}" "${chain}" "${state}" "$@"
++        then
++            log_message ERROR "cannot confirm the preflight rule remains in ${table}/${chain} after hook removal"
++            return 1
++        fi
++    fi
++
++    if [ "${rows}" -eq 1 ]; then
++        iptables_preflight -t "${table}" -D "${chain}" "$@" >/dev/null 2>&1 || {
++            status=$?
++            log_message ERROR "preflight rule deletion from ${table}/${chain} returned exit ${status}"
++        }
++        if [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" != "1 0 -" ]; then
++            log_message ERROR "cannot verify removal of preflight rule from ${table}/${chain}"
++            return 1
++        fi
++    fi
+ 
++    iptables_preflight -t "${table}" -X "${chain}" >/dev/null 2>&1 || {
++        status=$?
++        log_message ERROR "preflight chain deletion of ${table}/${chain} returned exit ${status}"
++    }
++    if [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" != "0 0 -" ]; then
++        log_message ERROR "${IPTABLES_BIN##*/} ${table}/${chain} still present or unconfirmed after cleanup"
++        return 1
++    fi
+ 
+-tailscale_nat_preflight_test_checkpoint() {
+-    :
++    return "${status}"
+ }
+ 
+ 
+-check_tailscale_nat_topology() (
+-    local chain="ts-pf-nat-$$"
++check_iptables_rule_support() (
++    local description="$1"
++    local table="$2"
++    local intended_chain="$3"
++    local chain
++    local pid="${BASHPID}"
+     local cleanup_armed=0
++    local cleanup_status=0
++    local -a attempted_rule=()
+     local output
+-    local status
++
++    shift 3
++    chain="$(iptables_preflight_chain_name rule "${pid}")" || return 1
+ 
+     # shellcheck disable=SC2329
+     cleanup_on_exit() {
+-        if [ "${cleanup_armed}" -eq 1 ]; then
+-            cleanup_tailscale_nat_preflight "${chain}" ||
+-                true
++        if [ "${cleanup_armed}" -eq 1 ] &&
++            ! cleanup_iptables_rule_preflight "${table}" "${chain}" 0 "${attempted_rule[@]}"
++        then
++            log_message ERROR \
++                "cannot remove temporary ${table} preflight chain for ${description} (${IPTABLES_BIN##*/})"
+         fi
+     }
+ 
+@@ -655,135 +668,159 @@ check_tailscale_nat_topology() (
+     trap 'exit 130' INT
+     trap 'exit 143' TERM
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t nat \
+-            -N "${chain}" \
+-            2>&1
+-    )"
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
++    require_unused_iptables_preflight_chain "${table}" "${chain}" || return 1
++    cleanup_armed=1
++    if ! output="$(iptables_preflight -t "${table}" -N "${chain}" 2>&1)"; then
++        case "${output}" in
++        *"already exists"*|*"File exists"*) cleanup_armed=0 ;;
++        esac
+         log_message ERROR \
+-            "cannot create temporary NAT preflight chain: ${output}"
++            "cannot create temporary ${table} preflight chain for ${description} (${IPTABLES_BIN##*/}): ${output}"
+         return 1
+     fi
+ 
+-    cleanup_armed=1
+-
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t nat \
+-            -I POSTROUTING \
+-            1 \
+-            -j "${chain}" \
+-            2>&1
+-    )"
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot hook a temporary chain from nat/POSTROUTING: ${output}"
++    if [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" != "1 0 -" ]; then
++        log_message ERROR "cannot verify new ${table}/${chain} is empty and unreferenced"
+         return 1
+     fi
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t nat \
+-            -C POSTROUTING \
+-            -j "${chain}" \
+-            2>&1
+-    )"
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
++    attempted_rule=("$@")
++    if ! output="$(iptables_preflight -t "${table}" -A "${chain}" "$@" 2>&1)"; then
+         log_message ERROR \
+-            "cannot verify the temporary nat/POSTROUTING hook: ${output}"
++            "iptables prerequisite ${description} for ${table}/${intended_chain} failed (${IPTABLES_BIN##*/}): ${output}"
+         return 1
+     fi
+ 
+-    if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+-        tailscale_nat_preflight_test_checkpoint
++    if [ "$(read_iptables_preflight_chain_state "${table}" "${chain}")" != "1 1 -" ]; then
++        log_message ERROR "cannot confirm one ${description} rule in ${table}/${chain}"
++        return 1
+     fi
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t nat \
+-            -A "${chain}" \
+-            -m mark \
+-            --mark 0xfe0000/0xff0000 \
+-            -j MASQUERADE \
+-            2>&1
+-    )"
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
++    if ! output="$(iptables_preflight -t "${table}" -C "${chain}" "$@" 2>&1)"; then
+         log_message ERROR \
+-            "cannot add a marked MASQUERADE rule: ${output}"
++            "cannot verify iptables prerequisite ${description} (${IPTABLES_BIN##*/}): ${output}"
+         return 1
+     fi
+ 
+-    output="$(
+-        "${IPTABLES_BIN}" \
+-            -t nat \
+-            -C "${chain}" \
+-            -m mark \
+-            --mark 0xfe0000/0xff0000 \
+-            -j MASQUERADE \
+-            2>&1
+-    )"
+-    status=$?
+-
+-    if [ "${status}" -ne 0 ]; then
++    cleanup_iptables_rule_preflight "${table}" "${chain}" 0 "${attempted_rule[@]}" ||
++        cleanup_status=$?
++    cleanup_armed=0
++    if [ "${cleanup_status}" -ne 0 ]; then
+         log_message ERROR \
+-            "cannot verify the marked MASQUERADE rule: ${output}"
++            "cannot remove temporary ${table} preflight chain for ${description} (${IPTABLES_BIN##*/})"
+         return 1
+     fi
++)
+ 
+-    cleanup_tailscale_nat_preflight "${chain}"
+-    status=$?
+-    cleanup_armed=0
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot remove the temporary NAT preflight topology"
+-        return 1
++NAT_PREFLIGHT_RULE=(-m mark --mark 0xfe0000/0xff0000 -j MASQUERADE)
++
++cleanup_tailscale_nat_preflight() {
++    local chain="$1"
++    local hook_attempted="${2:-1}"
++    local rule_attempted="${3:-1}"
++
++    if [ "${rule_attempted}" -eq 1 ]; then
++        cleanup_iptables_rule_preflight nat "${chain}" "${hook_attempted}" "${NAT_PREFLIGHT_RULE[@]}"
++    else
++        cleanup_iptables_rule_preflight nat "${chain}" "${hook_attempted}"
+     fi
++}
+ 
+-    trap - EXIT INT TERM
+ 
+-    return 0
+-)
++tailscale_nat_preflight_test_checkpoint() {
++    :
++}
+ 
+-check_netfilter_prerequisites() {
+-    if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -ne "7" ]; then
+-        return 0
++
++check_tailscale_nat_topology() (
++    local chain
++    local pid="${BASHPID}"
++    local cleanup_armed=0
++    local cleanup_status=0
++    local hook_attempted=0
++    local rule_attempted=0
++    local output
++    local state
++
++    chain="$(iptables_preflight_chain_name nat "${pid}")" || return 1
++
++    # shellcheck disable=SC2329
++    cleanup_on_exit() {
++        if [ "${cleanup_armed}" -eq 1 ] &&
++            ! cleanup_tailscale_nat_preflight "${chain}" "${hook_attempted}" "${rule_attempted}"
++        then
++            log_message ERROR "cannot remove the temporary NAT preflight topology"
++        fi
++    }
++
++    trap cleanup_on_exit EXIT
++    trap 'exit 130' INT
++    trap 'exit 143' TERM
++
++    require_unused_iptables_preflight_chain nat "${chain}" || return 1
++    cleanup_armed=1
++    if ! output="$(iptables_preflight -t nat -N "${chain}" 2>&1)"; then
++        case "${output}" in
++        *"already exists"*|*"File exists"*) cleanup_armed=0 ;;
++        esac
++        log_message ERROR "cannot create temporary NAT preflight chain: ${output}"
++        return 1
+     fi
+ 
+-    IPTABLES_BIN="$(command -v iptables 2>/dev/null)" || {
+-        log_message ERROR \
+-            "iptables was not found in PATH"
++    if [ "$(read_iptables_preflight_chain_state nat "${chain}")" != "1 0 -" ]; then
++        log_message ERROR "cannot verify new nat/${chain} is empty and unreferenced"
+         return 1
+-    }
++    fi
++
++    hook_attempted=1
++    if ! output="$(iptables_preflight -t nat -I POSTROUTING 1 -j "${chain}" 2>&1)"; then
++        log_message ERROR "cannot hook a temporary chain from nat/POSTROUTING: ${output}"
++        return 1
++    fi
+ 
+-    check_iptables_chain filter INPUT ||
++    if ! output="$(iptables_preflight -t nat -C POSTROUTING -j "${chain}" 2>&1)"; then
++        log_message ERROR "cannot verify the temporary nat/POSTROUTING hook: ${output}"
+         return 1
++    fi
+ 
+-    check_iptables_chain filter FORWARD ||
++    if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
++        tailscale_nat_preflight_test_checkpoint
++    fi
++
++    state="$(read_iptables_preflight_chain_state nat "${chain}")" || return 1
++    if [ "${state}" != "1 0 POSTROUTING" ] && [ "${state}" != "1 0 DEFAULT_POSTROUTING" ]; then
++        log_message ERROR "cannot verify nat/${chain} has one expected hook and no other rules"
+         return 1
++    fi
+ 
+-    check_iptables_chain nat POSTROUTING ||
++    rule_attempted=1
++    if ! output="$(iptables_preflight -t nat -A "${chain}" "${NAT_PREFLIGHT_RULE[@]}" 2>&1)"; then
++        log_message ERROR "cannot add a marked MASQUERADE rule: ${output}"
+         return 1
++    fi
+ 
+-    check_iptables_chain mangle PREROUTING ||
++    if [ "$(read_iptables_preflight_chain_state nat "${chain}")" != "1 1 ${state##* }" ]; then
++        log_message ERROR "cannot confirm one marked MASQUERADE rule in nat/${chain}"
+         return 1
++    fi
+ 
+-    check_iptables_chain mangle OUTPUT ||
++    if ! output="$(iptables_preflight -t nat -C "${chain}" "${NAT_PREFLIGHT_RULE[@]}" 2>&1)"; then
++        log_message ERROR "cannot verify the marked MASQUERADE rule: ${output}"
+         return 1
++    fi
+ 
+-    check_iptables_chain mangle FORWARD ||
++    cleanup_tailscale_nat_preflight "${chain}" "${hook_attempted}" "${rule_attempted}" ||
++        cleanup_status=$?
++    cleanup_armed=0
++    if [ "${cleanup_status}" -ne 0 ]; then
++        log_message ERROR "cannot remove the temporary NAT preflight topology"
+         return 1
++    fi
++)
++
+ 
++check_iptables_filter_and_mangle_rule_support() {
+     check_iptables_rule_support \
+         "MARK target" \
+         filter \
+@@ -814,6 +851,8 @@ check_netfilter_prerequisites() {
+         PREROUTING \
+         -m conntrack \
+         --ctstate ESTABLISHED,RELATED \
++        -m connmark \
++        ! --mark 0x0/0xff0000 \
+         -j CONNMARK \
+         --restore-mark \
+         --nfmask 0xff0000 \
+@@ -834,9 +873,6 @@ check_netfilter_prerequisites() {
+         --ctmask 0xff0000 ||
+         return 1
+ 
+-    check_tailscale_nat_topology ||
+-        return 1
+-
+     check_iptables_rule_support \
+         "TCPMSS target" \
+         mangle \
+@@ -850,6 +886,100 @@ check_netfilter_prerequisites() {
+     return 0
+ }
+ 
++read_ipv6_preflight_tables() {
++    local config="${PROC_ROOT}/sys/net/ipv6/conf/all"
++    local disabled
++    local policy_disabled=0
++    local tables="${PROC_ROOT}/net/ip6_tables_names"
++
++    [ -d "${PROC_ROOT}/sys/net/ipv6" ] || return 0
++    if ! disabled="$(cat -- "${config}/disable_ipv6" 2>/dev/null)" ||
++        [[ ! "${disabled}" =~ ^[01]$ ]]
++    then
++        log_message ERROR "cannot determine whether IPv6 is enabled"
++        return 1
++    fi
++    if [ -e "${config}/disable_policy" ] &&
++        { ! policy_disabled="$(cat -- "${config}/disable_policy" 2>/dev/null)" ||
++            [[ ! "${policy_disabled}" =~ ^[01]$ ]]; }
++    then
++        log_message ERROR "cannot determine whether IPv6 policy routing is enabled"
++        return 1
++    fi
++    [ "${disabled}" = 0 ] && [ "${policy_disabled}" = 0 ] || return 0
++    [ -e "${tables}" ] || [ -L "${tables}" ] || return 0
++
++    if ! cat -- "${tables}" 2>/dev/null; then
++        log_message ERROR "cannot read active IPv6 iptables tables"
++        return 1
++    fi
++}
++
++
++check_netfilter_prerequisites() {
++    local IPTABLES_BIN
++    local ipv4_provider
++    local ipv6_provider
++    local ipv6_tables
++    local ipv6_filter=0
++    local ipv6_nat=0
++
++    if [ "${SYNOPKG_DSM_VERSION_MAJOR}" -ne "7" ]; then
++        return 0
++    fi
++
++    ipv4_provider="$(resolve_iptables_preflight_provider iptables)" || return 1
++    IPTABLES_BIN="${ipv4_provider}"
++    read_iptables_preflight_table filter >/dev/null || return 1
++    read_iptables_preflight_table nat >/dev/null || return 1
++    read_iptables_preflight_table mangle >/dev/null || return 1
++
++    ipv6_tables="$(read_ipv6_preflight_tables)" || return 1
++    if [[ "${ipv6_tables}" =~ (^|[[:space:]])filter($|[[:space:]]) ]]; then
++        ipv6_filter=1
++    fi
++    if [[ "${ipv6_tables}" =~ (^|[[:space:]])nat($|[[:space:]]) ]]; then
++        ipv6_nat=1
++    fi
++
++    # Determine the required families and tables before creating a probe.
++    # An enabled filter family requires mangle for the daemon's CONNMARK
++    # rules. An inactive optional IPv6 NAT table is left untouched.
++    if [ "${ipv6_filter}" -eq 1 ] || [ "${ipv6_nat}" -eq 1 ]; then
++        ipv6_provider="$(resolve_iptables_preflight_provider ip6tables)" || return 1
++        IPTABLES_BIN="${ipv6_provider}"
++
++        if [ "${ipv6_filter}" -eq 1 ]; then
++            read_iptables_preflight_table filter >/dev/null || return 1
++            read_iptables_preflight_table mangle >/dev/null || return 1
++        fi
++        if [ "${ipv6_nat}" -eq 1 ]; then
++            read_iptables_preflight_table nat >/dev/null || return 1
++        fi
++    fi
++
++    IPTABLES_BIN="${ipv4_provider}"
++    check_iptables_filter_and_mangle_rule_support || return 1
++    check_tailscale_nat_topology || return 1
++
++    if [ "${ipv6_filter}" -eq 1 ]; then
++        IPTABLES_BIN="${ipv6_provider}"
++        check_iptables_filter_and_mangle_rule_support || return 1
++    fi
++    if [ "${ipv6_nat}" -eq 1 ]; then
++        IPTABLES_BIN="${ipv6_provider}"
++        check_iptables_rule_support \
++            "marked MASQUERADE rule" \
++            nat \
++            POSTROUTING \
++            "${NAT_PREFLIGHT_RULE[@]}" ||
++            return 1
++    fi
++
++    return 0
++}
++
++
+ tun_device_is_ready() {
+     [ ! -L "${TUN_DEVICE}" ] &&
+         [ -c "${TUN_DEVICE}" ] &&
+diff --git a/release/dist/synology/tests/netfilter-preflight-test.sh b/release/dist/synology/tests/netfilter-preflight-test.sh
+index bae5c6e82f7ea0bf35906653948f52228b8acc4b..97e0bb661ccc0b1ffc8e2f952a111bc764e1e27f 100755
+--- a/release/dist/synology/tests/netfilter-preflight-test.sh
++++ b/release/dist/synology/tests/netfilter-preflight-test.sh
+@@ -130,6 +130,12 @@ DELETE_COUNT="${STATE}/delete-count"
+ 
+ printf '%s\n' "$*" >>"${COMMAND_LOG}"
+ 
++args=("$@")
++if [ "$#" -ge 2 ] && [ "${args[$#-2]}" = --wait ]; then
++    [ "${args[$#-1]}" = 5 ] || exit 99
++    set -- "${args[@]:0:$#-2}"
++fi
++
+ iptables_error() {
+     printf 'iptables: No chain/target/match by that name.\n' >&2
+     exit 1
+@@ -192,6 +198,7 @@ EOF
+ list_nat_table() {
+     local chain
+ 
++    [ ! -e "${STATE}/unreadable" ] || iptables_error
+     cat <<'EOF'
+ -P PREROUTING ACCEPT
+ -P INPUT ACCEPT
+@@ -216,6 +223,9 @@ EOF
+ 
+         printf '%s\n' \
+             "-A DEFAULT_POSTROUTING -j ${chain}"
++        if [ "${MOCK_IPTABLES_FOREIGN_REF:-0}" = 1 ]; then
++            printf '%s\n' "-A OUTPUT -g ${chain}"
++        fi
+     done <"${HOOKS}"
+ 
+     while IFS= read -r chain; do
+@@ -224,7 +234,14 @@ EOF
+ 
+         printf '%s\n' \
+             "-A ${chain} -m mark --mark 0xfe0000/0xff0000 -j MASQUERADE"
++        if [ "${MOCK_IPTABLES_FOREIGN_RULE:-0}" = 1 ]; then
++            printf '%s\n' "-A ${chain} -j RETURN"
++        fi
+     done <"${MASQUERADE}"
++
++    if [ -e "${STATE}/external-rules" ]; then
++        cat "${STATE}/external-rules"
++    fi
+ }
+ 
+ if [ "${1:-}" != "-t" ] ||
+@@ -277,7 +294,7 @@ case "${operation}" in
+     [ "${table}" = "nat" ] ||
+         iptables_error
+ 
+-    [ -n "${chain}" ] ||
++    [ -n "${chain}" ] && [ "${#chain}" -le 28 ] ||
+         iptables_error
+ 
+     if contains_line "${chain}" "${CHAINS}"; then
+@@ -285,6 +302,20 @@ case "${operation}" in
+     fi
+ 
+     add_line "${chain}" "${CHAINS}"
++    case "${MOCK_IPTABLES_NEW_RESULT:-}" in
++    collision)
++        printf 'iptables: Chain already exists.\n' >&2
++        exit 1
++        ;;
++    failure) exit 1 ;;
++    timeout) exit 124 ;;
++    signal)
++        owner="${chain#ts-pf-nat-}"
++        if [[ "${owner}" =~ ^[0-9]+-[0-9]+$ ]]; then
++            kill -TERM "${owner%%-*}"
++        fi
++        ;;
++    esac
+     ;;
+ 
+ -I)
+@@ -376,6 +407,17 @@ case "${operation}" in
+     case "${parent}" in
+     POSTROUTING|DEFAULT_POSTROUTING)
+         ;;
++    ts-pf-nat-*)
++        shift
++        [ "$*" = "-m mark --mark 0xfe0000/0xff0000 -j MASQUERADE" ] ||
++            iptables_error
++        remove_line "${parent}" "${MASQUERADE}" ||
++            iptables_error
++        if [ "${MOCK_IPTABLES_NAT_RULE_DELETE_TIMEOUT:-0}" = 1 ]; then
++            exit 124
++        fi
++        exit 0
++        ;;
+     *)
+         iptables_error
+         ;;
+@@ -393,8 +435,29 @@ case "${operation}" in
+ 		exit 0
+ 	fi
+ 
+-	remove_line "${target}" "${HOOKS}" ||
++    remove_line "${target}" "${HOOKS}" ||
+         iptables_error
++    case "${MOCK_IPTABLES_HOOK_DELETE_RESULT:-}" in
++    timeout) exit 124 ;;
++    unreadable)
++        : >"${STATE}/unreadable"
++        exit 124
++        ;;
++    foreign)
++        remove_line "${target}" "${MASQUERADE}" || iptables_error
++        printf '%s\n' "-A ${target} -j RETURN" >"${STATE}/external-rules"
++        exit 124
++        ;;
++    reference)
++        printf '%s\n' "-A OUTPUT -g ${target}" >"${STATE}/external-rules"
++        exit 124
++        ;;
++    vanished)
++        remove_line "${target}" "${MASQUERADE}" || iptables_error
++        remove_line "${target}" "${CHAINS}" || iptables_error
++        exit 124
++        ;;
++    esac
+     ;;
+ 
+ -F)
+@@ -425,6 +488,9 @@ case "${operation}" in
+         iptables_error
+     fi
+ 
++    if [ "${MOCK_IPTABLES_DELETE_CHAIN_NO_PROGRESS:-0}" = 1 ]; then
++        exit 0
++    fi
+     remove_line "${chain}" "${CHAINS}" ||
+         iptables_error
+     ;;
+@@ -448,6 +514,11 @@ IPTABLES
+     export MOCK_IPTABLES_STATE
+     export MOCK_IPTABLES_FAIL_MASQUERADE=0
+     export MOCK_IPTABLES_DELETE_NO_PROGRESS_SUCCESSES=0
++    export MOCK_IPTABLES_NEW_RESULT=
++    export MOCK_IPTABLES_HOOK_DELETE_RESULT=
++    export MOCK_IPTABLES_NAT_RULE_DELETE_TIMEOUT=0
++    export MOCK_IPTABLES_FOREIGN_REF=0
++    export MOCK_IPTABLES_FOREIGN_RULE=0
+     export TAILSCALE_SYNOLOGY_TEST_MODE=1
+ 
+     # shellcheck disable=SC1090
+@@ -476,12 +547,9 @@ test_dsm_table_wide_chain_detection() {
+             "mock unexpectedly accepted chain-specific filter listing"
+     fi
+ 
+-    check_iptables_chain filter INPUT
+-    check_iptables_chain filter FORWARD
+-    check_iptables_chain nat POSTROUTING
+-    check_iptables_chain mangle PREROUTING
+-    check_iptables_chain mangle OUTPUT
+-    check_iptables_chain mangle FORWARD
++    read_iptables_preflight_table filter >/dev/null
++    read_iptables_preflight_table nat >/dev/null
++    read_iptables_preflight_table mangle >/dev/null
+ }
+ 
+ test_tailscale_nat_topology_success() {
+@@ -568,16 +636,16 @@ test_tailscale_nat_cleanup_rejects_success_without_progress() {
+             "NAT cleanup retried a successful no-progress deletion ${delete_attempts} times"
+     fi
+ 
+-    if [ "$(sed -n '1p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S" ]; then
++    if [ "$(sed -n '1p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S --wait 5" ]; then
+         fail "NAT cleanup attempted deletion before checking hook existence"
+     fi
+ 
+     if [ "$(sed -n '2p' "${MOCK_IPTABLES_LOG}")" != \
+-        "-t nat -D DEFAULT_POSTROUTING -j ${chain}" ]; then
++        "-t nat -D DEFAULT_POSTROUTING -j ${chain} --wait 5" ]; then
+         fail "NAT cleanup did not delete the observed DSM hook"
+     fi
+ 
+-    if [ "$(sed -n '3p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S" ]; then
++    if [ "$(sed -n '3p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S --wait 5" ]; then
+         fail "NAT cleanup did not verify state after reported deletion"
+     fi
+ }
+@@ -598,13 +666,191 @@ test_tailscale_nat_cleanup_checks_hook_before_delete() {
+         fail "NAT cleanup attempted deletion without an existing hook"
+     fi
+ 
+-    if [ "$(sed -n '1p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S" ]; then
++    if [ "$(sed -n '1p' "${MOCK_IPTABLES_LOG}")" != "-t nat -S --wait 5" ]; then
+         fail "NAT cleanup did not inspect hook existence before cleanup"
+     fi
+ 
+     assert_probe_state_clean
+ }
+ 
++test_tailscale_nat_creation_lost_response() {
++    local result
++    local status
++
++    for result in failure timeout signal; do
++        setup_case
++        export MOCK_IPTABLES_NEW_RESULT="${result}"
++        status=0
++
++        check_tailscale_nat_topology 2>/dev/null || status=$?
++        assert_nonzero_status "${status}"
++        if [ "${result}" = signal ]; then
++            assert_status 143 "${status}"
++        fi
++
++        assert_probe_state_clean
++        grep -Eq -- ' -X ts-pf-nat-[0-9]+-[0-9]+ --wait 5$' "${MOCK_IPTABLES_LOG}" ||
++            fail "uncertain creation did not attempt exact empty-chain removal"
++        if grep -Eq -- ' -(A|D|F|I) ' "${MOCK_IPTABLES_LOG}"; then
++            fail "uncertain NAT creation performed a rule write"
++        fi
++    done
++}
++
++test_tailscale_nat_existing_chain_untouched() {
++    local output
++
++    setup_case
++
++    # shellcheck disable=SC2329
++    iptables_preflight_chain_name() {
++        printf '%s\n' ts-pf-nat-preexisting
++    }
++    printf '%s\n' ts-pf-nat-preexisting >"${MOCK_CHAINS}"
++    printf '%s\n' ts-pf-nat-preexisting >"${MOCK_HOOKS}"
++
++    if output="$(check_tailscale_nat_topology 2>&1)"; then
++        fail "NAT probe reused a preexisting chain"
++    fi
++
++    assert_contains "${output}" "already exists"
++    if grep -Eq -- ' -(N|I|A|D|F|X) ' "${MOCK_IPTABLES_LOG}"; then
++        fail "NAT probe wrote before proving its chain name was unused"
++    fi
++    grep -Fxq ts-pf-nat-preexisting "${MOCK_HOOKS}" ||
++        fail "preexisting NAT hook changed"
++}
++
++test_tailscale_nat_creation_preserves_raced_collision() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_NEW_RESULT=collision
++
++    if output="$(check_tailscale_nat_topology 2>&1)"; then
++        fail "NAT probe accepted a chain collision"
++    fi
++
++    assert_contains "${output}" "already exists"
++    [ -s "${MOCK_CHAINS}" ] || fail "NAT probe deleted a chain after explicit EEXIST"
++    if grep -Eq -- ' -(I|A|D|F|X) ' "${MOCK_IPTABLES_LOG}"; then
++        fail "NAT probe wrote to a chain after explicit EEXIST"
++    fi
++}
++
++test_tailscale_nat_cleanup_preserves_foreign_state() {
++    local variable
++    local output
++
++    for variable in MOCK_IPTABLES_FOREIGN_REF MOCK_IPTABLES_FOREIGN_RULE; do
++        setup_case
++        export "${variable}=1"
++
++        if output="$(check_tailscale_nat_topology 2>&1)"; then
++            fail "NAT probe accepted fixture ${variable}"
++        fi
++
++        assert_contains "${output}" "cannot remove the temporary NAT preflight topology"
++        if grep -Eq -- ' -(D|F|X) ' "${MOCK_IPTABLES_LOG}"; then
++            fail "NAT cleanup wrote to drifted probe state with ${variable}"
++        fi
++        [ -s "${MOCK_CHAINS}" ] && [ -s "${MOCK_HOOKS}" ] ||
++            fail "drifted NAT probe state disappeared"
++    done
++}
++
++test_tailscale_nat_repeated_cleanup_does_not_write() {
++    local chain="ts-pf-nat-repeat"
++
++    setup_case
++
++    "${IPTABLES_BIN}" -t nat -N "${chain}"
++    cleanup_tailscale_nat_preflight "${chain}" ||
++        fail "initial NAT cleanup failed"
++
++    : >"${MOCK_IPTABLES_LOG}"
++    cleanup_tailscale_nat_preflight "${chain}" ||
++        fail "repeated NAT cleanup failed"
++
++    if grep -Evq -- '^-t nat -S --wait 5$' "${MOCK_IPTABLES_LOG}"; then
++        fail "repeated NAT cleanup attempted a write"
++    fi
++
++    assert_probe_state_clean
++}
++
++test_tailscale_nat_cleanup_confirms_completed_deletes_after_timeout() {
++    local phase="$1"
++    local output
++
++    setup_case
++    case "${phase}" in
++    hook) export MOCK_IPTABLES_HOOK_DELETE_RESULT=timeout ;;
++    rule) export MOCK_IPTABLES_NAT_RULE_DELETE_TIMEOUT=1 ;;
++    esac
++
++    if output="$(check_tailscale_nat_topology 2>&1)"; then
++        fail "NAT preflight accepted a timed-out ${phase} deletion"
++    fi
++
++    assert_contains "${output}" "returned exit 124"
++    assert_contains "${output}" "cannot remove the temporary NAT preflight topology"
++    assert_probe_state_clean
++    [ "$(tail -n 1 "${MOCK_IPTABLES_LOG}")" = '-t nat -S --wait 5' ] ||
++        fail "cleanup did not read back final NAT chain deletion"
++    [ "$(grep -c -- ' -D DEFAULT_POSTROUTING -j ts-pf-nat-' "${MOCK_IPTABLES_LOG}")" -eq 1 ] ||
++        fail "cleanup retried the NAT hook deletion"
++    [ "$(grep -c -- ' -D ts-pf-nat-' "${MOCK_IPTABLES_LOG}")" -eq 1 ] ||
++        fail "cleanup retried the NAT rule deletion"
++    [ "$(grep -c -- ' -X ts-pf-nat-' "${MOCK_IPTABLES_LOG}")" -eq 1 ] ||
++        fail "cleanup retried the NAT chain deletion"
++}
++
++test_tailscale_nat_cleanup_stops_when_hook_delete_cannot_be_confirmed() {
++    local result
++
++    for result in unreadable foreign reference vanished; do
++        setup_case
++        export MOCK_IPTABLES_HOOK_DELETE_RESULT="${result}"
++
++        if check_tailscale_nat_topology 2>/dev/null; then
++            fail "NAT preflight accepted a timed-out hook deletion with ${result} state"
++        fi
++
++        if ! awk '
++            / -D DEFAULT_POSTROUTING -j ts-pf-nat-/ { deleted = 1 }
++            deleted && $0 == "-t nat -S --wait 5" { verified = 1 }
++            END { exit !verified }
++        ' "${MOCK_IPTABLES_LOG}"; then
++            fail "cleanup did not read back the hook deletion in ${result} state"
++        fi
++        if grep -Eq -- ' (-D ts-pf-nat-|-[FX] )' "${MOCK_IPTABLES_LOG}"; then
++            fail "cleanup wrote to a child with ${result} state after hook deletion"
++        fi
++        case "${result}" in
++        foreign) grep -Eq '^-A ts-pf-nat-.+ -j RETURN$' "${MOCK_IPTABLES_STATE}/external-rules" ||
++            fail "cleanup changed the foreign replacement rule" ;;
++        reference) grep -Fq -- '-A OUTPUT -g ts-pf-nat-' "${MOCK_IPTABLES_STATE}/external-rules" ||
++            fail "cleanup changed the external reference" ;;
++        esac
++    done
++}
++
++test_tailscale_nat_cleanup_rejects_residual_chain() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_DELETE_CHAIN_NO_PROGRESS=1
++
++    if output="$(check_tailscale_nat_topology 2>&1)"; then
++        fail "the NAT topology probe accepted successful deletion with a residual chain"
++    fi
++
++    assert_contains "${output}" "cannot remove the temporary NAT preflight topology"
++    grep -q '^ts-pf-nat-' "${MOCK_CHAINS}" ||
++        fail "mock did not preserve the allegedly deleted chain"
++}
++
+ test_tailscale_nat_topology_no_progress_cleans_once() {
+     local delete_attempts
+     local output
+@@ -667,12 +913,13 @@ test_tailscale_nat_signal_cleans_temporary_state() {
+ run_case() {
+     local name="$1"
+     local function_name="$2"
++    shift 2
+ 
+     printf 'TEST: %s ... ' "${name}"
+ 
+     if (
+         set -euo pipefail
+-        "${function_name}"
++        "${function_name}" "$@"
+     ); then
+         printf 'PASS\n'
+         PASS_COUNT=$((PASS_COUNT + 1))
+@@ -710,6 +957,42 @@ run_case \
+     "Tailscale NAT signal cleans temporary state" \
+     test_tailscale_nat_signal_cleans_temporary_state
+ 
++run_case \
++    "Tailscale NAT cleanup confirms a committed hook deletion after timeout and reports failure" \
++    test_tailscale_nat_cleanup_confirms_completed_deletes_after_timeout hook
++
++run_case \
++    "Tailscale NAT cleanup confirms a committed rule deletion after timeout and reports failure" \
++    test_tailscale_nat_cleanup_confirms_completed_deletes_after_timeout rule
++
++run_case \
++    "Tailscale NAT cleanup stops when a timed-out hook change cannot be confirmed" \
++    test_tailscale_nat_cleanup_stops_when_hook_delete_cannot_be_confirmed
++
++run_case \
++    "Tailscale NAT cleanup rejects successful deletion with a residual chain" \
++    test_tailscale_nat_cleanup_rejects_residual_chain
++
++run_case \
++    "Tailscale NAT repeated cleanup performs no writes" \
++    test_tailscale_nat_repeated_cleanup_does_not_write
++
++run_case \
++    "Tailscale NAT guarded creation handles failure, timeout and TERM" \
++    test_tailscale_nat_creation_lost_response
++
++run_case \
++    "Tailscale NAT creation preserves a preexisting probe name" \
++    test_tailscale_nat_existing_chain_untouched
++
++run_case \
++    "Tailscale NAT creation leaves a raced chain collision intact" \
++    test_tailscale_nat_creation_preserves_raced_collision
++
++run_case \
++    "Tailscale NAT cleanup preserves externally referenced or populated probes" \
++    test_tailscale_nat_cleanup_preserves_foreign_state
++
+ printf '\nResults: %s passed, %s failed\n' \
+     "${PASS_COUNT}" \
+     "${FAIL_COUNT}"
+diff --git a/release/dist/synology/tests/netfilter-rule-support-test.sh b/release/dist/synology/tests/netfilter-rule-support-test.sh
+index 1394fa0b795d938d97645dd483a7026bd387ccfc..d21b418272646aad41e3fcaf59d74040f414d247 100755
+--- a/release/dist/synology/tests/netfilter-rule-support-test.sh
++++ b/release/dist/synology/tests/netfilter-rule-support-test.sh
+@@ -83,12 +83,14 @@ setup_case() {
+     MOCK_CHAINS="${MOCK_STATE}/chains"
+     MOCK_RULES="${MOCK_STATE}/rules"
+     DEFINITIONS="${CASE_ROOT}/start-stop-definitions.sh"
++    MOCK_PROC="${CASE_ROOT}/proc"
+ 
+     mkdir -p \
+         "${PACKAGE_VAR}" \
+         "${PACKAGE_TARGET}/bin" \
+         "${MOCK_BIN}" \
+-        "${MOCK_STATE}"
++        "${MOCK_STATE}" \
++        "${MOCK_PROC}/net"
+ 
+     : >"${MOCK_COMMANDS}"
+     : >"${MOCK_CHAINS}"
+@@ -111,10 +113,27 @@ set -u
+ 
+ STATE="${MOCK_IPTABLES_STATE:?}"
+ COMMANDS="${STATE}/commands"
++provider="${0##*/}"
+ CHAINS="${STATE}/chains"
+ RULES="${STATE}/rules"
++if [ "${provider}" = ip6tables ]; then
++    CHAINS+=".v6"
++    RULES+=".v6"
++fi
++
++printf '%s %s\n' "${provider}" "$*" >>"${COMMANDS}"
++
++if [ "${1:-}" = --version ]; then
++    printf '%s v%s (legacy)\n' "${provider}" "${MOCK_IPTABLES_VERSION:-1.8.3}"
++    exit 0
++fi
+ 
+-printf '%s\n' "$*" >>"${COMMANDS}"
++# Keep the direct helper fixtures useful before and after the wait is added.
++args=("$@")
++if [ "$#" -ge 2 ] && [ "${args[$#-2]}" = --wait ]; then
++    [ "${args[$#-1]}" = 5 ] || exit 99
++    set -- "${args[@]:0:$#-2}"
++fi
+ 
+ iptables_error() {
+     printf 'iptables: No chain/target/match by that name.\n' >&2
+@@ -175,11 +194,49 @@ operation="${1:-}"
+ shift || true
+ 
+ case "${operation}" in
++-S)
++    [ "$#" -eq 0 ] && [ ! -e "${STATE}/unreadable" ] || iptables_error
++    if [ "${MOCK_IPTABLES_FAIL_LIST:-}" = "${provider}/${table}" ]; then
++        iptables_error
++    fi
++    if [ "${MOCK_IPTABLES_INCOMPLETE_LIST:-}" = "${provider}/${table}" ]; then
++        printf '%s\n' '-P INPUT ACCEPT'
++        exit 0
++    fi
++    if [ "${MOCK_IPTABLES_WARN_LIST:-}" = "${provider}/${table}" ]; then
++        printf 'iptables: incomplete table output\n' >&2
++    fi
++    case "${table}" in
++    filter) builtins=(INPUT FORWARD OUTPUT) ;;
++    mangle) builtins=(PREROUTING INPUT FORWARD OUTPUT POSTROUTING) ;;
++    nat) builtins=(PREROUTING INPUT OUTPUT POSTROUTING) ;;
++    *) iptables_error ;;
++    esac
++    printf -- '-P %s ACCEPT\n' "${builtins[@]}"
++    if [ "${MOCK_IPTABLES_MALFORMED_LIST:-}" = "${provider}/${table}" ]; then
++        printf '%s\n' '-A INPUT malformed'
++    fi
++    if [ "${table}" = filter ]; then
++        printf '%s\n' '-N INPUT_FIREWALL' '-A INPUT_FIREWALL' '-A INPUT_FIREWALL -f'
++    fi
++    if [ "${MOCK_IPTABLES_FOREIGN_REF:-0}" = 1 ]; then
++        awk -F '|' -v table="${table}" '$1 == table { print "-A OUTPUT -g " $2 }' "${CHAINS}"
++    fi
++    awk -F '|' -v table="${table}" '$1 == table { print "-N " $2 }' "${CHAINS}"
++    awk -F '|' -v table="${table}" '
++        $1 == table {
++            sub(/ESTABLISHED,RELATED/, "RELATED,ESTABLISHED", $3)
++            gsub(/0xff0000/, "16711680", $3)
++            sub(/--set-mark/, "--set-xmark", $3)
++            print "-A " $2 " " $3
++        }
++    ' "${RULES}"
++    ;;
+ -N)
+     chain="${1:-}"
+     key="${table}|${chain}"
+ 
+-    [ -n "${chain}" ] ||
++    [ -n "${chain}" ] && [ "${#chain}" -le 28 ] ||
+         iptables_error
+ 
+     if contains_line "${key}" "${CHAINS}"; then
+@@ -187,6 +244,24 @@ case "${operation}" in
+     fi
+ 
+     add_line "${key}" "${CHAINS}"
++    case "${MOCK_IPTABLES_NEW_RESULT:-}" in
++    collision)
++        printf 'iptables: Chain already exists.\n' >&2
++        exit 1
++        ;;
++    failure) exit 1 ;;
++    timeout) exit 124 ;;
++    foreign)
++        add_line "${key}|-j RETURN" "${RULES}"
++        exit 124
++        ;;
++    signal)
++        owner="${chain#ts-pf-rule-}"
++        if [[ "${owner}" =~ ^[0-9]+-[0-9]+$ ]]; then
++            kill -TERM "${owner%%-*}"
++        fi
++        ;;
++    esac
+     ;;
+ 
+ -A)
+@@ -202,8 +277,50 @@ case "${operation}" in
+     if [ "${MOCK_IPTABLES_FAIL_APPEND:-0}" = "1" ]; then
+         iptables_error
+     fi
++    if [ "${MOCK_IPTABLES_FAIL_CONNMARK:-}" = "${provider}" ] &&
++        [[ "$*" == *"-m connmark ! --mark 0x0/0xff0000"* ]]
++    then
++        iptables_error
++    fi
+ 
++    if [ "${MOCK_IPTABLES_APPEND_NO_PROGRESS:-0}" = 1 ]; then
++        exit 0
++    fi
+     add_line "${rule}" "${RULES}"
++    if [ "${MOCK_IPTABLES_FOREIGN_RULE:-0}" = 1 ]; then
++        add_line "${key}|-j RETURN" "${RULES}"
++    fi
++    ;;
++
++-D)
++    chain="${1:-}"
++    shift || true
++    delete_result="${MOCK_IPTABLES_RULE_DELETE_RESULT:-}"
++    if [ "${delete_result}" = unchanged ]; then
++        exit 124
++    fi
++    remove_line "${table}|${chain}|$*" "${RULES}" ||
++        iptables_error
++    case "${delete_result}" in
++    timeout) exit 124 ;;
++    unreadable)
++        : >"${STATE}/unreadable"
++        exit 124
++        ;;
++    foreign)
++        add_line "${table}|${chain}|-j RETURN" "${RULES}"
++        exit 124
++        ;;
++    reference)
++        add_line "${table}|OUTPUT|-g ${chain}" "${RULES}"
++        exit 124
++        ;;
++    vanished)
++        remove_line "${table}|${chain}" "${CHAINS}" ||
++            iptables_error
++        exit 124
++        ;;
++    esac
+     ;;
+ 
+ -C)
+@@ -223,10 +340,16 @@ case "${operation}" in
+     contains_line "${key}" "${CHAINS}" ||
+         iptables_error
+ 
+-    if [ "${MOCK_IPTABLES_FAIL_VERIFY:-0}" = "1" ]; then
++    if [ "${MOCK_IPTABLES_FAIL_VERIFY:-0}" = "1" ] &&
++        [ ! -e "${STATE}/verify-failed" ]
++    then
++        : >"${STATE}/verify-failed"
+         iptables_error
+     fi
+ 
++    if [ "${MOCK_IPTABLES_APPEND_NO_PROGRESS:-0}" = 1 ]; then
++        exit 0
++    fi
+     contains_line "${rule}" "${RULES}" ||
+         iptables_error
+     ;;
+@@ -252,8 +375,14 @@ case "${operation}" in
+         iptables_error
+     fi
+ 
++    if [ "${MOCK_IPTABLES_DELETE_NO_PROGRESS:-0}" = "1" ]; then
++        exit 0
++    fi
+     remove_line "${key}" "${CHAINS}" ||
+         iptables_error
++    if [ "${MOCK_IPTABLES_CHAIN_DELETE_TIMEOUT:-0}" = 1 ]; then
++        exit 124
++    fi
+     ;;
+ 
+ *)
+@@ -265,6 +394,10 @@ exit 0
+ IPTABLES
+ 
+     chmod 0755 "${MOCK_IPTABLES}"
++    ln -s -- "${MOCK_IPTABLES}" "${PACKAGE_TARGET}/bin/iptables"
++    ln -s -- "${MOCK_IPTABLES}" "${PACKAGE_TARGET}/bin/ip6tables"
++    : >"${MOCK_CHAINS}.v6"
++    : >"${MOCK_RULES}.v6"
+ 
+     export SYNOPKG_DSM_VERSION_MAJOR=7
+     export SYNOPKG_PKGVAR="${PACKAGE_VAR}"
+@@ -275,6 +408,13 @@ IPTABLES
+     export MOCK_IPTABLES_STATE="${MOCK_STATE}"
+     export MOCK_IPTABLES_FAIL_APPEND=0
+     export MOCK_IPTABLES_FAIL_VERIFY=0
++    export MOCK_IPTABLES_NEW_RESULT=
++    export MOCK_IPTABLES_RULE_DELETE_RESULT=
++    export MOCK_IPTABLES_CHAIN_DELETE_TIMEOUT=0
++    export MOCK_IPTABLES_FOREIGN_REF=0
++    export MOCK_IPTABLES_FOREIGN_RULE=0
++    export TAILSCALE_SYNOLOGY_TEST_MODE=1
++    export TAILSCALE_SYNOLOGY_PROC_ROOT="${MOCK_PROC}"
+ 
+     # shellcheck disable=SC1090
+     source "${DEFINITIONS}"
+@@ -289,6 +429,8 @@ run_connmark_restore_probe() {
+         PREROUTING \
+         -m conntrack \
+         --ctstate ESTABLISHED,RELATED \
++        -m connmark \
++        ! --mark 0x0/0xff0000 \
+         -j CONNMARK \
+         --restore-mark \
+         --nfmask 0xff0000 \
+@@ -303,6 +445,8 @@ test_builtin_failure_temporary_chain_success() {
+         -C PREROUTING \
+         -m conntrack \
+         --ctstate ESTABLISHED,RELATED \
++        -m connmark \
++        ! --mark 0x0/0xff0000 \
+         -j CONNMARK \
+         --restore-mark \
+         --nfmask 0xff0000 \
+@@ -389,6 +533,366 @@ test_verify_failure_cleanup() {
+     assert_probe_state_clean
+ }
+ 
++enable_ipv6_tables() {
++    mkdir -p -- "${MOCK_PROC}/sys/net/ipv6/conf/all"
++    printf '0\n' >"${MOCK_PROC}/sys/net/ipv6/conf/all/disable_ipv6"
++    printf '%s\n' "$@" >"${MOCK_PROC}/net/ip6_tables_names"
++}
++
++run_startup_preflight() {
++    # The separate topology suite exercises the existing IPv4 parent probe.
++    # shellcheck disable=SC2329
++    check_tailscale_nat_topology() {
++        printf '%s existing-v4-nat-topology\n' "${IPTABLES_BIN##*/}" >>"${MOCK_COMMANDS}"
++    }
++    check_netfilter_prerequisites
++}
++
++assert_no_probe_creation() {
++    if grep -Fq -- ' -N ts-pf-' "${MOCK_COMMANDS}"; then
++        fail "rule probe began before required table checks completed"
++    fi
++}
++
++assert_preflight_rule_parity() {
++    local provider="$1"
++    local operation
++    local guard='-m connmark ! --mark 0x0/0xff0000'
++    local mask='--nfmask 0xff0000 --ctmask 0xff0000'
++
++    for operation in A C; do
++        grep -Eq -- "^(${provider}) -t mangle -${operation} ts-pf-rule-[0-9]+-[0-9]+ -m conntrack --ctstate ESTABLISHED,RELATED ${guard} -j CONNMARK --restore-mark ${mask} --wait 5$" "${MOCK_COMMANDS}" ||
++            fail "${provider} did not issue the daemon's exact CONNMARK restore -${operation}"
++        grep -Eq -- "^(${provider}) -t mangle -${operation} ts-pf-rule-[0-9]+-[0-9]+ -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark ${mask} --wait 5$" "${MOCK_COMMANDS}" ||
++            fail "${provider} did not issue the daemon's exact CONNMARK save -${operation}"
++    done
++}
++
++test_startup_rule_parity_without_optional_ipv6_nat() {
++    setup_case
++    # A required mangle table may become available on its first full read.
++    enable_ipv6_tables filter
++
++    run_startup_preflight ||
++        fail "startup prerequisite check failed"
++
++    assert_preflight_rule_parity iptables
++    assert_preflight_rule_parity ip6tables
++    if awk '$2 == "-t" && ($(NF - 1) != "--wait" || $NF != 5) { invalid = 1 }
++            END { exit !invalid }' "${MOCK_COMMANDS}"
++    then
++        fail "a table operation omitted the daemon's bounded lock wait"
++    fi
++    assert_probe_state_clean
++    [ ! -s "${MOCK_CHAINS}.v6" ] && [ ! -s "${MOCK_RULES}.v6" ] ||
++        fail "IPv6 probe state remains"
++
++    grep -Fxq -- 'iptables existing-v4-nat-topology' "${MOCK_COMMANDS}" ||
++        fail "startup lost the IPv4 NAT topology probe"
++    if grep -Eq -- '^ip6tables .*nat|^ip6tables .*existing-v4-nat-topology| -(I|C) (PREROUTING|OUTPUT) ' "${MOCK_COMMANDS}"; then
++        fail "startup touched optional IPv6 NAT or used a new built-in parent probe"
++    fi
++}
++
++test_startup_inactive_ipv6_unprobed() {
++    setup_case
++    enable_ipv6_tables
++
++    run_startup_preflight ||
++        fail "startup prerequisite check failed"
++
++    if grep -q '^ip6tables ' "${MOCK_COMMANDS}"; then
++        fail "startup contacted the provider for an inactive IPv6 family"
++    fi
++}
++
++test_startup_disabled_ipv6_unprobed() {
++    setup_case
++    enable_ipv6_tables filter nat mangle
++    printf '1\n' >"${MOCK_PROC}/sys/net/ipv6/conf/all/disable_policy"
++
++    run_startup_preflight ||
++        fail "startup prerequisite check failed"
++
++    if grep -q '^ip6tables ' "${MOCK_COMMANDS}"; then
++        fail "startup contacted the provider for a disabled IPv6 family"
++    fi
++}
++
++test_startup_active_ipv6_nat_without_parent_probe() {
++    setup_case
++    enable_ipv6_tables nat
++
++    run_startup_preflight ||
++        fail "startup prerequisite check failed"
++
++    grep -Eq -- '^ip6tables -t nat -A ts-pf-rule-[0-9]+-[0-9]+ -m mark --mark 0xfe0000/0xff0000 -j MASQUERADE --wait 5$' "${MOCK_COMMANDS}" ||
++        fail "startup missed rule support for active IPv6 NAT"
++    if grep -Eq -- '^ip6tables -t nat -(I|C POSTROUTING) |^ip6tables .*existing-v4-nat-topology' "${MOCK_COMMANDS}"; then
++        fail "startup tried a new IPv6 NAT parent probe"
++    fi
++    if grep -Eq -- '^ip6tables -t (filter|mangle) ' "${MOCK_COMMANDS}"; then
++        fail "startup activated an optional IPv6 table for a NAT-only family"
++    fi
++}
++
++test_startup_rejects_later_family_read_failure_before_writes() {
++    local output
++
++    setup_case
++    enable_ipv6_tables filter
++    export MOCK_IPTABLES_FAIL_LIST=ip6tables/mangle
++
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted unreadable required IPv6 mangle"
++    fi
++
++    assert_contains "${output}" "ip6tables mangle table"
++    assert_no_probe_creation
++}
++
++test_startup_rejects_incomplete_or_warned_reads_before_writes() {
++    local output
++
++    setup_case
++    enable_ipv6_tables filter
++    export MOCK_IPTABLES_INCOMPLETE_LIST=ip6tables/filter
++
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted an incomplete required IPv6 filter listing"
++    fi
++
++    assert_contains "${output}" "ip6tables filter table"
++    assert_no_probe_creation
++
++    unset MOCK_IPTABLES_INCOMPLETE_LIST
++    export MOCK_IPTABLES_WARN_LIST=ip6tables/filter
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted a required IPv6 listing with a warning"
++    fi
++
++    assert_contains "${output}" "ip6tables filter table"
++    assert_no_probe_creation
++
++    unset MOCK_IPTABLES_WARN_LIST
++    export MOCK_IPTABLES_MALFORMED_LIST=ip6tables/filter
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted a malformed append row"
++    fi
++
++    assert_contains "${output}" "ip6tables filter table"
++    assert_no_probe_creation
++}
++
++test_startup_rejects_unbounded_wait_provider_before_writes() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_VERSION=1.4.21
++
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted an iptables version with unbounded --wait"
++    fi
++
++    assert_contains "${output}" "bounded xtables lock wait"
++    assert_no_probe_creation
++}
++
++test_startup_rejects_missing_ipv6_connmark_match() {
++    local output
++
++    setup_case
++    enable_ipv6_tables filter
++    export MOCK_IPTABLES_FAIL_CONNMARK=ip6tables
++
++    if output="$(run_startup_preflight 2>&1)"; then
++        fail "startup accepted missing IPv6 connmark match support"
++    fi
++
++    assert_contains "${output}" "CONNMARK restore target"
++    [ ! -s "${MOCK_CHAINS}.v6" ] && [ ! -s "${MOCK_RULES}.v6" ] ||
++        fail "IPv6 probe state remains after append failure"
++}
++
++test_rule_creation_lost_response() {
++    local result
++    local status
++
++    for result in failure timeout signal; do
++        setup_case
++        export MOCK_IPTABLES_NEW_RESULT="${result}"
++        status=0
++
++        run_connmark_restore_probe 2>/dev/null || status=$?
++        assert_nonzero_status "${status}"
++        if [ "${result}" = signal ] && [ "${status}" -ne 143 ]; then
++            fail "probe exited with ${status} after TERM during creation"
++        fi
++
++        assert_probe_state_clean
++        grep -Eq -- ' -X ts-pf-rule-[0-9]+-[0-9]+ --wait 5$' "${MOCK_COMMANDS}" ||
++            fail "uncertain creation did not attempt exact empty-chain removal"
++        if grep -Eq -- ' -(A|D|F) ' "${MOCK_COMMANDS}"; then
++            fail "uncertain creation performed a rule write"
++        fi
++    done
++}
++
++test_rule_creation_existing_chain_untouched() {
++    local output
++
++    setup_case
++
++    # shellcheck disable=SC2329
++    iptables_preflight_chain_name() {
++        printf '%s\n' ts-pf-rule-preexisting
++    }
++    printf '%s\n' 'mangle|ts-pf-rule-preexisting' >"${MOCK_CHAINS}"
++    printf '%s\n' 'mangle|ts-pf-rule-preexisting|-j RETURN' >"${MOCK_RULES}"
++
++    if output="$(run_connmark_restore_probe 2>&1)"; then
++        fail "probe reused a preexisting chain"
++    fi
++
++    assert_contains "${output}" "already exists"
++    if grep -Eq -- ' -(N|A|D|F|X) ' "${MOCK_COMMANDS}"; then
++        fail "probe wrote before proving its chain name was unused"
++    fi
++    grep -Fxq 'mangle|ts-pf-rule-preexisting|-j RETURN' "${MOCK_RULES}" ||
++        fail "preexisting chain contents changed"
++}
++
++test_rule_creation_preserves_raced_collision() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_NEW_RESULT=collision
++
++    if output="$(run_connmark_restore_probe 2>&1)"; then
++        fail "rule probe accepted a chain collision"
++    fi
++
++    assert_contains "${output}" "already exists"
++    [ -s "${MOCK_CHAINS}" ] || fail "rule probe deleted a chain after explicit EEXIST"
++    if grep -Eq -- ' -(A|D|F|X) ' "${MOCK_COMMANDS}"; then
++        fail "rule probe wrote to a chain after explicit EEXIST"
++    fi
++}
++
++test_rule_append_rejects_success_without_progress() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_APPEND_NO_PROGRESS=1
++
++    if output="$(run_connmark_restore_probe 2>&1)"; then
++        fail "startup accepted successful append with no private-chain rule"
++    fi
++
++    assert_contains "${output}" "cannot confirm one CONNMARK restore target rule"
++    assert_probe_state_clean
++}
++
++test_rule_cleanup_preserves_foreign_state() {
++    local fixture
++    local output
++
++    for fixture in uncertain-rule extra-rule external-reference; do
++        setup_case
++        case "${fixture}" in
++        uncertain-rule) export MOCK_IPTABLES_NEW_RESULT=foreign ;;
++        extra-rule) export MOCK_IPTABLES_FOREIGN_RULE=1 ;;
++        external-reference) export MOCK_IPTABLES_FOREIGN_REF=1 ;;
++        esac
++
++        if output="$(run_connmark_restore_probe 2>&1)"; then
++            fail "probe accepted ${fixture}"
++        fi
++
++        assert_contains "${output}" "cannot remove temporary mangle preflight chain"
++        if grep -Eq -- ' -(D|F|X) ' "${MOCK_COMMANDS}"; then
++            fail "cleanup mutated drifted probe state with ${fixture}"
++        fi
++        [ -s "${MOCK_CHAINS}" ] || fail "drifted probe chain disappeared"
++    done
++}
++
++test_rule_cleanup_confirms_completed_deletes_after_timeout() {
++    local output
++    local phase
++
++    for phase in rule failure-path chain; do
++        setup_case
++        case "${phase}" in
++        rule) export MOCK_IPTABLES_RULE_DELETE_RESULT=timeout ;;
++        failure-path)
++            export MOCK_IPTABLES_FAIL_VERIFY=1
++            export MOCK_IPTABLES_RULE_DELETE_RESULT=timeout
++            ;;
++        chain) export MOCK_IPTABLES_CHAIN_DELETE_TIMEOUT=1 ;;
++        esac
++
++        if output="$(run_connmark_restore_probe 2>&1)"; then
++            fail "probe accepted a timed-out ${phase} deletion"
++        fi
++
++        assert_probe_state_clean
++        assert_contains "${output}" "returned exit 124"
++        assert_contains "${output}" "cannot remove temporary mangle preflight chain"
++        if [ "${phase}" = failure-path ]; then
++            assert_contains "${output}" "cannot verify iptables prerequisite CONNMARK restore target"
++        fi
++        [ "$(grep -c -- ' -D ' "${MOCK_COMMANDS}")" -eq 1 ] ||
++            fail "cleanup retried the exact rule deletion"
++        [ "$(grep -c -- ' -X ' "${MOCK_COMMANDS}")" -eq 1 ] ||
++            fail "cleanup retried the exact chain deletion"
++        [ "$(tail -n 1 "${MOCK_COMMANDS}")" = 'iptables -t mangle -S --wait 5' ] ||
++            fail "cleanup did not read back the final chain deletion"
++    done
++}
++
++test_rule_cleanup_stops_if_timed_out_delete_cannot_be_confirmed() {
++    local result
++
++    for result in unreadable unchanged foreign reference vanished; do
++        setup_case
++        export MOCK_IPTABLES_RULE_DELETE_RESULT="${result}"
++
++        if run_connmark_restore_probe 2>/dev/null; then
++            fail "probe accepted a timed-out deletion with ${result} state"
++        fi
++
++        [ "$(tail -n 1 "${MOCK_COMMANDS}")" = 'iptables -t mangle -S --wait 5' ] ||
++            fail "cleanup did not read back the timed-out change in ${result} state"
++        [ "$(grep -c -- ' -D ' "${MOCK_COMMANDS}")" -eq 1 ] ||
++            fail "cleanup retried the rule deletion in ${result} state"
++        if grep -Eq -- ' -(F|X) ' "${MOCK_COMMANDS}"; then
++            fail "cleanup deleted an unconfirmed chain in ${result} state"
++        fi
++        case "${result}" in
++        foreign) grep -Eq '^mangle\|ts-pf-rule-.+\|-j RETURN$' "${MOCK_RULES}" ||
++            fail "cleanup removed the replacement rule" ;;
++        reference) grep -Fq 'mangle|OUTPUT|-g ts-pf-rule-' "${MOCK_RULES}" ||
++            fail "cleanup removed an external reference" ;;
++        esac
++    done
++}
++
++test_rule_cleanup_rejects_success_without_progress() {
++    local output
++
++    setup_case
++    export MOCK_IPTABLES_DELETE_NO_PROGRESS=1
++
++    if output="$(run_connmark_restore_probe 2>&1)"; then
++        fail "startup trusted successful delete with a residual chain"
++    fi
++
++    assert_contains "${output}" "cannot remove temporary mangle preflight chain"
++    grep -Fq 'mangle|ts-pf-rule-' "${MOCK_CHAINS}" ||
++        fail "mock did not leave the allegedly deleted chain behind"
++}
++
+ run_case() {
+     local name="$1"
+     local function_name="$2"
+@@ -419,6 +923,39 @@ run_case \
+     "temporary-chain verification failure cleans up" \
+     test_verify_failure_cleanup
+ 
++run_case "startup exercises both exact CONNMARK rules in each required family" \
++    test_startup_rule_parity_without_optional_ipv6_nat
++run_case "startup leaves the inactive IPv6 family untouched" \
++    test_startup_inactive_ipv6_unprobed
++run_case "startup leaves the disabled IPv6 family untouched" \
++    test_startup_disabled_ipv6_unprobed
++run_case "startup probes active IPv6 NAT without creating a parent jump" \
++    test_startup_active_ipv6_nat_without_parent_probe
++run_case "startup checks all required families before any write" \
++    test_startup_rejects_later_family_read_failure_before_writes
++run_case "startup rejects incomplete and warned full-table listings" \
++    test_startup_rejects_incomplete_or_warned_reads_before_writes
++run_case "startup rejects a provider with unbounded lock wait" \
++    test_startup_rejects_unbounded_wait_provider_before_writes
++run_case "startup requires lowercase IPv6 connmark match support" \
++    test_startup_rejects_missing_ipv6_connmark_match
++run_case "guarded rule creation handles failure, timeout and TERM" \
++    test_rule_creation_lost_response
++run_case "rule creation preserves a preexisting probe name" \
++    test_rule_creation_existing_chain_untouched
++run_case "rule creation leaves a raced chain collision intact" \
++    test_rule_creation_preserves_raced_collision
++run_case "rule append rejects successful return without a private-chain rule" \
++    test_rule_append_rejects_success_without_progress
++run_case "rule cleanup preserves uncertain, foreign and referenced probe state" \
++    test_rule_cleanup_preserves_foreign_state
++run_case "rule cleanup confirms committed deletions after timeout and reports failure" \
++    test_rule_cleanup_confirms_completed_deletes_after_timeout
++run_case "rule cleanup stops when a timed-out deletion cannot be confirmed" \
++    test_rule_cleanup_stops_if_timed_out_delete_cannot_be_confirmed
++run_case "rule cleanup rejects successful deletion with a residual chain" \
++    test_rule_cleanup_rejects_success_without_progress
++
+ printf '\nResults: %s passed, %s failed\n' \
+     "${PASS_COUNT}" \
+     "${FAIL_COUNT}"

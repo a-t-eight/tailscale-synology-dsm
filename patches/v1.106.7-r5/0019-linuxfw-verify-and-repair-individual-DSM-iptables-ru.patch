@@ -1,0 +1,2948 @@
+From 9cce087c03641d489e90f146f2dd17cb88fefbc9 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 17:44:07 +1100
+Subject: [PATCH 19/25] linuxfw: verify and repair individual DSM iptables
+ rules
+
+Derive the ordered child rules and mark transfers from the intended
+configuration. Check full listings for conflicts, recheck before each
+operation and verify the actual result. Remember unresolved mangle
+placement across retries. Remove only recognized rows during teardown
+and standalone cleanup. Leave inactive IPv6 tables alone. Cover partial
+loss and failure with executable mock providers.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ util/linuxfw/iptables.go                      |  95 +--
+ util/linuxfw/iptables_runner.go               | 135 ++--
+ util/linuxfw/iptables_synology.go             |  99 ++-
+ util/linuxfw/iptables_synology_cleanup.go     | 151 +++++
+ .../linuxfw/iptables_synology_cleanup_test.go | 147 +++++
+ util/linuxfw/iptables_synology_connmark.go    | 456 +++++++++++++
+ .../iptables_synology_connmark_test.go        | 611 ++++++++++++++++++
+ util/linuxfw/iptables_synology_rules.go       | 532 +++++++++++++++
+ util/linuxfw/iptables_synology_rules_test.go  | 360 +++++++++++
+ util/linuxfw/iptables_synology_test.go        |   8 +-
+ 10 files changed, 2439 insertions(+), 155 deletions(-)
+ create mode 100644 util/linuxfw/iptables_synology_cleanup.go
+ create mode 100644 util/linuxfw/iptables_synology_cleanup_test.go
+ create mode 100644 util/linuxfw/iptables_synology_connmark.go
+ create mode 100644 util/linuxfw/iptables_synology_connmark_test.go
+ create mode 100644 util/linuxfw/iptables_synology_rules.go
+ create mode 100644 util/linuxfw/iptables_synology_rules_test.go
+
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+index b50b23134582d003739dea1410d85da5880e534e..a42e72631179816335d65f5b21d6c288b1d11502 100644
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -94,12 +94,14 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if systemDistro == distro.Synology {
++		return newSynologyIPTablesRunner(ipt4, "/proc/net/ip6_tables_names", logf), nil
++	}
+ 
+ 	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
+ 	v6err := CheckIPv6(logf)
+ 	ip6terr := checkIP6TablesExists()
+ 	var ipt6 *iptablesProvider
+-	var probeErr error
+ 	switch {
+ 	case v6err != nil:
+ 		logf("disabling tunneled IPv6 due to system IPv6 config: %v", v6err)
+@@ -114,13 +116,8 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 			logf("disabling tunneled IPv6 due to ip6tables init failure: %v", err)
+ 		} else {
+ 			supportsV6 = true
+-			if systemDistro == distro.Synology {
+-				probeErr = synologyIPTablesProbeError(ipt6)
+-			}
+-			if probeErr == nil {
+-				supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
+-				supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
+-			}
++			supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
++			supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
+ 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
+ 		}
+ 	}
+@@ -131,17 +128,35 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 		v6NATAvailable:    supportsV6NAT,
+ 		v6FilterAvailable: supportsV6Filter,
+ 	}
+-	if systemDistro == distro.Synology {
+-		runner.synology = true
+-		filterActive, natActive, err := synologyActiveIPv6Tables()
+-		runner.v6FilterAvailable = supportsV6Filter || filterActive && v6err == nil
+-		runner.v6NATAvailable = supportsV6NAT || natActive && v6err == nil
+-		if (runner.v6FilterAvailable || runner.v6NATAvailable) && ipt6 == nil {
+-			probeErr = fmt.Errorf("active DSM IPv6 table has no ip6tables provider")
++	return runner, nil
++}
++
++func newSynologyIPTablesRunner(ipt4 *iptablesProvider, ipv6TablesPath string, logf logger.Logf) *iptablesRunner {
++	r := &iptablesRunner{ipt4: ipt4, synology: true}
++	active, err := readSynologyActiveTables(ipv6TablesPath)
++	r.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), err)
++	if err != nil {
++		return r
++	}
++	if err := CheckIPv6(logf); err != nil {
++		logf("disabling tunneled IPv6 due to system IPv6 config: %v", err)
++		return r
++	}
++	r.v6Available = true
++	r.v6FilterAvailable, r.v6NATAvailable = active.filter, active.nat
++	if active.filter || active.nat {
++		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
++		if err != nil {
++			r.reconcileProbeErr = errors.Join(r.reconcileProbeErr, fmt.Errorf("active DSM IPv6 table has no usable ip6tables provider: %w", err))
++			r.v6Available = false
++			r.v6FilterAvailable, r.v6NATAvailable = false, false
++			return r
+ 		}
+-		runner.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), probeErr, err)
++		r.ipt6 = ipt6
++		r.reconcileProbeErr = errors.Join(r.reconcileProbeErr, synologyIPTablesProbeError(ipt6))
+ 	}
+-	return runner, nil
++	logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", r.v6Available, r.v6FilterAvailable, r.v6NATAvailable)
++	return r
+ }
+ 
+ const synologyIPTablesWaitSeconds = 5
+@@ -202,10 +217,10 @@ func (p *iptablesProvider) listTable(table string) (string, error) {
+ 	cmd.Stderr = &stderr
+ 	out, err := cmd.Output()
+ 	if err != nil {
+-		return "", fmt.Errorf("%s %v: %w: %s", p.path, args, err, strings.TrimSpace(stderr.String()))
++		return "", fmt.Errorf("provider listing failed: %w", err)
+ 	}
+ 	if stderr.Len() > 0 {
+-		return "", fmt.Errorf("%s %v: %s", p.path, args, strings.TrimSpace(stderr.String()))
++		return "", errors.New("provider emitted a diagnostic while listing the table")
+ 	}
+ 	return string(out), nil
+ }
+@@ -289,9 +304,11 @@ func init() {
+ func ipTablesCleanUp(logf logger.Logf) {
+ 	switch distro.Get() {
+ 	case distro.Synology:
+-		filter, nat, err := synologyActiveIPv6Tables()
++		active4, v4Err := readSynologyActiveTables("/proc/net/ip_tables_names")
++		active6, v6Err := readSynologyActiveTables("/proc/net/ip6_tables_names")
++		err := errors.Join(v4Err, v6Err)
+ 		if err == nil {
+-			err = clearSynologyRules(filter, nat, logf)
++			err = clearSynologyRules(active4, active6)
+ 		}
+ 		if err != nil {
+ 			logf("linuxfw: clear DSM iptables: %v", err)
+@@ -313,41 +330,43 @@ func ipTablesCleanUp(logf logger.Logf) {
+ 	}
+ }
+ 
+-// synologyActiveIPv6Tables reports the DSM kernel's loaded IPv6 xtables
+-// tables. Standalone cleanup checks these without autoloading a module or
+-// probing IPv6 routing support.
+-func synologyActiveIPv6Tables() (filter, nat bool, err error) {
+-	out, err := os.ReadFile("/proc/net/ip6_tables_names")
++type synologyActiveTables struct {
++	filter, nat, mangle bool
++}
++
++// readSynologyActiveTables reads loaded legacy xtables tables without
++// autoloading a module or probing routing support.
++func readSynologyActiveTables(path string) (synologyActiveTables, error) {
++	var active synologyActiveTables
++	out, err := os.ReadFile(path)
+ 	if errors.Is(err, os.ErrNotExist) {
+-		return false, false, nil
++		return active, nil
+ 	}
+ 	if err != nil {
+-		return false, false, err
++		return active, err
+ 	}
+ 	for _, table := range strings.Fields(string(out)) {
+-		filter = filter || table == "filter"
+-		nat = nat || table == "nat"
++		active.filter = active.filter || table == "filter"
++		active.nat = active.nat || table == "nat"
++		active.mangle = active.mangle || table == "mangle"
+ 	}
+-	return filter, nat, nil
++	return active, nil
+ }
+ 
+-func clearSynologyRules(filter, nat bool, logf logger.Logf) error {
++func clearSynologyRules(active4, active6 synologyActiveTables) error {
+ 	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
+ 	if err != nil {
+ 		return err
+ 	}
+-	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: filter, v6NATAvailable: nat}
+-	if filter || nat {
++	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: active6.filter, v6NATAvailable: active6.nat}
++	if active6.filter || active6.nat || active6.mangle {
+ 		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
+ 		if err != nil {
+ 			return err
+ 		}
+ 		r.ipt6 = ipt6
+ 	}
+-	if err := r.DelHooks(logf); err != nil {
+-		return err
+-	}
+-	return r.DelChains()
++	return r.clearSynologyOwnedRules(active4.mangle, active6.mangle)
+ }
+ 
+ // clearRules clears all the iptables rules created by Tailscale for the given
+diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
+index 3cc5b385398ae7f905cb55d1215f1a52271aa096..4ae8dc375f18623c598abf761f6890a8bf7fe912 100644
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -44,8 +44,10 @@ type iptablesRunner struct {
+ 	v6NATAvailable    bool
+ 	v6FilterAvailable bool
+ 
+-	synology          bool
+-	reconcileProbeErr error // DSM provider or capability probe failed
++	synology              bool
++	reconcileProbeErr     error // DSM provider or capability probe failed
++	synologyRuleState     synologyRuleState
++	synologyManglePending [2]synologyManglePending
+ }
+ 
+ func checkIP6TablesExists() error {
+@@ -84,7 +86,7 @@ func (i *iptablesRunner) getIPTByAddr(addr netip.Addr) iptablesInterface {
+ // AddLoopbackRule adds an iptables rule to permit loopback traffic to
+ // a local Tailscale IP.
+ func (i *iptablesRunner) AddLoopbackRule(addr netip.Addr) error {
+-	if err := i.getIPTByAddr(addr).Insert("filter", "ts-input", 1, "-i", "lo", "-s", addr.String(), "-j", "ACCEPT"); err != nil {
++	if err := i.getIPTByAddr(addr).Insert("filter", "ts-input", 1, loopbackRuleArgs(addr)...); err != nil {
+ 		return fmt.Errorf("adding loopback allow rule for %q: %w", addr, err)
+ 	}
+ 
+@@ -104,7 +106,7 @@ func tsChain(chain string) string {
+ // blocked by the absence of its loopback rule.
+ func (i *iptablesRunner) DelLoopbackRule(addr netip.Addr) error {
+ 	ipt := i.getIPTByAddr(addr)
+-	args := []string{"-i", "lo", "-s", addr.String(), "-j", "ACCEPT"}
++	args := loopbackRuleArgs(addr)
+ 	exists, err := ipt.Exists("filter", "ts-input", args...)
+ 	if err != nil {
+ 		return fmt.Errorf("checking loopback allow rule for %q: %w", addr, err)
+@@ -263,7 +265,7 @@ func (i *iptablesRunner) AddBase(tunname string) error {
+ // supplemented by later calls to other helpers.
+ func (i *iptablesRunner) addBase4(tunname string) error {
+ 	// Explicitly allow all inbound traffic to the tun interface
+-	args := []string{"-i", tunname, "-j", "ACCEPT"}
++	args := inputAcceptRuleArgs(tunname)
+ 	if err := i.ipt4.Append("filter", "ts-input", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-input: %w", args, err)
+ 	}
+@@ -279,19 +281,19 @@ func (i *iptablesRunner) addBase4(tunname string) error {
+ 	// POSTROUTING. So instead, we match on the inbound interface in
+ 	// filter/FORWARD, and set a packet mark that nat/POSTROUTING can
+ 	// use to effectively run that same test again.
+-	args = []string{"-i", tunname, "-j", "MARK", "--set-mark", subnetRouteMark + "/" + fwmarkMask}
++	args = forwardMarkRuleArgs(tunname)
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
++	args = forwardMarkedAcceptRuleArgs()
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-o", tunname, "-s", tsaddr.CGNATRange().String(), "-j", "DROP"}
++	args = forwardCGNATDropRuleArgs(tunname)
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	args = forwardAcceptRuleArgs(tunname)
+ 	if err := i.ipt4.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v4/filter/ts-forward: %w", args, err)
+ 	}
+@@ -389,22 +391,22 @@ func (i *iptablesRunner) addBase6(tunname string) error {
+ 	// from tailscale0.
+ 
+ 	// Explicitly allow all other inbound traffic to the tun interface
+-	args := []string{"-i", tunname, "-j", "ACCEPT"}
++	args := inputAcceptRuleArgs(tunname)
+ 	if err := i.ipt6.Append("filter", "ts-input", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-input: %w", args, err)
+ 	}
+ 
+-	args = []string{"-i", tunname, "-j", "MARK", "--set-mark", subnetRouteMark + "/" + fwmarkMask}
++	args = forwardMarkRuleArgs(tunname)
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+-	args = []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
++	args = forwardMarkedAcceptRuleArgs()
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+ 	// TODO: drop forwarded traffic to tailscale0 from tailscale's ULA
+ 	// (see corresponding IPv4 CGNAT rule).
+-	args = []string{"-o", tunname, "-j", "ACCEPT"}
++	args = forwardAcceptRuleArgs(tunname)
+ 	if err := i.ipt6.Append("filter", "ts-forward", args...); err != nil {
+ 		return fmt.Errorf("adding %v in v6/filter/ts-forward: %w", args, err)
+ 	}
+@@ -484,7 +486,7 @@ func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
+ // AddSNATRule adds a netfilter rule to SNAT traffic destined for
+ // local subnets.
+ func (i *iptablesRunner) AddSNATRule() error {
+-	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
++	args := subnetSNATRuleArgs()
+ 	for _, ipt := range i.getNATTables() {
+ 		if err := ipt.Append("nat", "ts-postrouting", args...); err != nil {
+ 			return fmt.Errorf("adding %v in nat/ts-postrouting: %w", args, err)
+@@ -496,7 +498,7 @@ func (i *iptablesRunner) AddSNATRule() error {
+ // DelSNATRule removes the netfilter rule to SNAT traffic destined for
+ // local subnets. An error is returned if the rule does not exist.
+ func (i *iptablesRunner) DelSNATRule() error {
+-	args := []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
++	args := subnetSNATRuleArgs()
+ 	for _, ipt := range i.getNATTables() {
+ 		if err := ipt.Delete("nat", "ts-postrouting", args...); err != nil {
+ 			return fmt.Errorf("deleting %v in nat/ts-postrouting: %w", args, err)
+@@ -571,96 +573,45 @@ func (i *iptablesRunner) DelStatefulRule(tunname string) error {
+ // mangle/OUTPUT (to save marks to conntrack) before rp_filter checks, enabling
+ // proper routing table lookups for exit nodes and subnet routers.
+ func (i *iptablesRunner) AddConnmarkSaveRule() error {
+-	ensureRule := func(ipt iptablesInterface, chain string, args []string) error {
+-		exists, err := ipt.Exists("mangle", chain, args...)
++	if i.synology {
++		tables, err := i.readSynologyMangle(true, i.HasIPV6Filter())
+ 		if err != nil {
+-			return fmt.Errorf("checking for %v in mangle/%s: %w", args, chain, err)
+-		}
+-		if !exists {
+-			if err := ipt.Insert("mangle", chain, 1, args...); err != nil {
+-				return fmt.Errorf("adding %v in mangle/%s: %w", args, chain, err)
+-			}
+-		}
+-		return nil
+-	}
+-
+-	// mangle/PREROUTING: Restore mark from conntrack for ESTABLISHED/RELATED connections
+-	// This runs BEFORE routing decision and rp_filter check
+-	// The connmark check ensures we only restore when Tailscale has marked the connection,
+-	// preventing us from wiping mark bits set by other systems when ct mark is zero.
+-	for _, ipt := range i.getTables() {
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "ESTABLISHED,RELATED",
+-			"-m", "connmark",
+-			"!", "--mark", "0x0/" + fwmarkMask, // Only restore if ct mark has Tailscale bits set
+-			"-j", "CONNMARK",
+-			"--restore-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ensureRule(ipt, "PREROUTING", args); err != nil {
+ 			return err
+ 		}
++		return changeSynologyMangle(tables, true)
+ 	}
+-
+-	// mangle/OUTPUT: Save mark to conntrack for NEW connections with non-zero marks
+-	for _, ipt := range i.getTables() {
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "NEW",
+-			"-m", "mark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--save-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ensureRule(ipt, "OUTPUT", args); err != nil {
+-			return err
++	for _, rule := range connmarkRules {
++		args := rule.args()
++		for _, ipt := range i.getTables() {
++			exists, err := ipt.Exists("mangle", rule.builtin, args...)
++			if err != nil {
++				return fmt.Errorf("checking for %v in mangle/%s: %w", args, rule.builtin, err)
++			}
++			if !exists {
++				if err := ipt.Insert("mangle", rule.builtin, 1, args...); err != nil {
++					return fmt.Errorf("adding %v in mangle/%s: %w", args, rule.builtin, err)
++				}
++			}
+ 		}
+ 	}
+-
+ 	return nil
+ }
+ 
+ // DelConnmarkSaveRule removes conntrack marking rules added by AddConnmarkSaveRule.
+ func (i *iptablesRunner) DelConnmarkSaveRule() error {
++	if i.synology {
++		tables, err := i.readSynologyMangle(true, i.HasIPV6Filter())
++		if err != nil {
++			return err
++		}
++		return changeSynologyMangle(tables, false)
++	}
+ 	for _, ipt := range i.getTables() {
+-		// Delete PREROUTING rule
+-		args := []string{
+-			"-m", "conntrack",
+-			"--ctstate", "ESTABLISHED,RELATED",
+-			"-m", "connmark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--restore-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Delete("mangle", "PREROUTING", args...); err != nil {
+-			if !isNotExistError(err) {
+-				return fmt.Errorf("deleting connmark rule in mangle/PREROUTING: %w", err)
+-			}
+-			// Rule doesn't exist - this is fine for idempotency
+-		}
+-
+-		// Delete OUTPUT rule
+-		args = []string{
+-			"-m", "conntrack",
+-			"--ctstate", "NEW",
+-			"-m", "mark",
+-			"!", "--mark", "0x0/" + fwmarkMask,
+-			"-j", "CONNMARK",
+-			"--save-mark",
+-			"--nfmask", fwmarkMask,
+-			"--ctmask", fwmarkMask,
+-		}
+-		if err := ipt.Delete("mangle", "OUTPUT", args...); err != nil {
+-			if !isNotExistError(err) {
+-				return fmt.Errorf("deleting connmark rule in mangle/OUTPUT: %w", err)
++		for _, rule := range connmarkRules {
++			err := ipt.Delete("mangle", rule.builtin, rule.args()...)
++			if err != nil && !isNotExistError(err) {
++				return fmt.Errorf("deleting connmark rule in mangle/%s: %w", rule.builtin, err)
+ 			}
+-			// Rule doesn't exist - this is fine for idempotency
+ 		}
+ 	}
+ 	return nil
+diff --git a/util/linuxfw/iptables_synology.go b/util/linuxfw/iptables_synology.go
+index 94d21623f77c2d56a0ca673be0ccade0c85f2495..31167621b4de81f6122626d0f6e2c4b4239a45c4 100644
+--- a/util/linuxfw/iptables_synology.go
++++ b/util/linuxfw/iptables_synology.go
+@@ -7,6 +7,7 @@
+ 
+ import (
+ 	"fmt"
++	"maps"
+ 	"slices"
+ 	"strings"
+ 
+@@ -31,10 +32,11 @@ type synologyHook struct {
+ }
+ 
+ type synologyHookTable struct {
+-	ipt    synologyTableReader
+-	family string
+-	name   string
+-	hooks  []synologyHook
++	ipt     synologyTableReader
++	family  string
++	name    string
++	hooks   []synologyHook
++	listing synologyTableListing
+ }
+ 
+ func (t *synologyHookTable) read() error {
+@@ -42,7 +44,10 @@ func (t *synologyHookTable) read() error {
+ 	if err != nil {
+ 		return fmt.Errorf("listing DSM %s %s table: %w", t.family, t.name, err)
+ 	}
+-	t.hooks, err = parseSynologyTable(t.name, out)
++	t.listing, err = decodeSynologyTable(t.name, out)
++	if err == nil {
++		t.hooks, err = t.listing.hooks(t.name)
++	}
+ 	if err != nil {
+ 		return fmt.Errorf("checking DSM %s %s table: %w", t.family, t.name, err)
+ 	}
+@@ -53,55 +58,95 @@ func (t *synologyHookTable) read() error {
+ // about an absent hook. A hook must be an exact jump to its declared child
+ // from the builtin or via the builtin's single exact DSM delegation.
+ func parseSynologyTable(table, output string) ([]synologyHook, error) {
++	listing, err := decodeSynologyTable(table, output)
++	if err != nil {
++		return nil, err
++	}
++	return listing.hooks(table)
++}
++
++type synologyTableListing struct {
++	chains map[string]string // "-N" or the builtin policy
++	rules  map[string][][]string
++}
++
++func (s synologyTableListing) equal(other synologyTableListing) bool {
++	return maps.Equal(s.chains, other.chains) &&
++		maps.EqualFunc(s.rules, other.rules, func(a, b [][]string) bool {
++			return slices.EqualFunc(a, b, slices.Equal)
++		})
++}
++
++func (s synologyTableListing) clone() synologyTableListing {
++	return synologyTableListing{maps.Clone(s.chains), maps.Clone(s.rules)}
++}
++
++func decodeSynologyTable(table, output string) (synologyTableListing, error) {
+ 	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
+-	parents := builtins[:2]
+-	if table == "nat" {
++	switch table {
++	case "nat":
+ 		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
+-		parents = builtins[3:]
++	case "mangle":
++		builtins = []string{"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"}
+ 	}
+-
+ 	if !strings.HasSuffix(output, "\n") {
+-		return nil, fmt.Errorf("missing complete table listing")
++		return synologyTableListing{}, fmt.Errorf("missing complete table listing")
+ 	}
+ 	chains := make(map[string]string)
+ 	rules := make(map[string][][]string)
+ 	for lineNo, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
+ 		fields, err := shellquote.Split(line)
+ 		if err != nil || len(fields) < 2 || fields[1] == "" {
+-			return nil, fmt.Errorf("invalid table listing line %d", lineNo+1)
++			return synologyTableListing{}, fmt.Errorf("invalid table listing line %d", lineNo+1)
+ 		}
+ 		op, chain := fields[0], fields[1]
+ 		switch op {
+ 		case "-P", "-N":
+ 			if _, exists := chains[chain]; exists {
+-				return nil, fmt.Errorf("duplicate declaration of %s", chain)
++				return synologyTableListing{}, fmt.Errorf("duplicate declaration of %s", chain)
+ 			}
+ 			if op == "-P" && (len(fields) != 3 || !slices.Contains(builtins, chain) || fields[2] != "ACCEPT" && fields[2] != "DROP") ||
+ 				op == "-N" && (len(fields) != 2 || slices.Contains(builtins, chain)) {
+-				return nil, fmt.Errorf("invalid declaration of %s", chain)
++				return synologyTableListing{}, fmt.Errorf("invalid declaration of %s", chain)
++			}
++			chains[chain] = fields[len(fields)-1]
++			if op == "-N" {
++				chains[chain] = op
+ 			}
+-			chains[chain] = op
+ 		case "-A":
+ 			if chains[chain] == "" {
+-				return nil, fmt.Errorf("rule in undeclared chain %s", chain)
++				return synologyTableListing{}, fmt.Errorf("rule in undeclared chain %s", chain)
+ 			}
+ 			args := fields[2:]
+-			if len(args) > 0 {
+-				switch args[len(args)-1] {
++			if len(args) > 0 && (len(args) == 1 || !synologyOpaqueValueOption(args[len(args)-2])) {
++				last := args[len(args)-1]
++				switch last {
+ 				case "-j", "-g", "--jump", "--goto", "!":
+-					return nil, fmt.Errorf("incomplete rule in %s", chain)
++					return synologyTableListing{}, fmt.Errorf("incomplete rule in %s", chain)
++				}
++				if synologyOpaqueValueOption(last) {
++					return synologyTableListing{}, fmt.Errorf("incomplete rule in %s", chain)
+ 				}
+ 			}
+ 			rules[chain] = append(rules[chain], args)
+ 		default:
+-			return nil, fmt.Errorf("unexpected table listing line %d", lineNo+1)
++			return synologyTableListing{}, fmt.Errorf("unexpected table listing line %d", lineNo+1)
+ 		}
+ 	}
+ 	for _, chain := range builtins {
+-		if chains[chain] != "-P" {
+-			return nil, fmt.Errorf("missing builtin policy for %s", chain)
++		if chains[chain] == "" {
++			return synologyTableListing{}, fmt.Errorf("missing builtin policy for %s", chain)
+ 		}
+ 	}
++	return synologyTableListing{chains, rules}, nil
++}
++
++func (s synologyTableListing) hooks(table string) ([]synologyHook, error) {
++	parents := []string{"INPUT", "FORWARD"}
++	if table == "nat" {
++		parents = []string{"POSTROUTING"}
++	}
++	chains, rules := s.chains, s.rules
+ 
+ 	var hooks []synologyHook
+ 	for _, builtin := range parents {
+@@ -155,12 +200,24 @@ func parseSynologyTable(table, output string) ([]synologyHook, error) {
+ 	return hooks, nil
+ }
+ 
++func synologyOpaqueValueOption(arg string) bool {
++	switch arg {
++	case "--comment", "--string", "--hex-string":
++		return true
++	}
++	return false
++}
++
+ func countSynologyReferences(rules map[string][][]string, target string) int {
+ 	n := 0
+ 	for _, chainRules := range rules {
+ 		for _, args := range chainRules {
+ 			for j := 0; j+1 < len(args); j++ {
+ 				arg := args[j]
++				if synologyOpaqueValueOption(arg) {
++					j++
++					continue
++				}
+ 				if (arg == "-j" || arg == "--jump" || arg == "-g" || arg == "--goto") && args[j+1] == target {
+ 					n++
+ 					break
+diff --git a/util/linuxfw/iptables_synology_cleanup.go b/util/linuxfw/iptables_synology_cleanup.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcb8e2fc3edef5edfc1d2f0180ea761957d2fb0e
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_cleanup.go
+@@ -0,0 +1,151 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"fmt"
++	"net/netip"
++	"slices"
++	"strconv"
++
++	"tailscale.com/net/tsaddr"
++)
++
++// clearSynologyOwnedRules proves ownership in every enabled table before
++// deleting any row. Standalone cleanup has no in-memory router state.
++func (r *iptablesRunner) clearSynologyOwnedRules(mangle4, mangle6 bool) error {
++	tables, err := r.readSynologyHooks()
++	if err != nil {
++		return err
++	}
++	for _, t := range tables {
++		for _, hook := range t.hooks {
++			if hook.foreign {
++				return fmt.Errorf("extra reference to DSM %s %s/%s", t.family, t.name, hook.child)
++			}
++			rows := t.listing.rules[hook.child]
++			if !isStandaloneSynologyChild(hook, rows, t.ipt != r.ipt4) {
++				return fmt.Errorf("unrecognized rules in DSM %s %s/%s", t.family, t.name, hook.child)
++			}
++		}
++	}
++	mangle, err := r.readSynologyMangle(mangle4, mangle6)
++	if err != nil {
++		return err
++	}
++	for n := range tables {
++		t := &tables[n]
++		for h := range t.hooks {
++			hook := t.hooks[h]
++			if err := t.removeChild(hook, true); err != nil {
++				return fmt.Errorf("removing DSM %s %s/%s: %w", t.family, t.name, hook.child, err)
++			}
++		}
++	}
++	if err := changeSynologyMangle(mangle, false); err != nil {
++		return err
++	}
++	for _, t := range tables {
++		if err := t.checkUnchanged(); err != nil {
++			return err
++		}
++	}
++	return checkSynologyMangleUnchanged(mangle)
++}
++
++// isStandaloneSynologyChild accepts an ordered subset of the DSM package
++// writer's rules. An earlier cleanup or repair may have ended partway
++// through. Unknown rows, duplicate rows and mixed CGNAT modes are unsafe.
++func isStandaloneSynologyChild(hook synologyHook, rows [][]string, ipv6 bool) bool {
++	if len(rows) == 0 {
++		return true
++	}
++	cfg := SynologyRuleConfig{Tunnel: "tailscale0", CGNAT: CGNATModeDrop, Stateful: true, SNAT: true}
++	if hook.child == "ts-input" {
++		var port uint16
++		for _, args := range rows {
++			if addr, ok := standaloneSynologyLoopback(args, ipv6); ok {
++				cfg.LocalAddrs = append(cfg.LocalAddrs, addr)
++			}
++			if idx := slices.Index(args, "--dport"); idx >= 0 {
++				if port != 0 || idx+1 >= len(args) {
++					return false
++				}
++				p, err := strconv.ParseUint(args[idx+1], 10, 16)
++				if err != nil || p == 0 || synologyChildRuleKey(args) != synologyChildRuleKey(buildMagicsockPortRule(uint16(p))) {
++					return false
++				}
++				port = uint16(p)
++			}
++		}
++		if ipv6 {
++			cfg.PortV6 = port
++		} else {
++			cfg.PortV4 = port
++		}
++	}
++
++	match := func() bool {
++		rules, err := cfg.rules(hook.child, ipv6)
++		if err != nil {
++			return false
++		}
++		order := make(map[string]int, len(rules))
++		for _, rule := range rules {
++			order[synologyChildRuleKey(rule.args)] = rule.order
++		}
++		previous := -1
++		for _, args := range rows {
++			key := synologyChildRuleKey(args)
++			pos, ok := order[key]
++			if !ok {
++				return false
++			}
++			delete(order, key)
++			// A previously unhooked DSM router can install its port
++			// before the external CGNAT policy. The port is still unique.
++			if hook.parent == "" && hook.child == "ts-input" && pos == 4 {
++				continue
++			}
++			if pos < previous || pos == previous && !(hook.child == "ts-input" && pos == 0) {
++				return false
++			}
++			previous = pos
++		}
++		return true
++	}
++	if match() {
++		return true
++	}
++	if hook.child != "ts-input" || ipv6 {
++		return false
++	}
++	cfg.CGNAT = CGNATModeReturn
++	return match()
++}
++
++func standaloneSynologyLoopback(args []string, ipv6 bool) (netip.Addr, bool) {
++	if len(args) != 6 {
++		return netip.Addr{}, false
++	}
++	idx := slices.Index(args, "-s")
++	if idx != 0 && idx != 2 {
++		return netip.Addr{}, false
++	}
++	addr, err := netip.ParseAddr(args[idx+1])
++	if err != nil {
++		p, err := netip.ParsePrefix(args[idx+1])
++		if err != nil || !p.IsSingleIP() {
++			return netip.Addr{}, false
++		}
++		addr = p.Addr()
++	}
++	if addr.Zone() != "" || addr.Is4In6() || addr.Is6() != ipv6 || !tsaddr.IsTailscaleIP(addr) ||
++		synologyChildRuleKey(args) != synologyChildRuleKey(loopbackRuleArgs(addr)) {
++		return netip.Addr{}, false
++	}
++	return addr, true
++}
+diff --git a/util/linuxfw/iptables_synology_cleanup_test.go b/util/linuxfw/iptables_synology_cleanup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..bafe6ec288c1135f2113f5da6db05691d3692cee
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_cleanup_test.go
+@@ -0,0 +1,147 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/coreos/go-iptables/iptables"
++	"tailscale.com/tstest"
++	"tailscale.com/types/logger"
++	"tailscale.com/version/distro"
++)
++
++func TestSynologyConstructorUsesActiveIPv6Tables(t *testing.T) {
++	for _, tt := range []struct {
++		name, tables                                         string
++		disabled, wantFilter, wantNAT, omitProvider, blocked bool
++	}{
++		{name: "no_active_table", tables: "raw\nmangle\n", omitProvider: true},
++		{name: "filter_only", tables: "filter\nmangle\n", wantFilter: true},
++		{name: "nat_only", tables: "nat\n", wantNAT: true},
++		{name: "disabled", tables: "filter\nnat\nmangle\n", disabled: true, omitProvider: true},
++		{name: "active_with_no_provider", tables: "filter\n", omitProvider: true, blocked: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			f := newDSMMangleFixture(t, false)
++			f.writeFile(t, "tables_names", tt.tables)
++			if !tt.omitProvider {
++				// Version is allowed for active tables. A table probe
++				// poisons the ledger even if the caller ignores its result.
++				provider := `#!/bin/sh
++dir="$DSM_MANGLE_FIXTURE"
++printf '%s\n' "$*" >> "$dir/ipv6-constructor-calls"
++[ "$*" = "--version" ] || exit 1
++printf '%s\n' 'ip6tables v1.8.3 (legacy)'
++`
++				if err := os.WriteFile(filepath.Join(f.dir, "ip6tables"), []byte(provider), 0755); err != nil {
++					t.Fatal(err)
++				}
++			}
++			tstest.Replace(t, &checkIPv6ForTest, func(logger.Logf) error {
++				if tt.disabled {
++					return errors.New("IPv6 disabled")
++				}
++				return nil
++			})
++			ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
++			if err != nil {
++				t.Fatal(err)
++			}
++			r := newSynologyIPTablesRunner(ipt4, filepath.Join(f.dir, "tables_names"), t.Logf)
++			if (r.reconcileProbeErr != nil) != tt.blocked || r.HasIPV6() != (!tt.disabled && !tt.blocked) ||
++				r.HasIPV6Filter() != tt.wantFilter || r.HasIPV6NAT() != tt.wantNAT {
++				t.Fatalf("runner capabilities IPv6=%t, filter=%t, NAT=%t, error=%v", r.HasIPV6(), r.HasIPV6Filter(), r.HasIPV6NAT(), r.reconcileProbeErr)
++			}
++			if tt.wantFilter || tt.wantNAT {
++				if got := f.read(t, "ipv6-constructor-calls"); got != "--version\n" {
++					t.Fatalf("constructor probed a table or invoked unexpected arguments: %q", got)
++				}
++			}
++		})
++	}
++}
++
++const (
++	dsmCleanupFilter = "-P INPUT DROP\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n-N DEFAULT_INPUT\n-N DOCKER\n-A INPUT -j DOCKER\n-A INPUT -j DEFAULT_INPUT\n-A DOCKER -i eth0 -j ACCEPT\n"
++	dsmCleanupNAT    = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n-N DEFAULT_POSTROUTING\n-A POSTROUTING -j DEFAULT_POSTROUTING\n-A DEFAULT_POSTROUTING -o eth0 -j MASQUERADE\n"
++
++	dsmCleanupOwnedInput4   = "-N ts-input\n-A DEFAULT_INPUT -j ts-input\n-A ts-input -s 100.64.0.7/32 -i lo -j ACCEPT\n-A ts-input -i tailscale0 -j ACCEPT\n-A ts-input -s 100.115.92.0/23 ! -i tailscale0 -j RETURN\n-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP\n-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n"
++	dsmCleanupOwnedForward4 = "-N ts-forward\n-A FORWARD -j ts-forward\n-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000\n-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT\n-A ts-forward -s 100.64.0.0/10 -o tailscale0 -j DROP\n-A ts-forward -o tailscale0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP\n-A ts-forward -o tailscale0 -j ACCEPT\n"
++	dsmCleanupOwnedInput6   = "-N ts-input\n-A DEFAULT_INPUT -j ts-input\n-A ts-input -s fd7a:115c:a1e0::7/128 -i lo -j ACCEPT\n-A ts-input -i tailscale0 -j ACCEPT\n-A ts-input -p udp -m udp --dport 51000 -j ACCEPT\n"
++	dsmCleanupOwnedSNAT     = "-N ts-postrouting\n-A DEFAULT_POSTROUTING -j ts-postrouting\n-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE\n"
++)
++
++func TestSynologyStandaloneOwnedCleanup(t *testing.T) {
++	f := newDSMMangleFixture(t, true)
++	foreignMangle := dsmManglePolicies + dsmForeignMangle
++	f.writeFile(t, "iptables.filter", dsmCleanupFilter+dsmCleanupOwnedInput4+dsmCleanupOwnedForward4)
++	f.writeFile(t, "iptables.nat", dsmCleanupNAT+dsmCleanupOwnedSNAT)
++	f.writeFile(t, "ip6tables.filter", dsmCleanupFilter+dsmCleanupOwnedInput6)
++	f.writeFile(t, "ip6tables.nat", dsmCleanupNAT+dsmCleanupOwnedSNAT)
++	f.write(t, "iptables", dsmManglePolicies+"-A PREROUTING "+dsmRestoreMark+"\n-A OUTPUT "+dsmSaveMark+"\n"+dsmForeignMangle)
++	f.write(t, "ip6tables", foreignMangle)
++	active := synologyActiveTables{filter: true, nat: true, mangle: true}
++	if err := clearSynologyRules(active, active); err != nil {
++		t.Fatal(err)
++	}
++	writes := len(f.writes(t))
++	if writes == 0 {
++		t.Fatal("expected verified deletion")
++	}
++	for file, want := range map[string]string{
++		"iptables.filter":  dsmCleanupFilter,
++		"ip6tables.filter": dsmCleanupFilter,
++		"iptables.nat":     dsmCleanupNAT,
++		"ip6tables.nat":    dsmCleanupNAT,
++		"iptables.mangle":  foreignMangle,
++		"ip6tables.mangle": foreignMangle,
++	} {
++		if got := f.read(t, file); got != want {
++			t.Errorf("%s changed beyond expected owned rows:\n%s", file, got)
++		}
++	}
++	if err := clearSynologyRules(active, active); err != nil || len(f.writes(t)) != writes {
++		t.Fatalf("second cleanup: err=%v, writes=%q", err, f.writes(t)[writes:])
++	}
++}
++
++func TestSynologyStandaloneRejectsUnknownChildrenBeforeDeleting(t *testing.T) {
++	for _, tt := range []struct {
++		name, unknown string
++	}{
++		{"foreign_row", "-A ts-input -i eth0 -j ACCEPT\n"},
++		{"duplicate", "-A ts-input -p udp --dport 51000 -j ACCEPT\n"},
++		{"additional_port", "-A ts-input -p udp --dport 52000 -j ACCEPT\n"},
++		{"out_of_range_port", "-A ts-input -p udp --dport 65536 -j ACCEPT\n"},
++		{"wrong_family", "-A ts-input -s 100.64.0.7/32 -i lo -j ACCEPT\n"},
++		{"foreign_reference", "-A DOCKER -j ts-input\n"},
++		{"non_tailscale_address", "-A ts-input -s 2001:db8::1/128 -i lo -j ACCEPT\n"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			f := newDSMMangleFixture(t, true)
++			originalMangle := dsmManglePolicies + "-A PREROUTING " + dsmRestoreMark + "\n"
++			f.writeFile(t, "iptables.filter", dsmCleanupFilter+dsmCleanupOwnedInput4)
++			f.writeFile(t, "iptables.nat", dsmCleanupNAT+dsmCleanupOwnedSNAT)
++			f.writeFile(t, "ip6tables.filter", dsmCleanupFilter+dsmCleanupOwnedInput6+tt.unknown)
++			f.write(t, "iptables", originalMangle)
++			err := clearSynologyRules(synologyActiveTables{mangle: true}, synologyActiveTables{filter: true})
++			if err == nil || !strings.Contains(err.Error(), "IPv6 filter/ts-input") {
++				t.Fatalf("cleanup accepted or misdiagnosed unknown IPv6 rules: %v", err)
++			}
++			if got := f.writes(t); len(got) != 0 {
++				t.Fatalf("cleanup wrote before checking every child: %q", got)
++			}
++			if got := f.read(t, "iptables.mangle"); got != originalMangle {
++				t.Fatalf("cleanup changed the mangle table: %q", got)
++			}
++		})
++	}
++}
+diff --git a/util/linuxfw/iptables_synology_connmark.go b/util/linuxfw/iptables_synology_connmark.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa4f8f4c2a4abe58d135d0667dfa6e7f9e912c84
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_connmark.go
+@@ -0,0 +1,456 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux
++
++package linuxfw
++
++import (
++	"errors"
++	"fmt"
++	"slices"
++	"strconv"
++	"strings"
++)
++
++type connmarkRule struct {
++	builtin   string
++	state     string
++	match     string
++	operation string
++}
++
++var connmarkRules = [...]connmarkRule{
++	{"PREROUTING", "ESTABLISHED,RELATED", "connmark", "--restore-mark"},
++	{"OUTPUT", "NEW", "mark", "--save-mark"},
++}
++
++func (rule connmarkRule) args() []string {
++	return []string{
++		"-m", "conntrack", "--ctstate", rule.state,
++		"-m", rule.match, "!", "--mark", "0x0/" + fwmarkMask,
++		"-j", "CONNMARK", rule.operation, "--nfmask", fwmarkMask, "--ctmask", fwmarkMask,
++	}
++}
++
++func (rule connmarkRule) matches(args []string) bool {
++	if len(args) != 16 || !slices.Equal(args[:3], []string{"-m", "conntrack", "--ctstate"}) ||
++		!slices.Equal(args[4:8], []string{"-m", rule.match, "!", "--mark"}) ||
++		!slices.Equal(args[9:12], []string{"-j", "CONNMARK", rule.operation}) {
++		return false
++	}
++	// iptables renders the conntrack state bitset in its own order.
++	if args[3] != rule.state && (rule.builtin != "PREROUTING" || args[3] != "RELATED,ESTABLISHED") {
++		return false
++	}
++	value, mask, ok := synologyMarkAndMask(args[8])
++	firstMask, firstOK := synologyMarkNumber(args[13])
++	secondMask, secondOK := synologyMarkNumber(args[15])
++	explicitMasks := args[12] == "--nfmask" && args[14] == "--ctmask" ||
++		args[12] == "--ctmask" && args[14] == "--nfmask"
++	return ok && value == 0 && mask == fwmarkMaskNum && explicitMasks &&
++		firstOK && firstMask == fwmarkMaskNum && secondOK && secondMask == fwmarkMaskNum
++}
++
++type synologyMangleTable struct {
++	listing   synologyTableListing
++	connmarks [len(connmarkRules)]synologyConnmarkPlacement
++}
++
++type synologyConnmarkPlacement struct {
++	parent string
++	args   []string // the owned row as rendered by the provider, if present
++}
++
++func (t *synologyMangleTable) checkConnmarks() error {
++	refs := make(map[string]int)
++	var owned [len(connmarkRules)]string
++	for chain, rows := range t.listing.rules {
++		for pos, args := range rows {
++			j := synologyMangleJump(args)
++			if j < 0 {
++				continue
++			}
++			target := args[j+1]
++			refs[target]++
++			switch target {
++			case "MARK", "TPROXY", "HMARK":
++				if mask, ok := synologyMarkTargetMask(target, args[j+2:]); !ok || mask&fwmarkMaskNum != 0 {
++					return fmt.Errorf("competing packet mark write")
++				}
++			case "CONNMARK":
++				own := false
++				for n, rule := range connmarkRules {
++					if !rule.matches(args) {
++						continue
++					}
++					if owned[n] != "" || pos != 0 {
++						return fmt.Errorf("duplicate or displaced %s CONNMARK rule", rule.builtin)
++					}
++					owned[n] = chain
++					t.connmarks[n].args = args
++					own = true
++					break
++				}
++				if !own {
++					if mask, ok := synologyMarkTargetMask(target, args[j+2:]); !ok || mask&fwmarkMaskNum != 0 {
++						return fmt.Errorf("competing connection mark write")
++					}
++				}
++			}
++		}
++	}
++	for n, rule := range connmarkRules {
++		parent := rule.builtin
++		alias := "DEFAULT_" + parent
++		if _, declared := t.listing.chains[alias]; declared || refs[alias] != 0 {
++			count, reachable, _ := scanSynologyJumps(t.listing.rules[parent], alias)
++			if !declared || refs[alias] != 1 || count != 1 || !reachable {
++				return fmt.Errorf("ambiguous DSM delegation for %s CONNMARK rule", parent)
++			}
++			if owned[n] != parent {
++				parent = alias
++			}
++		}
++		if owned[n] != "" && owned[n] != parent {
++			return fmt.Errorf("unexpected parent for %s CONNMARK rule", rule.builtin)
++		}
++		t.connmarks[n].parent = parent
++	}
++	return nil
++}
++
++// synologyMangleJump finds the table target while treating string-valued
++// match arguments as opaque. iptables -S emits extension options after the
++// target, so nothing that follows the real jump can start another one.
++func synologyMangleJump(args []string) int {
++	for i := 0; i+1 < len(args); i++ {
++		switch args[i] {
++		case "--comment", "--string", "--hex-string":
++			i++
++		case "-j", "--jump", "-g", "--goto":
++			return i
++		}
++	}
++	return -1
++}
++
++func synologyMarkNumber(raw string) (uint32, bool) {
++	base := 10
++	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
++		base, raw = 16, raw[2:]
++	} else if len(raw) > 1 && raw[0] == '0' {
++		return 0, false
++	}
++	value, err := strconv.ParseUint(raw, base, 32)
++	return uint32(value), err == nil
++}
++
++func synologyMarkAndMask(raw string) (value, mask uint32, ok bool) {
++	valueText, maskText, masked := strings.Cut(raw, "/")
++	value, ok = synologyMarkNumber(valueText)
++	if !ok {
++		return 0, 0, false
++	}
++	if !masked {
++		return value, ^uint32(0), true
++	}
++	mask, ok = synologyMarkNumber(maskText)
++	return value, mask, ok
++}
++
++// synologyMarkTargetMask returns an upper bound of bits a parsed target can
++// modify. MARK and CONNMARK use (old & ^mask) ^ value for --set-xmark.
++// In a save or restore, *both* masks matter: masked source bits can be XORed
++// into the destination even where the destination mask did not clear a bit.
++func synologyMarkTargetMask(target string, args []string) (uint32, bool) {
++	if target == "CONNMARK" && len(args) != 0 && (args[0] == "--save-mark" || args[0] == "--restore-mark") {
++		nfmask, ctmask := ^uint32(0), ^uint32(0)
++		nfSet, ctSet := false, false
++		for pairs := args[1:]; len(pairs) != 0; pairs = pairs[2:] {
++			if len(pairs) < 2 {
++				return 0, false
++			}
++			mask, ok := synologyMarkNumber(pairs[1])
++			if !ok {
++				return 0, false
++			}
++			switch {
++			case pairs[0] == "--nfmask" && !nfSet:
++				nfmask, nfSet = mask, true
++			case pairs[0] == "--ctmask" && !ctSet:
++				ctmask, ctSet = mask, true
++			case pairs[0] == "--mask" && len(args) == 3:
++				// The older single-mask form proves the affected bits,
++				// but doesn't establish ownership of a dual-mask rule.
++				return mask, true
++			default:
++				// This includes shifted transfers, whose effect cannot be
++				// determined by the two unshifted masks alone.
++				return 0, false
++			}
++		}
++		return nfmask | ctmask, true
++	}
++	if target == "TPROXY" {
++		var affected uint32
++		seen := make(map[string]bool)
++		for len(args) != 0 {
++			if len(args) < 2 || seen[args[0]] {
++				return 0, false
++			}
++			switch args[0] {
++			case "--on-ip", "--on-port":
++			case "--tproxy-mark":
++				value, mask, ok := synologyMarkAndMask(args[1])
++				if !ok {
++					return 0, false
++				}
++				affected = value | mask
++			default:
++				return 0, false
++			}
++			seen[args[0]] = true
++			args = args[2:]
++		}
++		return affected, seen["--tproxy-mark"]
++	}
++	if target == "HMARK" || len(args) != 2 {
++		return 0, false
++	}
++	switch args[0] {
++	case "--set-xmark", "--set-mark":
++		value, mask, ok := synologyMarkAndMask(args[1])
++		return value | mask, ok
++	case "--and-mark":
++		value, ok := synologyMarkNumber(args[1])
++		return ^value, ok
++	case "--or-mark", "--xor-mark":
++		return synologyMarkNumber(args[1])
++	default:
++		return 0, false
++	}
++}
++
++// synologyManglePending tracks unsettled builtin insertions for one
++// family. A later read must not adopt a delegate introduced by a failed
++// insertion at a different builtin position.
++type synologyManglePending [len(connmarkRules)]bool
++
++type synologyMangleProvider struct {
++	ipt     synologyTableReader
++	family  string
++	last    synologyMangleTable
++	pending *synologyManglePending
++}
++
++func (p synologyMangleProvider) read() (synologyMangleTable, error) {
++	out, err := p.ipt.listTable("mangle")
++	if err != nil {
++		return synologyMangleTable{}, fmt.Errorf("listing DSM %s mangle table: %w", p.family, err)
++	}
++	listing, err := decodeSynologyTable("mangle", out)
++	t := synologyMangleTable{listing: listing}
++	if err == nil {
++		err = t.checkConnmarks()
++	}
++	if err != nil {
++		return synologyMangleTable{}, fmt.Errorf("checking DSM %s mangle table: %w", p.family, err)
++	}
++	return t, nil
++}
++
++func (r *iptablesRunner) readSynologyMangle(v4, v6 bool) ([]synologyMangleProvider, error) {
++	if r.reconcileProbeErr != nil {
++		return nil, r.reconcileProbeErr
++	}
++	var providers []synologyMangleProvider
++	for family, f := range [...]struct {
++		name    string
++		ipt     iptablesInterface
++		enabled bool
++	}{
++		{"IPv4", r.ipt4, v4},
++		{"IPv6", r.ipt6, v6},
++	} {
++		if !f.enabled {
++			continue
++		}
++		ipt, ok := f.ipt.(synologyTableReader)
++		if !ok {
++			return nil, fmt.Errorf("no DSM %s mangle table reader", f.name)
++		}
++		p := synologyMangleProvider{ipt: ipt, family: f.name, pending: &r.synologyManglePending[family]}
++		t, err := p.read()
++		if err != nil {
++			return nil, err
++		}
++		p.last = t
++		providers = append(providers, p)
++	}
++	return providers, nil
++}
++
++func mangleDelegateFirst(t synologyTableListing, builtin, alias string) bool {
++	rows := t.rules[builtin]
++	return len(rows) != 0 && slices.Equal(rows[0], []string{"-j", alias})
++}
++
++func checkPendingManglePlacement(providers []synologyMangleProvider) error {
++	for _, p := range providers {
++		for n, rule := range connmarkRules {
++			if !p.pending[n] {
++				continue
++			}
++			alias := "DEFAULT_" + rule.builtin
++			if _, declared := p.last.listing.chains[alias]; declared && !mangleDelegateFirst(p.last.listing, rule.builtin, alias) {
++				return fmt.Errorf("DSM %s mangle/%s retains a delegate outside the requested first position", p.family, rule.builtin)
++			}
++			// The full read proved either removal of the delegate or the
++			// correct position. An empty displaced delegate still fails:
++			// a subsequent insert into it would recreate the same problem.
++			p.pending[n] = false
++		}
++	}
++	return nil
++}
++
++// CheckSynologyConnmark reports whether all enabled DSM mangle tables have
++// the required rules. An ambiguous or unreadable table is an error.
++func (r *iptablesRunner) CheckSynologyConnmark() (bool, error) {
++	providers, err := r.readSynologyMangle(true, r.HasIPV6Filter())
++	if err != nil {
++		return false, err
++	}
++	if err := checkPendingManglePlacement(providers); err != nil {
++		return false, err
++	}
++	for _, p := range providers {
++		for _, rule := range p.last.connmarks {
++			if rule.args == nil {
++				return false, nil
++			}
++		}
++	}
++	return true, nil
++}
++
++// removeFirstMangleRow changes only the local map entry, preserving any
++// earlier snapshot's rule slice for comparison.
++func removeFirstMangleRow(rules map[string][][]string, chain string) {
++	if len(rules[chain]) == 1 {
++		delete(rules, chain)
++	} else {
++		rules[chain] = rules[chain][1:]
++	}
++}
++
++// checkMangleProgress ensures the provider changed exactly one owned row.
++// During a builtin insertion DSM may introduce a newly declared delegate;
++// its sole incoming jump and sole inserted rule are checked by the parser.
++func checkMangleProgress(before, after synologyMangleTable, index int, add bool) bool {
++	want, got := before.connmarks[index], after.connmarks[index]
++	if !add {
++		if got.args != nil {
++			return false
++		}
++		before.listing = before.listing.clone()
++		removeFirstMangleRow(before.listing.rules, want.parent)
++		return before.listing.equal(after.listing)
++	}
++	if got.args == nil {
++		return false
++	}
++	after.listing = after.listing.clone()
++	removeFirstMangleRow(after.listing.rules, got.parent)
++	if want.parent != got.parent {
++		alias := "DEFAULT_" + want.parent
++		if got.parent != alias || len(after.listing.rules[alias]) != 0 ||
++			!mangleDelegateFirst(after.listing, want.parent, alias) {
++			return false
++		}
++		delete(after.listing.chains, alias)
++		removeFirstMangleRow(after.listing.rules, want.parent)
++	}
++	return before.listing.equal(after.listing)
++}
++
++func changeSynologyMangle(providers []synologyMangleProvider, add bool) error {
++	if add {
++		if err := checkPendingManglePlacement(providers); err != nil {
++			return err
++		}
++	}
++	changed := false
++	for i := range providers {
++		p := &providers[i]
++		for n, rule := range connmarkRules {
++			want := p.last.connmarks[n]
++			if (want.args != nil) == add {
++				continue
++			}
++			// The runner serializes its own writes. Recheck the full table
++			// immediately before the separately locked provider operation.
++			current, err := p.read()
++			if err != nil {
++				return err
++			}
++			if !current.listing.equal(p.last.listing) {
++				return fmt.Errorf("DSM %s mangle table changed before updating %s", p.family, rule.builtin)
++			}
++			if add {
++				if want.parent == rule.builtin {
++					// Record intent before issuing the command. Both a failed
++					// exit status and an unreadable table leave the outcome uncertain.
++					p.pending[n] = true
++				}
++				err = p.ipt.Insert("mangle", want.parent, 1, rule.args()...)
++			} else {
++				// Match the verified content, so an unrelated row moving
++				// into this position cannot be deleted by a stale index.
++				err = p.ipt.Delete("mangle", want.parent, want.args...)
++			}
++			if err != nil {
++				if exited, ok := errors.AsType[interface {
++					error
++					ExitStatus() int
++				}](err); ok {
++					return fmt.Errorf("updating DSM %s mangle/%s CONNMARK rule: provider exit status %d", p.family, rule.builtin, exited.ExitStatus())
++				}
++				return fmt.Errorf("updating DSM %s mangle/%s CONNMARK rule: provider command failed", p.family, rule.builtin)
++			}
++			after, err := p.read()
++			if err != nil {
++				return err
++			}
++			if !checkMangleProgress(p.last, after, n, add) {
++				return fmt.Errorf("DSM %s mangle/%s CONNMARK rule did not change as expected", p.family, rule.builtin)
++			}
++			p.last = after
++			changed = true
++		}
++	}
++	if !changed {
++		return nil
++	}
++	if err := checkSynologyMangleUnchanged(providers); err != nil {
++		return err
++	}
++	if add {
++		return checkPendingManglePlacement(providers)
++	}
++	return nil
++}
++
++func checkSynologyMangleUnchanged(providers []synologyMangleProvider) error {
++	for _, p := range providers {
++		t, err := p.read()
++		if err != nil {
++			return err
++		}
++		if !t.listing.equal(p.last.listing) {
++			return fmt.Errorf("DSM %s mangle table changed during update", p.family)
++		}
++	}
++	return nil
++}
+diff --git a/util/linuxfw/iptables_synology_connmark_test.go b/util/linuxfw/iptables_synology_connmark_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c34ca21658edded19d3021a568520b419f534e96
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_connmark_test.go
+@@ -0,0 +1,611 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/coreos/go-iptables/iptables"
++	"tailscale.com/version/distro"
++)
++
++const (
++	dsmManglePolicies = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n"
++	dsmRestoreMark    = "-m conntrack --ctstate RELATED,ESTABLISHED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	dsmSaveMark       = "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	dsmForeignMangle  = "-N DOCKER\n-N DSM_POLICY\n-A OUTPUT -j DSM_POLICY\n-A PREROUTING -j DOCKER\n-A DSM_POLICY -j MARK --set-xmark 0x80/0xff\n-A DOCKER -j CONNMARK --save-mark --nfmask 0xff --ctmask 0x7f\n-A DOCKER -m comment --comment \"-j CONNMARK --restore-mark --nfmask 0xffffffff\" -j TCPMSS --clamp-mss-to-pmtu\n-A DOCKER -m comment --comment \"-j\"\n"
++)
++
++// Run the real Go iptables provider against an offline command fixture. It
++// rejects named reads, checks the selected executable and wait, renders
++// canonical state order, and persists each family between subprocesses.
++const dsmMangleProviderScript = `#!/bin/sh
++set -eu
++if [ "$*" = "--version" ]; then
++    echo 'iptables v1.8.3 (legacy)'
++    exit 0
++fi
++dir="$DSM_MANGLE_FIXTURE"
++family="${0##*/}"
++printf '%s %s\n' "$family" "$*" >> "$dir/calls"
++[ "$1" = -t ] || exit 1
++table="$2"
++op="$3"
++file="$dir/$family.$table"
++modefile="$dir/$family.mode"
++mode=
++if [ "$table" = mangle ] && [ -f "$modefile" ]; then
++    mode=$(/bin/cat "$modefile")
++fi
++old=$(/bin/cat "$file")
++if [ "$op" = -S ]; then
++    [ "$*" = "-t $table -S --wait 5" ] || exit 1
++    [ "$mode" != read-failure ] || exit 1
++    if [ "$mode" = changed-before-write ]; then
++        printf '%s\n' '-A FORWARD -p tcp -j ACCEPT' >> "$file"
++        /bin/rm "$modefile"
++    fi
++    if [ -n "$old" ]; then
++        printf '%s\n' "$old"
++    fi
++    exit 0
++fi
++chain="$4"
++shift 4
++if [ "$op" = -I ]; then
++    position="$1"
++    shift
++fi
++row="-A $chain"
++while [ "$#" -gt 2 ]; do
++    arg="$1"
++    if [ "$arg" = ESTABLISHED,RELATED ]; then
++        arg=RELATED,ESTABLISHED
++    fi
++    row="$row $arg"
++    shift
++done
++[ "$*" = "--wait 5" ] || exit 1
++[ "$mode" != no-progress ] || exit 0
++alias_jump=
++builtin="$chain"
++redirect=false
++case "$mode" in
++    redirect|redirect-late*) redirect=true ;;
++esac
++if [ "$op" = -I ] && [ "$redirect" = true ] && [ "$chain" = PREROUTING ]; then
++    alias="DEFAULT_$chain"
++    old=$(printf '%s\n-N %s\n' "$old" "$alias")
++    alias_jump="-A $chain -j $alias"
++    row="-A $alias ${row#"-A $chain "}"
++    chain="$alias"
++    if [ "$mode" != redirect ]; then
++        old=$(printf '%s\n%s\n' "$old" "$alias_jump")
++        alias_jump=
++    fi
++elif [ "$op" = -I ] && [ "$mode" = bad-redirect ]; then
++    row="-A DOCKER ${row#"-A $chain "}"
++    chain=DOCKER
++fi
++case "$op" in
++    -A) printf '%s\n' "$row" >> "$file"; exit 0 ;;
++    -N) printf '%s\n' "-N $chain" >> "$file"; exit 0 ;;
++    -I|-D|-F|-X) ;;
++    *) exit 1 ;;
++esac
++seen=0
++changed=false
++{
++    while IFS= read -r line; do
++        if [ -n "$alias_jump" ]; then
++            case "$line" in
++                "-A $builtin "*) printf '%s\n' "$alias_jump"; alias_jump= ;;
++            esac
++        fi
++        case "$op" in
++            -I)
++                case "$line" in
++                    "-A $chain "*)
++                        seen=$((seen + 1))
++                        if [ "$seen" -eq "$position" ]; then
++                            printf '%s\n' "$row"
++                            changed=true
++                        fi
++                        ;;
++                esac
++                ;;
++            -D)
++                if [ "$line" = "$row" ] && [ "$changed" = false ]; then
++                    changed=true
++                    continue
++                fi
++                ;;
++            -F)
++                case "$line" in
++                    "-A $chain "*) continue ;;
++                esac
++                ;;
++            -X)
++                if [ "$line" = "-N $chain" ]; then
++                    continue
++                fi
++                ;;
++        esac
++        printf '%s\n' "$line"
++    done <<END_TABLE
++$old
++END_TABLE
++    if [ -n "$alias_jump" ]; then
++        printf '%s\n' "$alias_jump"
++    fi
++    if [ "$op" = -I ] && [ "$changed" = false ]; then
++        [ "$position" -eq $((seen + 1)) ] || exit 1
++        printf '%s\n' "$row"
++    fi
++    if [ "$op" = -D ]; then
++        [ "$changed" = true ] || exit 1
++    fi
++    if [ "$mode" = changed-after-write ]; then
++        printf '%s\n' '-A FORWARD -p tcp -j ACCEPT'
++    fi
++} > "$file.new"
++/bin/mv "$file.new" "$file"
++case "$mode" in
++    redirect-late-exit-failure) exit 1 ;;
++    redirect-late-read-failure) printf '%s\n' read-failure > "$modefile" ;;
++esac
++`
++
++type dsmMangleFixture struct {
++	dir    string
++	runner *iptablesRunner
++}
++
++func newDSMMangleFixture(t *testing.T, ipv6 bool) dsmMangleFixture {
++	t.Helper()
++	dir := t.TempDir()
++	t.Setenv("PATH", dir)
++	t.Setenv("DSM_MANGLE_FIXTURE", dir)
++	fixture := dsmMangleFixture{dir: dir, runner: &iptablesRunner{synology: true, v6FilterAvailable: ipv6}}
++	fixture.write(t, "iptables", dsmManglePolicies+dsmForeignMangle)
++	fixture.install(t, "iptables")
++	var err error
++	fixture.runner.ipt4, err = newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if ipv6 {
++		fixture.install(t, "ip6tables")
++		fixture.write(t, "ip6tables", dsmManglePolicies+dsmForeignMangle)
++		fixture.runner.ipt6, err = newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	return fixture
++}
++
++func (fixture dsmMangleFixture) install(t *testing.T, name string) {
++	t.Helper()
++	if err := os.WriteFile(filepath.Join(fixture.dir, name), []byte(dsmMangleProviderScript), 0755); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (fixture dsmMangleFixture) writeFile(t *testing.T, name, contents string) {
++	t.Helper()
++	if err := os.WriteFile(filepath.Join(fixture.dir, name), []byte(contents), 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (fixture dsmMangleFixture) write(t *testing.T, family, contents string) {
++	t.Helper()
++	fixture.writeFile(t, family+".mangle", contents)
++}
++
++func (fixture dsmMangleFixture) read(t *testing.T, name string) string {
++	t.Helper()
++	out, err := os.ReadFile(filepath.Join(fixture.dir, name))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(out)
++}
++
++func (fixture dsmMangleFixture) writes(t *testing.T) []string {
++	t.Helper()
++	var writes []string
++	for _, call := range strings.Split(fixture.read(t, "calls"), "\n") {
++		fields := strings.Fields(call)
++		if len(fields) >= 4 && slices.Contains([]string{"-I", "-D", "-A", "-N", "-F", "-X"}, fields[3]) {
++			writes = append(writes, call)
++		}
++	}
++	return writes
++}
++
++func expectDSMConnmark(t *testing.T, r *iptablesRunner, complete bool) {
++	t.Helper()
++	if got, err := r.CheckSynologyConnmark(); got != complete || err != nil {
++		t.Fatalf("CheckSynologyConnmark() = (%t, %v), want (%t, nil)", got, err, complete)
++	}
++}
++
++func TestDSMMangleProviderLifecycle(t *testing.T) {
++	f := newDSMMangleFixture(t, true)
++	foreign := dsmManglePolicies + dsmForeignMangle
++	v6Delegates := "-N DEFAULT_PREROUTING\n-N DEFAULT_OUTPUT\n-A PREROUTING -j DEFAULT_PREROUTING\n-A OUTPUT -j DEFAULT_OUTPUT\n"
++	v6Original := foreign + v6Delegates
++	f.write(t, "ip6tables", v6Original)
++	expectDSMConnmark(t, f.runner, false)
++	if err := f.runner.AddConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	expectDSMConnmark(t, f.runner, true)
++	if err := f.runner.AddConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	if got := len(f.writes(t)); got != 4 {
++		t.Fatalf("writes = %d, want four initial inserts", got)
++	}
++	v6 := f.read(t, "ip6tables.mangle")
++	restore6 := "-A DEFAULT_PREROUTING " + dsmRestoreMark + "\n"
++	save6 := "-A DEFAULT_OUTPUT " + dsmSaveMark + "\n"
++	if !strings.Contains(v6, restore6) || !strings.Contains(v6, save6) {
++		t.Fatalf("rules missing from physical delegates:\n%s", v6)
++	}
++	f.write(t, "ip6tables", strings.Replace(v6, restore6, "", 1))
++	expectDSMConnmark(t, f.runner, false)
++	if err := f.runner.AddConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	expectDSMConnmark(t, f.runner, true)
++	writes := f.writes(t)
++	if len(writes) != 5 || !strings.Contains(writes[4], "ip6tables -t mangle -I DEFAULT_PREROUTING 1 ") {
++		t.Fatalf("missing rule triggered unexpected writes: %q", writes)
++	}
++	if err := f.runner.DelConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.runner.DelConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	if got := len(f.writes(t)); got != 9 {
++		t.Fatalf("writes = %d, want five inserts and exactly four deletes", got)
++	}
++	if got := f.read(t, "iptables.mangle"); got != foreign {
++		t.Errorf("IPv4 foreign rules or policies changed:\n%s", got)
++	}
++	if got := f.read(t, "ip6tables.mangle"); got != v6Original {
++		t.Errorf("IPv6 foreign rules or policies changed:\n%s", got)
++	}
++}
++
++func TestDSMMangleProviderRenderedMasks(t *testing.T) {
++	f := newDSMMangleFixture(t, false)
++	alternate := strings.Replace(dsmRestoreMark, "--nfmask 0xff0000 --ctmask 0xff0000", "--ctmask 16711680 --nfmask 0xFF0000", 1)
++	alternate = strings.Replace(alternate, "0x0/0xff0000", "0/16711680", 1)
++	f.write(t, "iptables", dsmManglePolicies+"-A PREROUTING "+alternate+"\n-A OUTPUT "+dsmSaveMark+"\n")
++	expectDSMConnmark(t, f.runner, true)
++	if err := f.runner.AddConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	if got := f.writes(t); len(got) != 0 {
++		t.Fatalf("equivalent rules triggered writes: %q", got)
++	}
++	if err := f.runner.DelConnmarkSaveRule(); err != nil {
++		t.Fatal(err)
++	}
++	if got := f.read(t, "iptables.mangle"); got != dsmManglePolicies {
++		t.Fatalf("cleanup left %q", got)
++	}
++}
++
++func TestDSMMangleRejectsConflictsBeforeWriting(t *testing.T) {
++	for _, tt := range []struct {
++		name string
++		add  string
++		mode string
++	}{
++		{name: "unreadable", mode: "read-failure"},
++		{name: "incomplete", add: "-A OUTPUT -j"},
++		{name: "overlap", add: "-A OUTPUT " + strings.Replace(dsmSaveMark, "--ctmask 0xff0000", "--ctmask 0xffff00", 1) + "\n"},
++		{name: "duplicate", add: "-A OUTPUT " + dsmSaveMark + "\n-A OUTPUT " + dsmSaveMark + "\n"},
++		{name: "guard", add: "-A OUTPUT " + strings.Replace(dsmSaveMark, "! --mark", "--mark", 1) + "\n"},
++		{name: "shift", add: "-A OUTPUT " + dsmSaveMark + " --left-shift-mark 2\n"},
++		{name: "revision_zero", add: "-A OUTPUT " + strings.Replace(dsmSaveMark, "--nfmask 0xff0000 --ctmask 0xff0000", "--mask 0xff0000", 1) + "\n"},
++		{name: "wrong_direction", add: "-A INPUT " + dsmSaveMark + "\n"},
++		{name: "conditional", add: "-N DEFAULT_OUTPUT\n-A OUTPUT -o eth0 -j DEFAULT_OUTPUT\n-A DEFAULT_OUTPUT " + dsmSaveMark + "\n"},
++		{name: "shared", add: "-N DEFAULT_OUTPUT\n-A OUTPUT -j DEFAULT_OUTPUT\n-A INPUT -j DEFAULT_OUTPUT\n"},
++		{name: "unreachable", add: "-N DEFAULT_OUTPUT\n-A OUTPUT -j DROP\n-A OUTPUT -j DEFAULT_OUTPUT\n-A DEFAULT_OUTPUT " + dsmSaveMark + "\n"},
++		{name: "detached", add: "-N DEFAULT_OUTPUT\n"},
++		{name: "overlapping_mark", add: "-A INPUT -j MARK --set-xmark 0x10000/0xff\n"},
++		{name: "overlapping_tproxy", add: "-A PREROUTING -j TPROXY --on-port 5000 --on-ip 0.0.0.0 --tproxy-mark 0x10000/0xff\n"},
++		{name: "overlapping_connmark_save_source", add: "-A OUTPUT -j CONNMARK --save-mark --nfmask 0x10000 --ctmask 0xff\n"},
++		{name: "overlapping_connmark_restore_source", add: "-A PREROUTING -j CONNMARK --restore-mark --nfmask 0xff --ctmask 0x10000\n"},
++		{name: "wrong_position", add: "-A OUTPUT " + dsmSaveMark + "\n"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			f := newDSMMangleFixture(t, true)
++			f.write(t, "iptables", dsmManglePolicies+"-A PREROUTING "+dsmRestoreMark+"\n")
++			f.write(t, "ip6tables", dsmManglePolicies+dsmForeignMangle+tt.add)
++			if tt.mode != "" {
++				f.writeFile(t, "ip6tables.mode", tt.mode)
++			}
++			if complete, err := f.runner.CheckSynologyConnmark(); complete || err == nil {
++				t.Fatalf("CheckSynologyConnmark() = (%t, %v), want observation failure", complete, err)
++			}
++			if err := f.runner.AddConnmarkSaveRule(); err == nil {
++				t.Error("add accepted unknown or conflicting state")
++			}
++			if err := f.runner.DelConnmarkSaveRule(); err == nil {
++				t.Error("delete accepted unknown or conflicting state")
++			}
++			if writes := f.writes(t); len(writes) != 0 {
++				t.Errorf("writes before IPv6 validation: %q", writes)
++			}
++		})
++	}
++}
++
++func TestDSMMangleMutationReadback(t *testing.T) {
++	for _, tt := range []struct {
++		mode      string
++		wantWrite int
++	}{
++		{"redirect", 2},
++		{"bad-redirect", 1},
++		{"redirect-late", 1},
++		{"no-progress", 1},
++		{"changed-before-write", 0},
++		{"changed-after-write", 1},
++	} {
++		t.Run(tt.mode, func(t *testing.T) {
++			f := newDSMMangleFixture(t, false)
++			f.writeFile(t, "iptables.mode", tt.mode)
++			if tt.mode == "redirect-late" {
++				f.write(t, "iptables", dsmManglePolicies+"-A PREROUTING -p tcp -j ACCEPT\n")
++			}
++			if err := f.runner.AddConnmarkSaveRule(); (err == nil) != (tt.mode == "redirect") {
++				t.Fatalf("AddConnmarkSaveRule() = %v", err)
++			}
++			if got := f.writes(t); len(got) != tt.wantWrite {
++				t.Fatalf("writes = %q, want %d", got, tt.wantWrite)
++			}
++			if tt.mode == "changed-after-write" {
++				// A later reconciliation can repair just the other row
++				// after it independently observes the changed table.
++				f.writeFile(t, "iptables.mode", "")
++				if err := f.runner.AddConnmarkSaveRule(); err != nil {
++					t.Fatal(err)
++				}
++				expectDSMConnmark(t, f.runner, true)
++				if got := f.writes(t); len(got) != 2 || !strings.Contains(got[1], " -I OUTPUT ") {
++					t.Fatalf("retry did not restrict its repair to OUTPUT: %q", got)
++				}
++				if got := f.read(t, "iptables.mangle"); !strings.Contains(got, "-A FORWARD -p tcp -j ACCEPT\n") {
++					t.Fatal("retry changed the intervening foreign row")
++				}
++			}
++			if tt.mode != "redirect" {
++				return
++			}
++			expectDSMConnmark(t, f.runner, true)
++			f.writeFile(t, "iptables.mode", "no-progress")
++			if err := f.runner.DelConnmarkSaveRule(); err == nil {
++				t.Fatal("reported successful delete without progress")
++			}
++			if got := f.writes(t); len(got) != 3 || !strings.Contains(got[2], " -D DEFAULT_PREROUTING ") {
++				t.Fatalf("did not stop after the failed physical delete: %q", got)
++			}
++			f.writeFile(t, "iptables.mode", "")
++			if err := f.runner.DelConnmarkSaveRule(); err != nil {
++				t.Fatal(err)
++			}
++			expectDSMConnmark(t, f.runner, false)
++			if got := f.read(t, "iptables.mangle"); !strings.Contains(got, "-A PREROUTING -j DEFAULT_PREROUTING\n") {
++				t.Error("cleanup removed DSM's delegation")
++			}
++		})
++	}
++}
++
++func TestDSMMangleStandaloneLoadedFamily(t *testing.T) {
++	f := newDSMMangleFixture(t, false)
++	f.install(t, "ip6tables")
++	f.writeFile(t, "iptables.filter", "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n")
++	f.writeFile(t, "iptables.nat", "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n")
++	f.write(t, "ip6tables", dsmManglePolicies+"-A OUTPUT "+dsmSaveMark+"\n")
++	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{mangle: true}); err != nil {
++		t.Fatal(err)
++	}
++	if got := f.read(t, "ip6tables.mangle"); got != dsmManglePolicies {
++		t.Fatalf("IPv6 mangle cleanup left %q", got)
++	}
++	if got := f.read(t, "calls"); strings.Contains(got, "\niptables -t mangle ") || strings.Contains(got, "ip6tables -t filter ") || strings.Contains(got, "ip6tables -t nat ") {
++		t.Fatalf("cleanup probed inactive tables:\n%s", got)
++	}
++	if got := f.writes(t); len(got) != 1 || !slices.Contains(strings.Fields(got[0]), "OUTPUT") {
++		t.Fatalf("cleanup issued unexpected writes: %q", got)
++	}
++}
++
++func TestDSMMangleStandalonePrechecksAllLoadedFamilies(t *testing.T) {
++	f := newDSMMangleFixture(t, false)
++	f.install(t, "ip6tables")
++	activePath := filepath.Join(f.dir, "tables_names")
++	f.writeFile(t, "tables_names", "mangle\nraw\n")
++	active, err := readSynologyActiveTables(activePath)
++	if err != nil || active != (synologyActiveTables{mangle: true}) {
++		t.Fatalf("readSynologyActiveTables() = (%+v, %v), want only mangle active", active, err)
++	}
++	original := dsmManglePolicies + "-A PREROUTING " + dsmRestoreMark + "\n"
++	f.write(t, "iptables", original)
++	f.writeFile(t, "iptables.filter", dsmCleanupFilter)
++	f.writeFile(t, "iptables.nat", dsmCleanupNAT)
++	if err := clearSynologyRules(active, active); err == nil || !strings.Contains(err.Error(), "IPv6 mangle") {
++		t.Fatalf("cleanup accepted or misdiagnosed unreadable active IPv6 mangle: %v", err)
++	}
++	if got := f.writes(t); len(got) != 0 {
++		t.Fatalf("cleanup wrote before validating the last active family: %q", got)
++	}
++	if got := f.read(t, "iptables.mangle"); got != original {
++		t.Fatalf("unverified cleanup changed IPv4 state: %q", got)
++	}
++}
++
++func TestDSMMangleReconcileRetainsFailedBuiltinPlacement(t *testing.T) {
++	f, cfg := newDSMOwnedRulesFixture(t)
++	const earlierRule = "-A PREROUTING -p tcp -j ACCEPT\n"
++	const delegate = "-A PREROUTING -j DEFAULT_PREROUTING\n"
++	const aliasRestore = "-A DEFAULT_PREROUTING " + dsmRestoreMark + "\n"
++	const natSNAT = "-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE\n"
++
++	// The same delegation in IPv6 existed before the runner tried to
++	// install anything. Keep that independent policy order intact.
++	v6Mangle := dsmManglePolicies + "-N DEFAULT_PREROUTING\n" + earlierRule + delegate +
++		aliasRestore + "-A OUTPUT " + dsmSaveMark + "\n"
++	f.write(t, "ip6tables", v6Mangle)
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++		t.Fatalf("preexisting policy order: %v", err)
++	}
++	if writes := f.writes(t); len(writes) != 0 {
++		t.Fatalf("healthy preexisting delegation issued writes: %q", writes)
++	}
++
++	f.write(t, "iptables", dsmManglePolicies+earlierRule)
++	f.writeFile(t, "iptables.mode", "redirect-late")
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil {
++		t.Fatal("accepted a newly redirected rule behind a conditional verdict")
++	}
++	first := f.writes(t)
++	if len(first) != 1 || !strings.Contains(first[0], "iptables -t mangle -I PREROUTING 1 ") {
++		t.Fatalf("initial failed insertion issued unexpected writes: %q", first)
++	}
++	f.writeFile(t, "iptables.mode", "")
++	displaced := f.read(t, "iptables.mangle")
++	if !strings.Contains(displaced, earlierRule) || !strings.Contains(displaced, delegate) ||
++		!strings.Contains(displaced, aliasRestore) || strings.Index(displaced, earlierRule) > strings.Index(displaced, delegate) {
++		t.Fatalf("fixture did not produce a late delegation:\n%s", displaced)
++	}
++	f.writeFile(t, "iptables.nat", strings.Replace(ownedV4NAT, natSNAT, "", 1))
++	for retry := 0; retry < 3; retry++ {
++		if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil {
++			t.Errorf("retry %d adopted the displaced rule", retry+1)
++		}
++		if writes := f.writes(t); !slices.Equal(writes, first) {
++			t.Fatalf("retry %d issued writes while placement was unresolved: %q", retry+1, writes)
++		}
++	}
++	if got := f.read(t, "iptables.mangle"); got != displaced {
++		t.Fatal("a failed retry altered the observed mangle table")
++	}
++
++	// Simulate a corrected placement while preserving existing policy.
++	f.write(t, "iptables", strings.Replace(strings.Replace(displaced, delegate, "", 1), earlierRule, delegate+earlierRule, 1))
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++		t.Fatalf("corrected placement: %v", err)
++	}
++	writes := f.writes(t)
++	if len(writes) != 3 || !strings.Contains(writes[1], " -t nat -I ts-postrouting 1 ") ||
++		!strings.Contains(writes[2], " -t mangle -I OUTPUT 1 ") {
++		t.Fatalf("corrected placement did not repair only the missing rows: %q", writes)
++	}
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++		t.Fatal(err)
++	}
++	if got := f.writes(t); !slices.Equal(got, writes) {
++		t.Fatalf("healthy retry issued writes: %q", got)
++	}
++	if got := f.read(t, "ip6tables.mangle"); got != v6Mangle {
++		t.Fatal("reconciliation changed a valid preexisting delegation")
++	}
++}
++
++func TestDSMMangleReconcilePendingPlacementSurvivesUncertainOutcome(t *testing.T) {
++	for _, tc := range []struct {
++		mode, reason string
++	}{
++		{"redirect-late-exit-failure", "provider exit status 1"},
++		{"redirect-late-read-failure", "listing DSM IPv4 mangle table"},
++	} {
++		t.Run(tc.mode, func(t *testing.T) {
++			f, cfg := newDSMOwnedRulesFixture(t)
++			const earlierRule = "-A PREROUTING -p tcp -j ACCEPT\n"
++			const aliasRestore = "-A DEFAULT_PREROUTING " + dsmRestoreMark + "\n"
++			base := dsmManglePolicies + earlierRule
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			f.write(t, "iptables", base)
++			f.writeFile(t, "iptables.mode", tc.mode)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil || !strings.Contains(err.Error(), tc.reason) {
++				t.Fatalf("uncertain insertion outcome: %v", err)
++			}
++			f.writeFile(t, "iptables.mode", "")
++			displaced := f.read(t, "iptables.mangle")
++			if !strings.Contains(displaced, aliasRestore) {
++				t.Fatal("the provider did not mutate before simulating failure")
++			}
++			writes := f.writes(t)
++			if len(writes) != 1 {
++				t.Fatalf("unknown outcome issued extra writes: %q", writes)
++			}
++			if complete, err := f.runner.CheckSynologyConnmark(); complete || err == nil {
++				t.Fatalf("CheckSynologyConnmark = (%t, %v) after uncertain placement", complete, err)
++			}
++			for _, apply := range []func() error{
++				f.runner.AddConnmarkSaveRule,
++				func() error { return f.runner.ReconcileSynologyRules(cfg, nil) },
++			} {
++				if err := apply(); err == nil || !strings.Contains(err.Error(), "first position") {
++					t.Fatalf("retry ignored unresolved placement: %v", err)
++				}
++			}
++			if got := f.writes(t); !slices.Equal(got, writes) {
++				t.Fatalf("uncertain placement authorized extra writes: %q", got)
++			}
++
++			if err := f.runner.RemoveSynologyRules(true, true, nil); err != nil {
++				t.Fatalf("verified cleanup could not delete a managed row at its physical parent: %v", err)
++			}
++			if got, want := f.read(t, "iptables.mangle"), strings.Replace(displaced, aliasRestore, "", 1); got != want {
++				t.Fatalf("cleanup changed policy or the physical delegation:\n%s", got)
++			}
++			writes = f.writes(t)
++			if err := f.runner.RemoveSynologyRules(true, true, nil); err != nil {
++				t.Fatalf("repeated verified cleanup: %v", err)
++			}
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil {
++				t.Fatal("cleanup inadvertently authorized reuse of the displaced empty delegate")
++			}
++			if got := f.writes(t); !slices.Equal(got, writes) {
++				t.Fatalf("clean repeat or blocked replay issued writes from an empty delegate: %q", got)
++			}
++			// Once the faulty delegate is removed, a new cycle may restore
++			// the mark at the originally requested builtin position.
++			f.write(t, "iptables", base)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatalf("reconcile after delegate removal: %v", err)
++			}
++			mangle := f.read(t, "iptables.mangle")
++			firstRow := "-A PREROUTING " + dsmRestoreMark + "\n"
++			first, policy := strings.Index(mangle, firstRow), strings.Index(mangle, earlierRule)
++			if first < 0 || policy < 0 || first > policy || strings.Contains(mangle, "DEFAULT_PREROUTING") {
++				t.Fatalf("recovery did not restore the requested builtin ordering:\n%s", mangle)
++			}
++			writes = f.writes(t)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil || !slices.Equal(f.writes(t), writes) {
++				t.Fatalf("reconcile after verified recovery = %v, writes = %q", err, f.writes(t))
++			}
++		})
++	}
++}
+diff --git a/util/linuxfw/iptables_synology_rules.go b/util/linuxfw/iptables_synology_rules.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ea2b4d71e7760a648ac7dc2bcf8cf14b312230d
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_rules.go
+@@ -0,0 +1,532 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux
++
++package linuxfw
++
++import (
++	"fmt"
++	"maps"
++	"net/netip"
++	"slices"
++	"strings"
++
++	"tailscale.com/net/tsaddr"
++)
++
++// SynologyRuleConfig is the effective configuration for the DSM iptables
++// children. An empty port means that family has no magicsock rule.
++type SynologyRuleConfig struct {
++	Tunnel         string
++	LocalAddrs     []netip.Addr
++	PortV4, PortV6 uint16
++	CGNAT          CGNATMode
++	SNAT, Stateful bool
++}
++
++type synologyChildRule struct {
++	args  []string
++	order int
++}
++
++// synologyRuleState tracks exact rows seen or attempted by this runner. A
++// newer Set can retire these rows even if the previous Set ended partway
++// through a write or its verification.
++type synologyRuleState struct {
++	rows        map[string]map[string]int
++	attachments map[string]bool // attempted by us since leaving nodivert
++}
++
++func loopbackRuleArgs(addr netip.Addr) []string {
++	return []string{"-i", "lo", "-s", addr.String(), "-j", "ACCEPT"}
++}
++
++func inputAcceptRuleArgs(tun string) []string {
++	return []string{"-i", tun, "-j", "ACCEPT"}
++}
++
++func forwardMarkRuleArgs(tun string) []string {
++	return []string{"-i", tun, "-j", "MARK", "--set-mark", subnetRouteMark + "/" + fwmarkMask}
++}
++
++func forwardMarkedAcceptRuleArgs() []string {
++	return []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "ACCEPT"}
++}
++
++func forwardCGNATDropRuleArgs(tun string) []string {
++	return []string{"-o", tun, "-s", tsaddr.CGNATRange().String(), "-j", "DROP"}
++}
++
++func forwardAcceptRuleArgs(tun string) []string {
++	return []string{"-o", tun, "-j", "ACCEPT"}
++}
++
++func subnetSNATRuleArgs() []string {
++	return []string{"-m", "mark", "--mark", subnetRouteMark + "/" + fwmarkMask, "-j", "MASQUERADE"}
++}
++
++func (c SynologyRuleConfig) rules(child string, ipv6 bool) ([]synologyChildRule, error) {
++	var rules []synologyChildRule
++	add := func(args []string, order int) { rules = append(rules, synologyChildRule{args, order}) }
++	switch child {
++	case "ts-input":
++		// Loopback rules for distinct source addresses do not overlap. Keep
++		// all of them before the policy and preserve their observed order.
++		for _, addr := range c.LocalAddrs {
++			if ipv6 == addr.Is6() {
++				add(loopbackRuleArgs(addr), 0)
++			}
++		}
++		add(inputAcceptRuleArgs(c.Tunnel), 1)
++		port := c.PortV6
++		if !ipv6 {
++			port = c.PortV4
++			if c.CGNAT != "" {
++				cgnat, err := buildExternalCGNATRules(c.CGNAT, c.Tunnel)
++				if err != nil {
++					return nil, err
++				}
++				for n, rule := range cgnat {
++					add(rule, 2+n)
++				}
++			}
++		}
++		if port != 0 {
++			add(buildMagicsockPortRule(port), 4)
++		}
++	case "ts-forward":
++		add(forwardMarkRuleArgs(c.Tunnel), 0)
++		add(forwardMarkedAcceptRuleArgs(), 1)
++		if !ipv6 {
++			add(forwardCGNATDropRuleArgs(c.Tunnel), 2)
++		}
++		if c.Stateful {
++			add(statefulRuleArgs(c.Tunnel), 3)
++		}
++		add(forwardAcceptRuleArgs(c.Tunnel), 4)
++	case "ts-postrouting":
++		if c.SNAT {
++			add(subnetSNATRuleArgs(), 0)
++		}
++	}
++	return rules, nil
++}
++
++// synologyChildRuleKey recognizes the source-address placement, host prefix,
++// UDP match and MARK spelling emitted by the DSM provider. Other arguments
++// must match exactly, including negation, target and both mark values.
++func synologyChildRuleKey(args []string) string {
++	var source string
++	key := make([]string, 0, len(args))
++	for n := 0; n < len(args); n++ {
++		arg := args[n]
++		switch {
++		case arg == "-s" && source == "" && n+1 < len(args) &&
++			(n == 0 || n == 2 && (args[0] == "-i" || args[0] == "-o") ||
++				n == 3 && args[0] == "!" && args[1] == "-i"):
++			n++
++			source = args[n]
++			if p, err := netip.ParsePrefix(source); err == nil && p.IsSingleIP() {
++				source = p.Addr().String()
++			}
++		case arg == "-m" && n == 2 && len(args) >= 4 &&
++			args[0] == "-p" && args[1] == "udp" && args[3] == "udp":
++			n++
++		case arg == "RELATED,ESTABLISHED" && n > 0 && args[n-1] == "--ctstate":
++			key = append(key, "ESTABLISHED,RELATED")
++		case arg == "--set-xmark":
++			key = append(key, "--set-mark")
++		default:
++			key = append(key, arg)
++		}
++	}
++	return strings.Join(append(key, source), "\x00")
++}
++
++type synologyChildPlan struct {
++	want  []synologyChildRule
++	known map[string]int
++}
++
++// ReconcileSynologyRules verifies all applicable filter and NAT tables and
++// repairs only the differences from want after checking mangle. unhooked
++// supplies the previously configured
++// rules when transitioning from nodivert.
++func (i *iptablesRunner) ReconcileSynologyRules(want SynologyRuleConfig, unhooked *SynologyRuleConfig) error {
++	return i.reconcileSynologyRules(want, unhooked, true)
++}
++
++// SetSynologyNoDivertRules configures the children without creating managed
++// hooks or connmark rules. Existing operator attachments stay in place.
++func (i *iptablesRunner) SetSynologyNoDivertRules(want SynologyRuleConfig) error {
++	return i.reconcileSynologyRules(want, nil, false)
++}
++
++func (i *iptablesRunner) reconcileSynologyRules(want SynologyRuleConfig, unhooked *SynologyRuleConfig, attach bool) error {
++	if want.Tunnel == "" || want.CGNAT != CGNATModeDrop && want.CGNAT != CGNATModeReturn {
++		return fmt.Errorf("incomplete DSM child rule configuration")
++	}
++	tables, err := i.readSynologyHooks()
++	if err != nil {
++		return err
++	}
++	plans := make(map[string]map[string]int)
++	attachments := i.synologyRuleState.attachments
++	if attachments == nil {
++		attachments = make(map[string]bool)
++	}
++	children := make(map[string]synologyChildPlan)
++	for _, t := range tables {
++		for _, hook := range t.hooks {
++			if attach {
++				if err := t.checkManagedHook(hook, false); err != nil {
++					return err
++				}
++			}
++			id := t.family + "/" + t.name + "/" + hook.child
++			if attach && unhooked != nil && hook.parent != "" && !attachments[id] {
++				return fmt.Errorf("external attachment to DSM %s", id)
++			}
++			ipv6 := t.ipt != i.ipt4
++			wantRules, err := want.rules(hook.child, ipv6)
++			if err != nil {
++				return err
++			}
++			known := make(map[string]int)
++			observed := make(map[string]int)
++			maps.Copy(known, i.synologyRuleState.rows[id])
++			if unhooked != nil {
++				prior, err := unhooked.rules(hook.child, ipv6)
++				if err != nil {
++					return err
++				}
++				for _, rule := range prior {
++					known[synologyChildRuleKey(rule.args)] = rule.order
++				}
++			}
++			for _, rule := range wantRules {
++				known[synologyChildRuleKey(rule.args)] = rule.order
++			}
++			previous := -1
++			previousLoopback := hook.child == "ts-input"
++			for _, args := range t.listing.rules[hook.child] {
++				key := synologyChildRuleKey(args)
++				order, ok := known[key]
++				_, duplicate := observed[key]
++				// Legacy nodivert can have UDP before or after CGNAT.
++				// The verified child is emptied before it gets hooked.
++				legacyUDP := unhooked != nil && hook.parent == "" && hook.child == "ts-input" && order == 4
++				if !ok || duplicate || !legacyUDP && (order < previous || order == previous && !(previousLoopback && order == 0)) {
++					return fmt.Errorf("unexpected rule or order in DSM %s", id)
++				}
++				if !legacyUDP {
++					previous = order
++				}
++				observed[key] = order
++			}
++			plans[id] = observed
++			children[id] = synologyChildPlan{want: wantRules, known: observed}
++		}
++	}
++	mangleComplete, err := i.CheckSynologyConnmark()
++	if err != nil {
++		return err
++	}
++	i.synologyRuleState = synologyRuleState{rows: plans, attachments: attachments}
++
++	changed := false
++	for n := range tables {
++		t := &tables[n]
++		for h := range t.hooks {
++			hook := t.hooks[h]
++			id := t.family + "/" + t.name + "/" + hook.child
++			repaired, err := t.reconcileChild(h, children[id], attach, func() { attachments[id] = true })
++			if err != nil {
++				return fmt.Errorf("reconciling DSM %s: %w", id, err)
++			}
++			changed = changed || repaired
++		}
++	}
++
++	if attach && !mangleComplete {
++		if err := i.AddConnmarkSaveRule(); err != nil {
++			return err
++		}
++	}
++	if changed || attach && !mangleComplete {
++		if attach {
++			complete, err := i.CheckSynologyConnmark()
++			if err != nil {
++				return err
++			}
++			if !complete {
++				return fmt.Errorf("DSM connmark rules missing after reconciliation")
++			}
++		}
++		for _, t := range tables {
++			if err := t.checkUnchanged(); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++// RemoveSynologyRules detaches the daemon's hooks and removes its connmark
++// rules. When removeChains is set, it also removes the owned children.
++// The last verified snapshot permits retiring our own exact child rows
++// even if a later transition or its verification failed.
++func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhooked *SynologyRuleConfig) error {
++	tables, err := i.readSynologyHooks()
++	if err != nil {
++		return err
++	}
++	for _, t := range tables {
++		for _, hook := range t.hooks {
++			id := t.family + "/" + t.name + "/" + hook.child
++			if hook.foreign || hook.parent != "" &&
++				(!ownHooks || unhooked != nil && !i.synologyRuleState.attachments[id]) {
++				return fmt.Errorf("external reference to DSM %s", id)
++			}
++			known := maps.Clone(i.synologyRuleState.rows[id])
++			if known == nil {
++				known = make(map[string]int)
++			}
++			if unhooked != nil {
++				prior, err := unhooked.rules(hook.child, t.ipt != i.ipt4)
++				if err != nil {
++					return err
++				}
++				for _, rule := range prior {
++					known[synologyChildRuleKey(rule.args)] = rule.order
++				}
++			}
++			for _, args := range t.listing.rules[hook.child] {
++				key := synologyChildRuleKey(args)
++				if _, ok := known[key]; !ok {
++					return fmt.Errorf("unexpected or duplicate rule in DSM %s", id)
++				}
++				delete(known, key)
++			}
++		}
++	}
++	// Removal needs the verified physical parent even when an earlier
++	// builtin insertion created a delegate at a position we cannot adopt.
++	if _, err := i.readSynologyMangle(true, i.HasIPV6Filter()); err != nil {
++		return err
++	}
++	for n := range tables {
++		t := &tables[n]
++		for h := range t.hooks {
++			hook := t.hooks[h]
++			if err := t.removeChild(hook, removeChains); err != nil {
++				return fmt.Errorf("removing DSM %s %s/%s: %w", t.family, t.name, hook.child, err)
++			}
++		}
++	}
++	if err := i.DelConnmarkSaveRule(); err != nil {
++		return err
++	}
++	for _, t := range tables {
++		if err := t.checkUnchanged(); err != nil {
++			return err
++		}
++	}
++	i.synologyRuleState.attachments = nil
++	if removeChains {
++		i.synologyRuleState.rows = nil
++	}
++	return nil
++}
++
++func (t *synologyHookTable) removeChild(hook synologyHook, removeChain bool) error {
++	if hook.parent != "" {
++		args := []string{"-j", hook.child}
++		rows := slices.Clone(t.listing.rules[hook.parent])
++		n := slices.IndexFunc(rows, func(row []string) bool { return slices.Equal(row, args) })
++		want := t.listing.clone()
++		want.replaceRules(hook.parent, slices.Delete(rows, n, n+1))
++		if err := t.mutate(want.equal, func() error {
++			return t.ipt.Delete(t.name, hook.parent, args...)
++		}); err != nil {
++			return err
++		}
++	}
++	if !removeChain || !hook.declared {
++		return nil
++	}
++	if err := t.emptyChild(hook.child); err != nil {
++		return err
++	}
++	want := t.listing.clone()
++	delete(want.chains, hook.child)
++	return t.mutate(want.equal, func() error {
++		return t.ipt.DeleteChain(t.name, hook.child)
++	})
++}
++
++func (t *synologyHookTable) reconcileChild(h int, plan synologyChildPlan, attach bool, attemptAttachment func()) (bool, error) {
++	hook := t.hooks[h]
++	changed := false
++	if !hook.declared {
++		want := t.listing.clone()
++		want.chains[hook.child] = "-N"
++		if err := t.mutate(want.equal, func() error {
++			return t.ipt.NewChain(t.name, hook.child)
++		}); err != nil {
++			return false, err
++		}
++		changed = true
++	}
++	if attach && hook.parent == "" {
++		// DSM requires an empty child when attaching. Ownership and
++		// ordering of every existing row were checked before any write.
++		if err := t.emptyChild(hook.child); err != nil {
++			return false, err
++		}
++		clear(plan.known)
++		if err := t.attachChild(h, attemptAttachment); err != nil {
++			return false, err
++		}
++		changed = true
++	}
++
++	desired := make(map[string]synologyChildRule, len(plan.want))
++	for _, r := range plan.want {
++		desired[synologyChildRuleKey(r.args)] = r
++	}
++	for pos := len(t.listing.rules[hook.child]) - 1; pos >= 0; pos-- {
++		rules := t.listing.rules[hook.child]
++		args := rules[pos]
++		key := synologyChildRuleKey(args)
++		if _, ok := desired[key]; ok {
++			continue
++		}
++		if err := t.deleteChildRule(hook.child, pos); err != nil {
++			return false, err
++		}
++		delete(plan.known, key)
++		changed = true
++	}
++	for _, rule := range plan.want {
++		key := synologyChildRuleKey(rule.args)
++		if _, present := plan.known[key]; present {
++			continue
++		}
++		old := t.listing.rules[hook.child]
++		pos := len(old)
++		for n, args := range old {
++			if desired[synologyChildRuleKey(args)].order > rule.order {
++				pos = n
++				break
++			}
++		}
++		want := t.listing.clone()
++		// The provider can render a newly inserted row differently.
++		// Accept just that row's recognized serialization.
++		match := func(actual synologyTableListing) bool {
++			rows := actual.rules[hook.child]
++			if len(rows) != len(old)+1 || synologyChildRuleKey(rows[pos]) != key {
++				return false
++			}
++			want.rules[hook.child] = slices.Insert(slices.Clone(old), pos, rows[pos])
++			return want.equal(actual)
++		}
++		plan.known[key] = rule.order // the write may succeed before a failed read
++		if err := t.mutate(match, func() error {
++			return t.ipt.Insert(t.name, hook.child, pos+1, rule.args...)
++		}); err != nil {
++			return false, err
++		}
++		changed = true
++	}
++	return changed, nil
++}
++
++// emptyChild deletes only the observed rows that the caller has already
++// proven to be owned. A concurrent foreign insertion cannot be flushed.
++func (t *synologyHookTable) emptyChild(chain string) error {
++	for pos := len(t.listing.rules[chain]) - 1; pos >= 0; pos-- {
++		if err := t.deleteChildRule(chain, pos); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func (t *synologyHookTable) deleteChildRule(chain string, pos int) error {
++	rows := t.listing.rules[chain]
++	args := rows[pos]
++	want := t.listing.clone()
++	want.replaceRules(chain, slices.Delete(slices.Clone(rows), pos, pos+1))
++	return t.mutate(want.equal, func() error {
++		return t.ipt.Delete(t.name, chain, args...)
++	})
++}
++
++func (s synologyTableListing) replaceRules(chain string, rows [][]string) {
++	if len(rows) == 0 {
++		delete(s.rules, chain)
++	} else {
++		s.rules[chain] = rows
++	}
++}
++
++func (t *synologyHookTable) checkUnchanged() error {
++	reviewed := t.listing
++	fresh := *t
++	if err := fresh.read(); err != nil {
++		return err
++	}
++	if !reviewed.equal(fresh.listing) {
++		return fmt.Errorf("DSM %s %s changed during reconciliation", t.family, t.name)
++	}
++	return nil
++}
++
++func (t *synologyHookTable) mutate(match func(synologyTableListing) bool, change func() error) error {
++	if err := t.checkUnchanged(); err != nil {
++		return err
++	}
++	if err := change(); err != nil {
++		return err
++	}
++	if err := t.read(); err != nil {
++		return err
++	}
++	if !match(t.listing) {
++		return fmt.Errorf("DSM rule update did not produce the expected table")
++	}
++	return nil
++}
++
++func (t *synologyHookTable) attachChild(h int, attemptAttachment func()) error {
++	hook := t.hooks[h]
++	parent := hook.insertIn
++	row := []string{"-j", hook.child}
++	want := t.listing.clone()
++	rows := slices.Clone(want.rules[parent])
++	if !hook.append {
++		want.rules[parent] = slices.Insert(rows, 0, row)
++		return t.mutate(want.equal, func() error {
++			attemptAttachment()
++			return t.ipt.Insert(t.name, parent, 1, row...)
++		})
++	}
++
++	want.rules[parent] = append(rows, row)
++	// A DSM logical write may create a fresh DEFAULT_* delegation at
++	// precisely the requested append point.
++	delegated := t.listing.clone()
++	alias := "DEFAULT_" + parent
++	delegated.chains[alias] = "-N"
++	delegated.rules[parent] = append(slices.Clone(t.listing.rules[parent]), []string{"-j", alias})
++	delegated.rules[alias] = [][]string{row}
++	return t.mutate(func(actual synologyTableListing) bool {
++		return want.equal(actual) || delegated.equal(actual)
++	}, func() error {
++		attemptAttachment()
++		return t.ipt.Append(t.name, parent, row...)
++	})
++}
+diff --git a/util/linuxfw/iptables_synology_rules_test.go b/util/linuxfw/iptables_synology_rules_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..967e19c58431784c3aa82a493746f80d8cb7bcc0
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_rules_test.go
+@@ -0,0 +1,360 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"errors"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++)
++
++const (
++	ownedV4Filter = synologyFilterPolicies +
++		"-N DEFAULT_INPUT\n-N INPUT_FIREWALL\n-N ts-input\n-N ts-forward\n" +
++		"-A INPUT -j INPUT_FIREWALL\n-A INPUT -j DEFAULT_INPUT\n" +
++		"-A DEFAULT_INPUT -j ts-input\n-A INPUT_FIREWALL -i eth0 -j DROP\n" +
++		"-A FORWARD -j ts-forward\n" +
++		"-A ts-input -s 100.101.102.104/32 -i lo -j ACCEPT\n" +
++		"-A ts-input -i tailscale0 -j ACCEPT\n" +
++		"-A ts-input -s 100.115.92.0/23 ! -i tailscale0 -j RETURN\n" +
++		"-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP\n" +
++		"-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n" +
++		"-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000\n" +
++		"-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT\n" +
++		"-A ts-forward -s 100.64.0.0/10 -o tailscale0 -j DROP\n" +
++		"-A ts-forward -o tailscale0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP\n" +
++		"-A ts-forward -o tailscale0 -j ACCEPT\n"
++	ownedV6Filter = synologyFilterPolicies +
++		"-N ts-input\n-N ts-forward\n-A INPUT -j ts-input\n-A FORWARD -j ts-forward\n" +
++		"-A ts-input -s fd7a:115c:a1e0::12/128 -i lo -j ACCEPT\n" +
++		"-A ts-input -i tailscale0 -j ACCEPT\n" +
++		"-A ts-input -p udp -m udp --dport 41642 -j ACCEPT\n" +
++		"-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000\n" +
++		"-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT\n" +
++		"-A ts-forward -o tailscale0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP\n" +
++		"-A ts-forward -o tailscale0 -j ACCEPT\n"
++	ownedV4NAT = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n" +
++		"-N DEFAULT_POSTROUTING\n-N DOCKER\n-N ts-postrouting\n" +
++		"-A POSTROUTING -j DOCKER\n-A POSTROUTING -j DEFAULT_POSTROUTING\n" +
++		"-A DEFAULT_POSTROUTING -j ts-postrouting\n" +
++		"-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE\n"
++	ownedMangle = dsmManglePolicies +
++		"-A PREROUTING " + dsmRestoreMark + "\n-A OUTPUT " + dsmSaveMark + "\n" + dsmForeignMangle
++)
++
++func newDSMOwnedRulesFixture(t *testing.T) (dsmMangleFixture, SynologyRuleConfig) {
++	t.Helper()
++	f := newDSMMangleFixture(t, true)
++	f.runner.v6Available = true
++	for file, contents := range map[string]string{
++		"iptables.filter":  ownedV4Filter,
++		"iptables.nat":     ownedV4NAT,
++		"iptables.mangle":  ownedMangle,
++		"ip6tables.filter": ownedV6Filter,
++		"ip6tables.mangle": ownedMangle,
++	} {
++		f.writeFile(t, file, contents)
++	}
++	return f, SynologyRuleConfig{
++		Tunnel: "tailscale0", CGNAT: CGNATModeDrop, SNAT: true, Stateful: true,
++		LocalAddrs: []netip.Addr{netip.MustParseAddr("100.101.102.104"), netip.MustParseAddr("fd7a:115c:a1e0::12")},
++		PortV4:     41641, PortV6: 41642,
++	}
++}
++
++func dsmOwnedWrites(t *testing.T, f dsmMangleFixture) []string {
++	t.Helper()
++	return slices.DeleteFunc(strings.Split(strings.TrimSpace(f.read(t, "calls")), "\n"), func(call string) bool {
++		return strings.Contains(call, " -S ")
++	})
++}
++
++func TestDSMOwnedRuleTargetedRepairs(t *testing.T) {
++	for _, tc := range []struct {
++		name, file, row, rendered string
++	}{
++		{"mark", "iptables.filter", "-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000", "-A ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000"},
++		{"stateful", "iptables.filter", "-A ts-forward -o tailscale0 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP", ""},
++		{"snat", "iptables.nat", "-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE", ""},
++		{"udp", "iptables.filter", "-A ts-input -p udp -m udp --dport 41641 -j ACCEPT", "-A ts-input -p udp --dport 41641 -j ACCEPT"},
++		{"loopback", "iptables.filter", "-A ts-input -s 100.101.102.104/32 -i lo -j ACCEPT", "-A ts-input -i lo -s 100.101.102.104 -j ACCEPT"},
++		{"cgnat", "iptables.filter", "-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP", "-A ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP"},
++		{"ipv4-save", "iptables.mangle", "-A OUTPUT " + dsmSaveMark, ""},
++		{"ipv4-restore", "iptables.mangle", "-A PREROUTING " + dsmRestoreMark, ""},
++		{"ipv6-save", "ip6tables.mangle", "-A OUTPUT " + dsmSaveMark, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f, cfg := newDSMOwnedRulesFixture(t)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			if writes := dsmOwnedWrites(t, f); len(writes) != 0 {
++				t.Fatalf("healthy reconciliation issued writes: %q", writes)
++			}
++			before := make(map[string]string)
++			for _, file := range []string{"iptables.filter", "iptables.nat", "iptables.mangle", "ip6tables.filter", "ip6tables.mangle"} {
++				before[file] = f.read(t, file)
++			}
++			if !strings.Contains(before[tc.file], tc.row+"\n") {
++				t.Fatalf("fixture missing %s", tc.row)
++			}
++			f.writeFile(t, tc.file, strings.Replace(before[tc.file], tc.row+"\n", "", 1))
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			if writes := dsmOwnedWrites(t, f); len(writes) != 1 || !strings.Contains(writes[0], " -I ") {
++				t.Fatalf("expected exactly one insert through repair and verification, got %q", writes)
++			}
++			if tc.rendered != "" {
++				before[tc.file] = strings.Replace(before[tc.file], tc.row, tc.rendered, 1)
++			}
++			for file, want := range before {
++				got := f.read(t, file)
++				if strings.HasSuffix(file, ".mangle") && file == tc.file {
++					// A mangle insertion keeps an established place before the
++					// DSM/DOCKER policy. The fixture old row was appended.
++					if got = strings.Replace(got, tc.row+"\n", "", 1); strings.Count(f.read(t, file), tc.row+"\n") != 1 {
++						t.Fatalf("%s did not regain exactly one %q", file, tc.row)
++					}
++					want = strings.Replace(want, tc.row+"\n", "", 1)
++				}
++				if got != want {
++					if file == tc.file && !strings.HasSuffix(file, ".mangle") {
++						// New rows that append can appear at the end of the
++						// listing. Compare in-chain order and all declarations.
++						_, table, _ := strings.Cut(file, ".")
++						have, err1 := decodeSynologyTable(table, got)
++						wanted, err2 := decodeSynologyTable(table, want)
++						if err1 == nil && err2 == nil && have.equal(wanted) {
++							continue
++						}
++					}
++					t.Errorf("repair unexpectedly changed %s", file)
++				}
++			}
++		})
++	}
++}
++
++func TestDSMOwnedRuleRejectsAmbiguityBeforeWrites(t *testing.T) {
++	const cgnat = "-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP\n"
++	const exception = "-A ts-input -s 100.115.92.0/23 ! -i tailscale0 -j RETURN\n"
++	const udp = "-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n"
++	for _, tc := range []struct{ name, file, old, new string }{
++		{"unexpected_port", "iptables.filter", udp, strings.Replace(udp, "41641", "41643", 1)},
++		{"wrong_cgnat_policy", "iptables.filter", exception + cgnat, strings.Replace(cgnat, "-j DROP", "-j RETURN", 1)},
++		{"duplicate", "iptables.filter", udp, udp + udp},
++		{"wrong_order", "iptables.filter", exception + cgnat + udp, udp + exception + cgnat},
++		{"unknown_child_content", "ip6tables.filter", "-A INPUT -j ts-input\n", "-A INPUT -j ts-input\n-A ts-forward -j DROP\n"},
++		{"missing_active_policy", "ip6tables.filter", "-P INPUT ACCEPT\n", ""},
++		{"mangle_overlap", "ip6tables.mangle", "-A OUTPUT " + dsmSaveMark + "\n", "-A OUTPUT " + dsmSaveMark + "\n-A OUTPUT " + strings.Replace(dsmSaveMark, "--ctmask 0xff0000", "--ctmask 0xffff00", 1) + "\n"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f, cfg := newDSMOwnedRulesFixture(t)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			original := f.read(t, tc.file)
++			changed := strings.Replace(original, tc.old, tc.new, 1)
++			if changed == original {
++				t.Fatal("fixture did not change")
++			}
++			f.writeFile(t, tc.file, changed)
++			// A missing early IPv4 NAT row is repairable in isolation.
++			f.writeFile(t, "iptables.nat", strings.Replace(ownedV4NAT, "-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE\n", "", 1))
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil {
++				t.Fatal("accepted ambiguous or incomplete state")
++			}
++			if writes := dsmOwnedWrites(t, f); len(writes) != 0 {
++				t.Fatalf("ambiguous state triggered writes: %q", writes)
++			}
++		})
++	}
++}
++
++func TestDSMOwnedRuleHookLossAndCleanup(t *testing.T) {
++	f, cfg := newDSMOwnedRulesFixture(t)
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++		t.Fatal(err)
++	}
++	natLost := strings.Replace(ownedV4NAT, "-A DEFAULT_POSTROUTING -j ts-postrouting\n", "", 1)
++	f.writeFile(t, "iptables.nat", natLost)
++	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++		t.Fatal(err)
++	}
++	writes := dsmOwnedWrites(t, f)
++	if len(writes) != 3 {
++		t.Fatalf("an unhooked populated NAT child needs three writes, got %q", writes)
++	}
++	for n, fragment := range []string{"-D ts-postrouting -m mark", "-I DEFAULT_POSTROUTING 1 -j ts-postrouting", "-I ts-postrouting 1"} {
++		if !strings.Contains(writes[n], "-t nat "+fragment) {
++			t.Errorf("write %d = %q, want nat %s", n, writes[n], fragment)
++		}
++	}
++	if err := f.runner.RemoveSynologyRules(true, true, nil); err != nil {
++		t.Fatal(err)
++	}
++	writesAfterCleanup := len(dsmOwnedWrites(t, f))
++	if err := f.runner.RemoveSynologyRules(true, true, nil); err != nil {
++		t.Fatal(err)
++	}
++	if len(dsmOwnedWrites(t, f)) != writesAfterCleanup {
++		t.Fatal("a second removal issued writes")
++	}
++	for _, file := range []string{"iptables.filter", "iptables.nat", "ip6tables.filter"} {
++		if contents := f.read(t, file); strings.Contains(contents, "ts-") {
++			t.Fatalf("retained an owned chain or hook in %s", file)
++		}
++	}
++	if got := f.read(t, "iptables.mangle"); got != dsmManglePolicies+dsmForeignMangle {
++		t.Fatal("cleanup changed unowned mangle rules")
++	}
++}
++
++type dsmFaultyRuleProvider struct {
++	*iptablesProvider
++	onInsert func() error
++	onRead   func() error
++}
++
++func (p dsmFaultyRuleProvider) listTable(table string) (string, error) {
++	if table == "filter" && p.onRead != nil {
++		if err := p.onRead(); err != nil {
++			return "", err
++		}
++	}
++	return p.iptablesProvider.listTable(table)
++}
++
++func (p dsmFaultyRuleProvider) Insert(table, chain string, pos int, args ...string) error {
++	if table == "filter" && p.onInsert != nil {
++		return p.onInsert()
++	}
++	return p.iptablesProvider.Insert(table, chain, pos, args...)
++}
++
++func TestDSMOwnedRuleWriteVerification(t *testing.T) {
++	for _, tc := range []struct {
++		name                 string
++		writeErr, concurrent bool
++	}{
++		{name: "success_without_progress"},
++		{name: "partial_port_change", writeErr: true},
++		{name: "external_change_before_write", concurrent: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f, cfg := newDSMOwnedRulesFixture(t)
++			provider := f.runner.ipt4.(*iptablesProvider)
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			failure := errors.New("mock write failed")
++			attempted, reads := 0, 0
++			f.runner.ipt4 = &dsmFaultyRuleProvider{iptablesProvider: provider, onInsert: func() error {
++				attempted++
++				if tc.writeErr {
++					return failure
++				}
++				return nil
++			}, onRead: func() error {
++				reads++
++				if tc.concurrent && reads == 2 {
++					path := filepath.Join(f.dir, "iptables.filter")
++					return os.WriteFile(path, []byte(strings.Replace(ownedV4Filter, "-A INPUT_FIREWALL -i eth0 -j DROP\n", "-A INPUT_FIREWALL -i eth0 -j RETURN\n", 1)), 0600)
++				}
++				return nil
++			}}
++			cfg.PortV4 = 41645
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil || tc.writeErr && !errors.Is(err, failure) {
++				t.Fatalf("port repair = %v", err)
++			}
++			if tc.concurrent {
++				if attempted != 0 || len(dsmOwnedWrites(t, f)) != 0 {
++					t.Fatal("snapshot change allowed a write")
++				}
++			} else if attempted != 1 {
++				t.Fatalf("made %d insertion attempts after retiring the old UDP row", attempted)
++			}
++			f.runner.ipt4 = provider
++			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
++				t.Fatal(err)
++			}
++			if got := f.read(t, "iptables.filter"); strings.Contains(got, "--dport 41641 ") || !strings.Contains(got, "--dport 41645 ") {
++				t.Fatal("verified retry did not retain the new port")
++			}
++		})
++	}
++}
++
++func TestDSMNodivertPreservesManualHooksAndUnknownRows(t *testing.T) {
++	f, cfg := newDSMOwnedRulesFixture(t)
++	// The operator attaches IPv4 manually. Leave IPv6 without hooks.
++	v6Unhooked := strings.ReplaceAll(ownedV6Filter, "-A INPUT -j ts-input\n", "")
++	v6Unhooked = strings.ReplaceAll(v6Unhooked, "-A FORWARD -j ts-forward\n", "")
++	f.writeFile(t, "ip6tables.filter", v6Unhooked)
++	f.write(t, "iptables", dsmManglePolicies+dsmForeignMangle)
++	f.write(t, "ip6tables", dsmManglePolicies+dsmForeignMangle)
++	if err := f.runner.SetSynologyNoDivertRules(cfg); err != nil {
++		t.Fatal(err)
++	}
++	if got := len(dsmOwnedWrites(t, f)); got != 0 {
++		t.Fatalf("unchanged nodivert issued %d writes", got)
++	}
++	if err := f.runner.ReconcileSynologyRules(cfg, &cfg); err == nil {
++		t.Fatal("nodivert to on adopted operator attachments")
++	}
++	if err := f.runner.RemoveSynologyRules(true, false, &cfg); err == nil {
++		t.Fatal("nodivert to off removed operator attachments")
++	}
++	if got := len(dsmOwnedWrites(t, f)); got != 0 {
++		t.Fatalf("ambiguous transition issued %d writes", got)
++	}
++
++	// Start a new unhooked instance with unknown data in a dedicated child.
++	f = newNodivertFixture(t)
++	v4Unhooked := f.read(t, "iptables.filter")
++	foreign := v4Unhooked + "-A ts-forward -j DROP\n"
++	f.writeFile(t, "iptables.filter", foreign)
++	if err := f.runner.SetSynologyNoDivertRules(cfg); err == nil {
++		t.Fatal("off to nodivert accepted unproven child contents")
++	}
++	if got := len(dsmOwnedWrites(t, f)); got != 0 {
++		t.Fatalf("unproven child contents caused %d writes", got)
++	}
++	f.writeFile(t, "iptables.filter", v4Unhooked)
++	if err := f.runner.SetSynologyNoDivertRules(cfg); err != nil {
++		t.Fatal(err)
++	}
++	for _, call := range dsmOwnedWrites(t, f) {
++		if strings.Contains(call, " -t mangle ") || strings.Contains(call, " -j ts-") {
++			t.Fatalf("nodivert setup installed a hook or connmark: %q", call)
++		}
++	}
++	writes := len(dsmOwnedWrites(t, f))
++	f.writeFile(t, "iptables.filter", f.read(t, "iptables.filter")+"-A ts-forward -j DROP\n")
++	if err := f.runner.RemoveSynologyRules(true, false, &cfg); err == nil {
++		t.Fatal("nodivert to off discarded an unproven child rule")
++	}
++	if got := len(dsmOwnedWrites(t, f)); got != writes {
++		t.Fatalf("unproven child contents caused %d cleanup writes", got-writes)
++	}
++}
++
++func newNodivertFixture(t *testing.T) dsmMangleFixture {
++	t.Helper()
++	f := newDSMMangleFixture(t, true)
++	f.writeFile(t, "iptables.filter", synologyFilterPolicies+"-N ts-forward\n")
++	f.writeFile(t, "ip6tables.filter", synologyFilterPolicies)
++	f.writeFile(t, "iptables.nat", "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n")
++	return f
++}
+diff --git a/util/linuxfw/iptables_synology_test.go b/util/linuxfw/iptables_synology_test.go
+index 32a44e2267e911033b24e2180a44e011ec20da44..6eeea73787aa4819a63e5459ae0984207b8fe08b 100644
+--- a/util/linuxfw/iptables_synology_test.go
++++ b/util/linuxfw/iptables_synology_test.go
+@@ -438,7 +438,7 @@ func TestSynologyStandaloneCleanup(t *testing.T) {
+ 		}
+ 	}
+ 	// Disabled IPv6 needs no provider. An active IPv6 table requires one.
+-	if err := clearSynologyRules(false, false, t.Logf); err != nil {
++	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{}); err != nil {
+ 		t.Fatalf("IPv4-only cleanup: %v", err)
+ 	}
+ 	for name, data := range map[string]string{"iptables.filter": filter, "iptables.nat": nat} {
+@@ -446,7 +446,7 @@ func TestSynologyStandaloneCleanup(t *testing.T) {
+ 			t.Fatal(err)
+ 		}
+ 	}
+-	if err := clearSynologyRules(false, true, t.Logf); err == nil {
++	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err == nil {
+ 		t.Fatal("cleanup accepted an enabled IPv6 table with no provider")
+ 	}
+ 	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0755); err != nil {
+@@ -454,7 +454,7 @@ func TestSynologyStandaloneCleanup(t *testing.T) {
+ 	}
+ 	// The enabled IPv6 NAT table is missing. Standalone cleanup must not
+ 	// remove IPv4 rules based on an incomplete set of enabled table reads.
+-	if err := clearSynologyRules(false, true, t.Logf); err == nil {
++	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err == nil {
+ 		t.Fatal("standalone cleanup succeeded despite the unreadable IPv6 NAT table")
+ 	}
+ 	v4Filter := filepath.Join(dir, "iptables.filter")
+@@ -464,7 +464,7 @@ func TestSynologyStandaloneCleanup(t *testing.T) {
+ 	if err := os.WriteFile(filepath.Join(dir, "ip6tables.nat"), []byte(nat), 0600); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := clearSynologyRules(false, true, t.Logf); err != nil {
++	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for _, file := range []string{v4Filter, filepath.Join(dir, "iptables.nat"), filepath.Join(dir, "ip6tables.nat")} {

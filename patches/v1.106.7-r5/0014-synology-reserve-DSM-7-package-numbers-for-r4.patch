@@ -1,0 +1,94 @@
+From 3cc7fcefb769f69e1b3d3028ab5b8df84e03451e Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 15:37:05 +1100
+Subject: [PATCH 14/25] synology: reserve DSM 7 package numbers for r4
+
+Keep Tailscale at 1.106.7 and update both DSM tracks, package metadata tests and the two-output wrapper together.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ release/dist/synology/package_revision.go      |  2 +-
+ release/dist/synology/package_revision_test.go |  6 +++---
+ release/dist/synology/pkgs_test.go             | 10 +++++-----
+ tool/build-synology-root-bootstrap.sh          |  4 ++--
+ 4 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/release/dist/synology/package_revision.go b/release/dist/synology/package_revision.go
+index 61467f68ed82013f7962f498b82bb7e380f5cd49..9ef3f5d086acc94cc9d1bac05141e36a4591124e 100644
+--- a/release/dist/synology/package_revision.go
++++ b/release/dist/synology/package_revision.go
+@@ -9,7 +9,7 @@
+ 	"tailscale.com/version/mkversion"
+ )
+ 
+-const synologyPackageRevision = 3
++const synologyPackageRevision = 4
+ 
+ func synologyPackageBuildNumber(v mkversion.VersionInfo, dsmVersion, revision int) (int64, error) {
+ 	stock := v.Synology[dsmVersion]
+diff --git a/release/dist/synology/package_revision_test.go b/release/dist/synology/package_revision_test.go
+index c4c54be7ca72b210d7e66f7500ae3d5a308e3267..d21765927b0c8d3e6e3c63c802d1c9aad07ff411 100644
+--- a/release/dist/synology/package_revision_test.go
++++ b/release/dist/synology/package_revision_test.go
+@@ -12,11 +12,11 @@
+ )
+ 
+ func TestSynologyPackageRevision(t *testing.T) {
+-	if synologyPackageRevision != 3 {
+-		t.Fatalf("revision=%d, want 3", synologyPackageRevision)
++	if synologyPackageRevision != 4 {
++		t.Fatalf("revision=%d, want 4", synologyPackageRevision)
+ 	}
+ 	version := testBuild().Version
+-	for dsm, want := range map[int]int64{70: 700106165, 72: 720106165} {
++	for dsm, want := range map[int]int64{70: 700106166, 72: 720106166} {
+ 		got, err := synologyPackageBuildNumber(version, dsm, synologyPackageRevision)
+ 		if err != nil || got != want {
+ 			t.Errorf("DSM track %d build=(%d, %v), want (%d, nil)", dsm, got, err, want)
+diff --git a/release/dist/synology/pkgs_test.go b/release/dist/synology/pkgs_test.go
+index 5aee0b8def79c81558b3d35c221daadbd2c5234f..bcf4565585bdd8af2de64d59061c0896fc394764 100644
+--- a/release/dist/synology/pkgs_test.go
++++ b/release/dist/synology/pkgs_test.go
+@@ -390,9 +390,9 @@ func TestDSM7Info(t *testing.T) {
+ 		target target
+ 		want   string
+ 	}{
+-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106165"`},
+-		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106165"`},
+-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106165"`},
++		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106166"`},
++		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106166"`},
++		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106166"`},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -418,12 +418,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
+ 		{
+ 			"sideload",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
+-			"tailscale-x86_64-1.106.7-700106165-dsm7.spk",
++			"tailscale-x86_64-1.106.7-700106166-dsm7.spk",
+ 		},
+ 		{
+ 			"package-center",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
+-			"tailscale-x86_64-1.106.7-720106165-dsm7-2.spk",
++			"tailscale-x86_64-1.106.7-720106166-dsm7-2.spk",
+ 		},
+ 	}
+ 	previousLogOutput := log.Writer()
+diff --git a/tool/build-synology-root-bootstrap.sh b/tool/build-synology-root-bootstrap.sh
+index a7a7339dc5edcd742f96b87e5caaad6770e22353..dac4794ef8d58605c6756b57413b4fe1caaf8394 100755
+--- a/tool/build-synology-root-bootstrap.sh
++++ b/tool/build-synology-root-bootstrap.sh
+@@ -3,8 +3,8 @@ set -euo pipefail
+ 
+ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ PACKAGE_VERSION="1.106.7"
+-SIDELOAD_VERSION="${PACKAGE_VERSION}-700106165"
+-PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106165"
++SIDELOAD_VERSION="${PACKAGE_VERSION}-700106166"
++PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106166"
+ 
+ if [[ "$#" -ne 1 || "$1" != /* ]]; then
+     printf 'Usage: %s /absolute/path/to/new-output-directory\n' "$0" >&2

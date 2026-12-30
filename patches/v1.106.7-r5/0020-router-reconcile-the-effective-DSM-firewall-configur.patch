@@ -1,0 +1,1183 @@
+From ee4d1f74e323ba099e5d53a311b99faa0d4acdb9 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 17:44:13 +1100
+Subject: [PATCH 20/25] router: reconcile the effective DSM firewall
+ configuration
+
+Retain desired per-family ports independently of verified writes.
+Reconcile managed rules on Set and worker requests, preserve explicit
+off and nodivert operation, and propagate cleanup errors while retaining
+route cleanup. Allow verified connmark teardown after failed placement.
+Exercise rule losses, port changes and mode transitions.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ wgengine/router/osrouter/router_linux.go      | 372 +++++++++---------
+ wgengine/router/osrouter/router_linux_test.go | 346 ++++++++++++++--
+ 2 files changed, 508 insertions(+), 210 deletions(-)
+
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index eb43d1b44f97e175ee6d6992d4b8a29db34da4d7..1390fb5f5cec08bed3eb261b08341982f0dc31fe 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -100,21 +100,26 @@ type linuxRouter struct {
+ 	cmd commandRunner
+ 	nfr linuxfw.NetfilterRunner
+ 
+-	mu                     sync.Mutex
+-	addrs                  map[netip.Prefix]bool
+-	lastScanAddrs          set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
+-	routes                 map[netip.Prefix]bool
+-	localRoutes            map[netip.Prefix]bool
+-	snatSubnetRoutes       bool
+-	statefulFiltering      bool
+-	connmarkEnabled        bool // whether connmark rules are currently enabled
+-	netfilterMode          preftype.NetfilterMode
+-	synologyNetfilterWant  *synologyNetfilterConfig // nil unless the current DSM config requests netfilter on
+-	netfilterRepairPending bool                     // a DSM rule write may have left partial rules
+-	netfilterKind          string
+-	cgnatMode              linuxfw.CGNATMode
+-	magicsockPortV4        uint16
+-	magicsockPortV6        uint16
++	mu                        sync.Mutex
++	addrs                     map[netip.Prefix]bool
++	lastScanAddrs             set.Set[netip.Prefix] // desired addrs at the last successful orphan scan; nil until the first scan
++	routes                    map[netip.Prefix]bool
++	localRoutes               map[netip.Prefix]bool
++	snatSubnetRoutes          bool
++	statefulFiltering         bool
++	connmarkEnabled           bool // whether connmark rules are currently enabled
++	netfilterMode             preftype.NetfilterMode
++	synologyNetfilterWant     *synologyNetfilterConfig    // nil unless the current DSM config requests netfilter on
++	synologyUnhooked          *linuxfw.SynologyRuleConfig // prior no-divert state during a pending transition
++	synologyNoDivertPending   bool                        // an unhooked setup has yet to verify
++	synologyTransitionBlocked bool                        // a teardown failed; port events may only retain intent
++	netfilterRepairPending    bool                        // a DSM rule write may have left partial rules
++	netfilterKind             string
++	cgnatMode                 linuxfw.CGNATMode
++	magicsockPortV4           uint16
++	magicsockPortV6           uint16
++	synologyPortV4            uint16 // desired, including after a failed firewall write
++	synologyPortV6            uint16
+ }
+ 
+ type synologyNetfilterConfig struct {
+@@ -407,16 +412,12 @@ func (r *linuxRouter) Close() error {
+ 	}
+ 	r.eventClient.Close()
+ 
+-	// Validate and remove DSM hooks before changing other firewall rules.
+ 	synologyIPTables := r.usesSynologyIPTables()
+ 	var firewallErr error
+ 	if synologyIPTables {
+ 		firewallErr = r.setNetfilterModeLocked(netfilterOff)
+-	}
+-	if firewallErr == nil {
+-		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-			r.logf("warning: failed to delete connmark rules: %v", err)
+-		}
++	} else if err := r.nfr.DelConnmarkSaveRule(); err != nil {
++		r.logf("warning: failed to delete connmark rules: %v", err)
+ 	}
+ 
+ 	if synologyIPTables {
+@@ -477,16 +478,23 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	}
+ 
+ 	r.synologyNetfilterWant = nil
++	var netfilterErr error
+ 	if cfg.NetfilterKind != r.netfilterKind {
+ 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+ 			err = fmt.Errorf("could not disable existing netfilter: %w", err)
+-			errs = append(errs, err)
++			if r.usesSynologyIPTables() {
++				netfilterErr = err
++			} else {
++				errs = append(errs, err)
++			}
+ 		} else {
+ 			r.nfr = nil
+ 			if err := r.setupNetfilterLocked(cfg.NetfilterKind); err != nil {
+ 				errs = append(errs, err)
+ 			}
+ 		}
++	} else if r.nfr == nil && getDistroFunc() == distro.Synology {
++		netfilterErr = r.setupNetfilterLocked(r.netfilterKind)
+ 	}
+ 
+ 	cgnatMode := linuxfw.CGNATModeDrop
+@@ -494,19 +502,34 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		cgnatMode = linuxfw.CGNATModeReturn
+ 	}
+ 	synologyIPTables := r.usesSynologyIPTables()
+-	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && synologyIPTables {
+-		r.synologyNetfilterWant = &synologyNetfilterConfig{
+-			snatSubnetRoutes:  cfg.SNATSubnetRoutes,
+-			statefulFiltering: cfg.StatefulFiltering,
+-			cgnatMode:         cgnatMode,
++	reconcileSynology := netfilterErr == nil && synologyIPTables &&
++		(cfg.NetfilterMode == netfilterOn || cfg.NetfilterMode == netfilterNoDivert)
++	want := synologyNetfilterConfig{
++		snatSubnetRoutes:  cfg.SNATSubnetRoutes,
++		statefulFiltering: cfg.StatefulFiltering,
++		cgnatMode:         cgnatMode,
++	}
++	switch {
++	case !reconcileSynology && netfilterErr == nil:
++		netfilterErr = r.setNetfilterModeLocked(cfg.NetfilterMode)
++	case reconcileSynology && cfg.NetfilterMode == netfilterOn:
++		r.synologyNetfilterWant = &want
++		if (r.netfilterMode == netfilterNoDivert || r.synologyNoDivertPending) && r.synologyUnhooked == nil {
++			prior := r.appliedSynologyRuleConfig()
++			r.synologyUnhooked = &prior
+ 		}
++	case reconcileSynology && (r.netfilterMode == netfilterOn || r.netfilterRepairPending):
++		// Remove only the managed attachments before entering nodivert.
++		netfilterErr = r.setNetfilterModeLocked(netfilterNoDivert)
+ 	}
+ 
+-	netfilterErr := r.setNetfilterModeLocked(cfg.NetfilterMode)
+ 	if netfilterErr != nil {
+ 		errs = append(errs, netfilterErr)
+ 	}
+-	skipFirewallWrites := synologyIPTables && netfilterErr != nil
++	if synologyIPTables {
++		r.synologyTransitionBlocked = netfilterErr != nil
++	}
++	skipFirewallWrites := reconcileSynology || getDistroFunc() == distro.Synology && netfilterErr != nil
+ 
+ 	newLocalRoutes, err := cidrDiff("localRoute", r.localRoutes, cfg.LocalRoutes, r.addThrowRoute, r.delThrowRoute, r.logf)
+ 	if err != nil {
+@@ -520,11 +543,6 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	}
+ 	r.routes = newRoutes
+ 
+-	netfilterWriteError := func(err error) {
+-		errs = append(errs, err)
+-		r.markSynologyNetfilterWriteFailedLocked()
+-	}
+-
+ 	addLocalAddr := func(addr netip.Prefix) error {
+ 		if addr.Addr().Is6() && !r.getV6Available() {
+ 			return nil
+@@ -533,26 +551,14 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 			return err
+ 		}
+ 		if skipFirewallWrites {
+-			r.markSynologyNetfilterWriteFailedLocked()
+ 			return nil
+ 		}
+-		if err := r.addLoopbackRule(addr.Addr()); err != nil {
+-			if r.synologyNetfilterWant == nil {
+-				return err
+-			}
+-			// The address is configured even though its firewall rule
+-			// failed. Track it so DSM repair can add the loopback rule.
+-			netfilterWriteError(err)
+-		}
+-		return nil
++		return r.addLoopbackRule(addr.Addr())
+ 	}
+ 
+ 	delLocalAddr := r.delAddress
+ 	if skipFirewallWrites {
+-		delLocalAddr = func(addr netip.Prefix) error {
+-			r.markSynologyNetfilterWriteFailedLocked()
+-			return r.delAddrRaw(addr)
+-		}
++		delLocalAddr = r.delAddrRaw
+ 	}
+ 
+ 	prevAddrs := r.addrs
+@@ -613,6 +619,19 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		}
+ 	}
+ 
++	if reconcileSynology && netfilterErr == nil {
++		var err error
++		if cfg.NetfilterMode == netfilterOn {
++			err = r.reconcileSynologyNetfilterLocked(context.Background())
++		} else {
++			err = r.setSynologyNoDivertRulesLocked(want)
++		}
++		if err != nil {
++			errs = append(errs, err)
++		} else {
++			r.updateStatefulFilteringWithDockerWarning(cfg)
++		}
++	}
+ 	if skipFirewallWrites {
+ 		return errors.Join(errs...)
+ 	}
+@@ -623,11 +642,11 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		// state already correct, nothing to do.
+ 	case cfg.SNATSubnetRoutes:
+ 		if err := r.addSNATRule(); err != nil {
+-			netfilterWriteError(err)
++			errs = append(errs, err)
+ 		}
+ 	default:
+ 		if err := r.delSNATRule(); err != nil {
+-			netfilterWriteError(err)
++			errs = append(errs, err)
+ 		}
+ 	}
+ 	r.snatSubnetRoutes = cfg.SNATSubnetRoutes
+@@ -638,11 +657,11 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		// state already correct, nothing to do.
+ 	case cfg.StatefulFiltering:
+ 		if err := r.addStatefulRuleLocked(); err != nil {
+-			netfilterWriteError(err)
++			errs = append(errs, err)
+ 		}
+ 	default:
+ 		if err := r.delStatefulRuleLocked(); err != nil {
+-			netfilterWriteError(err)
++			errs = append(errs, err)
+ 		}
+ 	}
+ 	r.statefulFiltering = cfg.StatefulFiltering
+@@ -661,7 +680,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		r.logf("enabling connmark-based rp_filter workaround")
+ 		if err := r.nfr.AddConnmarkSaveRule(); err != nil {
+ 			r.logf("warning: failed to add connmark rules (rp_filter workaround may not work): %v", err)
+-			netfilterWriteError(fmt.Errorf("enabling connmark rules: %w", err))
++			errs = append(errs, fmt.Errorf("enabling connmark rules: %w", err))
+ 		} else {
+ 			// Only update state on success to keep it in sync with actual rules
+ 			r.connmarkEnabled = true
+@@ -689,7 +708,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	// Remove the rule to drop off-tailnet CGNAT traffic, if needed.
+ 	if netfilterOn || r.netfilterMode == netfilterNoDivert {
+ 		if err := r.setCGNATDropModeLocked(cgnatMode); err != nil {
+-			netfilterWriteError(fmt.Errorf("set cgnat mode: %w", err))
++			errs = append(errs, fmt.Errorf("set cgnat mode: %w", err))
+ 		}
+ 	}
+ 
+@@ -812,6 +831,27 @@ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
+ 		return fmt.Errorf("unsupported network %s", network)
+ 	}
+ 
++	if r.usesSynologyIPTables() {
++		switch network {
++		case "udp4":
++			r.synologyPortV4 = port
++		case "udp6":
++			r.synologyPortV6 = port
++		}
++		switch {
++		case r.synologyTransitionBlocked || r.closed.Load():
++			return nil
++		case r.synologyNetfilterWant != nil:
++			return r.reconcileSynologyNetfilterLocked(context.Background())
++		case r.synologyNoDivertPending:
++			return nil
++		case r.netfilterMode == netfilterNoDivert:
++			return r.setSynologyNoDivertRulesLocked(r.appliedSynologyConfig())
++		default:
++			return nil
++		}
++	}
++
+ 	// set the port, we'll make the firewall rule when netfilter turns back on
+ 	if r.netfilterMode == netfilterOff {
+ 		*magicsockPort = port
+@@ -838,12 +878,14 @@ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
+ 	return nil
+ }
+ 
+-type tailscaleHooksChecker interface {
+-	HasTailscaleHooks() (bool, error)
++type synologyIPTablesRunner interface {
++	ReconcileSynologyRules(linuxfw.SynologyRuleConfig, *linuxfw.SynologyRuleConfig) error
++	SetSynologyNoDivertRules(linuxfw.SynologyRuleConfig) error
++	RemoveSynologyRules(bool, bool, *linuxfw.SynologyRuleConfig) error
+ }
+ 
+ func (r *linuxRouter) usesSynologyIPTables() bool {
+-	_, ok := r.nfr.(tailscaleHooksChecker)
++	_, ok := r.nfr.(synologyIPTablesRunner)
+ 	return ok && getDistroFunc() == distro.Synology
+ }
+ 
+@@ -855,31 +897,39 @@ func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
+ 	return r.reconcileSynologyNetfilterLocked(ctx)
+ }
+ 
+-func (r *linuxRouter) markSynologyNetfilterWriteFailedLocked() {
+-	if r.synologyNetfilterWant != nil {
+-		r.netfilterRepairPending = true
++func (r *linuxRouter) appliedSynologyConfig() synologyNetfilterConfig {
++	return synologyNetfilterConfig{
++		snatSubnetRoutes:  r.snatSubnetRoutes,
++		statefulFiltering: r.statefulFiltering,
++		cgnatMode:         r.cgnatMode,
+ 	}
+ }
+ 
+-func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
+-	want := r.synologyNetfilterWant
+-	if r.closed.Load() || want == nil || getDistroFunc() != distro.Synology {
+-		return nil
+-	}
+-	// The Synology package selects iptables. Other firewall backends do not
+-	// participate in this recovery path.
+-	checker, ok := r.nfr.(tailscaleHooksChecker)
+-	if !ok {
+-		return nil
+-	}
+-	if err := ctx.Err(); err != nil {
+-		return err
++func (r *linuxRouter) appliedSynologyRuleConfig() linuxfw.SynologyRuleConfig {
++	cfg := r.synologyRuleConfig(r.appliedSynologyConfig())
++	cfg.PortV4, cfg.PortV6 = r.magicsockPortV4, r.magicsockPortV6
++	return cfg
++}
++
++func (r *linuxRouter) synologyRuleConfig(want synologyNetfilterConfig) linuxfw.SynologyRuleConfig {
++	addrs := make(set.Set[netip.Addr], len(r.addrs))
++	for prefix := range r.addrs {
++		addrs.Add(prefix.Addr())
+ 	}
+-	complete, err := checker.HasTailscaleHooks()
+-	if err != nil {
+-		return fmt.Errorf("checking Synology netfilter hooks: %w", err)
++	return linuxfw.SynologyRuleConfig{
++		Tunnel:     r.tunname,
++		LocalAddrs: slices.SortedFunc(addrs.All(), netip.Addr.Compare),
++		PortV4:     r.synologyPortV4,
++		PortV6:     r.synologyPortV6,
++		CGNAT:      want.cgnatMode,
++		SNAT:       want.snatSubnetRoutes,
++		Stateful:   want.statefulFiltering,
+ 	}
+-	if complete && !r.netfilterRepairPending {
++}
++
++func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
++	want := r.synologyNetfilterWant
++	if r.closed.Load() || want == nil || !r.usesSynologyIPTables() {
+ 		return nil
+ 	}
+ 	if err := ctx.Err(); err != nil {
+@@ -887,65 +937,45 @@ func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) erro
+ 	}
+ 
+ 	// Finish an in-flight repair even if the calling worker disconnects.
+-	// Keep retrying partial repairs even if the jumps were restored before
+-	// one of the later setup steps failed.
++	rules := r.synologyRuleConfig(*want)
+ 	r.netfilterRepairPending = true
+-	if err := r.rebuildSynologyNetfilterLocked(want); err != nil {
+-		return fmt.Errorf("rebuilding Synology netfilter rules: %w", err)
+-	}
+-	// The writes succeeded. A failed verification read must not turn the
+-	// next successful read of intact hooks into another full rebuild.
+-	r.netfilterRepairPending = false
+-	complete, err = checker.HasTailscaleHooks()
+-	if err != nil {
+-		return fmt.Errorf("verifying repaired Synology netfilter hooks: %w", err)
++	if err := r.nfr.(synologyIPTablesRunner).ReconcileSynologyRules(rules, r.synologyUnhooked); err != nil {
++		return fmt.Errorf("reconciling Synology netfilter: %w", err)
+ 	}
+-	if !complete {
+-		return errors.New("Synology netfilter hooks still missing after repair")
++	if !r.connmarkEnabled {
++		r.enableSrcValidMark()
+ 	}
+-	r.logf("restored Tailscale netfilter rules on DSM")
++	r.recordSynologyRules(netfilterOn, rules)
++	r.connmarkEnabled = true
++	r.netfilterRepairPending = false
++	r.synologyUnhooked = nil
+ 	return nil
+ }
+ 
+-func (r *linuxRouter) rebuildSynologyNetfilterLocked(want *synologyNetfilterConfig) error {
+-	if err := r.addNetfilterChainsLocked(netfilterOn); err != nil {
+-		return err
+-	}
+-	if err := r.restoreNetfilterLoopbackLocked(); err != nil {
+-		return err
+-	}
+-	if err := r.nfr.AddExternalCGNATRules(want.cgnatMode, r.tunname); err != nil {
+-		return fmt.Errorf("restoring CGNAT rules: %w", err)
+-	}
+-	if want.snatSubnetRoutes {
+-		if err := r.nfr.AddSNATRule(); err != nil {
+-			return fmt.Errorf("restoring subnet SNAT: %w", err)
+-		}
++func (r *linuxRouter) setSynologyNoDivertRulesLocked(want synologyNetfilterConfig) error {
++	rules := r.synologyRuleConfig(want)
++	r.synologyNoDivertPending = true
++	if err := r.nfr.(synologyIPTablesRunner).SetSynologyNoDivertRules(rules); err != nil {
++		return fmt.Errorf("setting Synology nodivert rules: %w", err)
+ 	}
+-	if want.statefulFiltering {
+-		if err := r.nfr.AddStatefulRule(r.tunname); err != nil {
+-			return fmt.Errorf("restoring stateful filtering: %w", err)
+-		}
+-	}
+-	if err := r.nfr.AddConnmarkSaveRule(); err != nil {
+-		return fmt.Errorf("restoring connmark rules: %w", err)
+-	}
+-	if !r.connmarkEnabled {
+-		r.enableSrcValidMark()
+-	}
+-	r.netfilterMode = netfilterOn
+-	r.snatSubnetRoutes = want.snatSubnetRoutes
+-	r.statefulFiltering = want.statefulFiltering
+-	r.cgnatMode = want.cgnatMode
+-	r.connmarkEnabled = true
++	r.recordSynologyRules(netfilterNoDivert, rules)
+ 	return nil
+ }
+ 
++func (r *linuxRouter) recordSynologyRules(mode preftype.NetfilterMode, rules linuxfw.SynologyRuleConfig) {
++	r.netfilterMode = mode
++	r.synologyNoDivertPending = false
++	r.snatSubnetRoutes = rules.SNAT
++	r.statefulFiltering = rules.Stateful
++	r.cgnatMode = rules.CGNAT
++	r.magicsockPortV4, r.magicsockPortV6 = rules.PortV4, rules.PortV6
++}
++
+ // setNetfilterModeLocked switches the router to the given netfilter
+ // mode. Netfilter state is created or deleted appropriately to
+ // reflect the new mode, and r.snatSubnetRoutes is updated to reflect
+ // the current state of subnet SNATing.
+-func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err error) {
++func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) error {
+ 	if !platformCanNetfilter() {
+ 		mode = netfilterOff
+ 	}
+@@ -956,41 +986,40 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 		}
+ 	}
+ 
+-	if mode == netfilterOn && r.synologyNetfilterWant != nil && (r.netfilterMode == mode || r.netfilterRepairPending) {
+-		// Reapply only tracked addresses here. Set's address diff below will
+-		// install the loopback rules for newly added addresses.
+-		return r.reconcileSynologyNetfilterLocked(context.Background())
+-	}
+-
+ 	currentMode := r.netfilterMode
+-	if r.netfilterRepairPending && mode != netfilterOn {
+-		// A failed attempt to enable netfilter can leave jumps or connmark
+-		// rules installed even when the recorded mode is still off or nodivert.
+-		if err := r.nfr.DelHooks(r.logf); err != nil {
+-			return err
+-		}
+-		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-			return err
++	if mode != netfilterOn && r.usesSynologyIPTables() {
++		nfr := r.nfr.(synologyIPTablesRunner)
++		switch {
++		case currentMode == netfilterOn || r.netfilterRepairPending:
++			if err := nfr.RemoveSynologyRules(mode == netfilterOff, true, r.synologyUnhooked); err != nil {
++				return err
++			}
++			r.netfilterRepairPending = false
++			r.synologyUnhooked = nil
++		case currentMode == netfilterNoDivert || r.synologyNoDivertPending:
++			prior := r.appliedSynologyRuleConfig()
++			if err := nfr.RemoveSynologyRules(true, false, &prior); err != nil {
++				return err
++			}
++		case r.closed.Load() || r.connmarkEnabled:
++			if err := r.nfr.DelConnmarkSaveRule(); err != nil {
++				return fmt.Errorf("removing DSM connmark rules: %w", err)
++			}
++		default:
++			return nil
+ 		}
+ 		r.connmarkEnabled = false
++		r.synologyNoDivertPending = false
++		r.netfilterMode = mode
+ 		if mode == netfilterOff {
+-			// With the jumps gone, run the normal nodivert teardown.
+-			currentMode = netfilterNoDivert
+-		} else {
+-			// Rebuild the unhooked chains because the previous attempt may
+-			// have left partial rules in them.
+-			currentMode = netfilterOff
++			r.snatSubnetRoutes = false
+ 			r.statefulFiltering = false
+ 		}
++		return nil
+ 	}
+ 	if currentMode == mode {
+ 		return nil
+ 	}
+-	defer func() {
+-		if err != nil && mode == netfilterOn {
+-			r.markSynologyNetfilterWriteFailedLocked()
+-		}
+-	}()
+ 
+ 	// Depending on the netfilter mode we switch from and to, we may
+ 	// have created the Tailscale netfilter chains. If so, we have to
+@@ -1009,16 +1038,10 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 			}
+ 		}
+ 		if currentMode == netfilterOn || currentMode == netfilterNoDivert {
+-			synologyIPTables := r.usesSynologyIPTables()
+-			if !synologyIPTables {
+-				if err := r.nfr.DelBase(); err != nil {
+-					return err
+-				}
++			if err := r.nfr.DelBase(); err != nil {
++				return err
+ 			}
+ 			if err := r.nfr.DelChains(); err != nil {
+-				if synologyIPTables {
+-					return err
+-				}
+ 				// A foreign reference can leave an empty chain.
+ 				r.logf("note: %v", err)
+ 			}
+@@ -1053,20 +1076,14 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 			r.snatSubnetRoutes = false
+ 		case netfilterNoDivert:
+ 			reprocess = true
+-			if r.usesSynologyIPTables() {
+-				if err := r.addNetfilterChainsLocked(mode); err != nil {
+-					return err
+-				}
+-			} else {
+-				if err := r.nfr.DelBase(); err != nil {
+-					return err
+-				}
+-				if err := r.nfr.AddHooks(); err != nil {
+-					return err
+-				}
+-				if err := r.nfr.AddBase(r.tunname); err != nil {
+-					return err
+-				}
++			if err := r.nfr.DelBase(); err != nil {
++				return err
++			}
++			if err := r.nfr.AddHooks(); err != nil {
++				return err
++			}
++			if err := r.nfr.AddBase(r.tunname); err != nil {
++				return err
+ 			}
+ 			r.snatSubnetRoutes = false
+ 		}
+@@ -1107,20 +1124,13 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ // ts-forward because older iptables-compat cannot insert jumps to chains that
+ // already contain mark matches.
+ func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) error {
+-	prepare, synology := r.nfr.(interface{ PrepareSynologyNetfilterChains() error })
+-	if mode == netfilterOn && synology && r.usesSynologyIPTables() {
+-		if err := prepare.PrepareSynologyNetfilterChains(); err != nil {
+-			return err
+-		}
+-	} else {
+-		if err := r.nfr.AddChains(); err != nil {
++	if err := r.nfr.AddChains(); err != nil {
++		return err
++	}
++	if mode == netfilterOn {
++		if err := r.nfr.DelBase(); err != nil {
+ 			return err
+ 		}
+-		if mode == netfilterOn {
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
+-		}
+ 	}
+ 	if mode == netfilterOn {
+ 		if err := r.nfr.AddHooks(); err != nil {
+diff --git a/wgengine/router/osrouter/router_linux_test.go b/wgengine/router/osrouter/router_linux_test.go
+index e176ceb8805488f8fd551484a8e3f996637b5472..c860a20a9c027fea31dc5d00935549fab18525f8 100644
+--- a/wgengine/router/osrouter/router_linux_test.go
++++ b/wgengine/router/osrouter/router_linux_test.go
+@@ -128,7 +128,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+@@ -138,7 +138,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ `,
+@@ -168,7 +168,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+@@ -177,7 +177,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ `,
+@@ -204,7 +204,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+@@ -212,7 +212,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -241,7 +241,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+@@ -249,7 +249,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -275,7 +275,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+@@ -283,7 +283,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -334,7 +334,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+@@ -342,7 +342,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -370,7 +370,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v6/filter/FORWARD -j ts-forward
+ v6/filter/INPUT -j ts-input
+@@ -378,7 +378,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ `,
+ 		},
+@@ -421,7 +421,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+@@ -430,7 +430,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ `,
+@@ -458,7 +458,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+@@ -467,7 +467,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ `,
+@@ -497,7 +497,7 @@ func TestRouterStates(t *testing.T) {
+ v4/filter/ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+ v4/filter/ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+ v4/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v4/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v4/nat/POSTROUTING -j ts-postrouting
+ v4/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ v6/filter/FORWARD -j ts-forward
+@@ -507,7 +507,7 @@ func TestRouterStates(t *testing.T) {
+ v6/filter/ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+ v6/filter/ts-forward -o tailscale0 -j ACCEPT
+ v6/mangle/OUTPUT -m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000
+-v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
++v6/mangle/PREROUTING -m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000
+ v6/nat/POSTROUTING -j ts-postrouting
+ v6/nat/ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+ `,
+@@ -620,6 +620,13 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 		NetfilterMode:     netfilterOn,
+ 	}
+ 
++	// Port events can arrive before the first Set.
++	if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
++		t.Fatal(err)
++	}
++	if linuxRouter.magicsockPortV4 != 0 || linuxRouter.synologyPortV4 != 41641 {
++		t.Fatal("early port event must retain intent without recording an installed rule")
++	}
+ 	if err := rtr.Set(cfg); err != nil {
+ 		t.Fatalf("initial router Set: %v", err)
+ 	}
+@@ -632,6 +639,78 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 	}
+ 	nfr := fake.nfr.(*fakeIPTablesRunner)
+ 
++	input := nfr.ipt4["filter/ts-input"]
++	cgnat := slices.Index(input, "! -i tailscale0 -s 100.64.0.0/10 -j DROP")
++	udp := slices.Index(input, buildMagicsockPortRule(41641))
++	if cgnat < 0 || udp < 0 || cgnat > udp {
++		t.Fatal("early port event changed the expected CGNAT-before-UDP order")
++	}
++
++	// Keep the hooks while removing one managed rule, as a partial DSM
++	// reload can do. The first worker cycle must restore exactly that row.
++	for _, tc := range []struct {
++		name        string
++		ipt         map[string][]string
++		chain, rule string
++	}{
++		{"mark", nfr.ipt4, "filter/ts-forward", "-i tailscale0 -j MARK --set-mark 0x40000/0xff0000"},
++		{"stateful", nfr.ipt4, "filter/ts-forward", "-o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP"},
++		{"snat", nfr.ipt4, "nat/ts-postrouting", "-m mark --mark 0x40000/0xff0000 -j MASQUERADE"},
++		{"port", nfr.ipt4, "filter/ts-input", buildMagicsockPortRule(41641)},
++		{"loopback", nfr.ipt4, "filter/ts-input", "-i lo -s 100.101.102.104 -j ACCEPT"},
++		{"cgnat", nfr.ipt4, "filter/ts-input", "! -i tailscale0 -s 100.64.0.0/10 -j DROP"},
++		{"ipv4-save", nfr.ipt4, "mangle/OUTPUT", fakeConnmarkSave},
++		{"ipv4-restore", nfr.ipt4, "mangle/PREROUTING", fakeConnmarkRestore},
++		{"ipv6-save", nfr.ipt6, "mangle/OUTPUT", fakeConnmarkSave},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			want := fmt.Sprint(nfr.ipt4, nfr.ipt6)
++			row := slices.Index(tc.ipt[tc.chain], tc.rule)
++			if row < 0 {
++				t.Fatalf("fixture missing %s/%s", tc.chain, tc.rule)
++			}
++			original := slices.Clone(tc.ipt[tc.chain])
++			t.Cleanup(func() { tc.ipt[tc.chain] = original })
++			tc.ipt[tc.chain] = slices.Delete(tc.ipt[tc.chain], row, row+1)
++			rebuildsBefore := nfr.addChainsCalls
++			if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
++				t.Fatal(err)
++			}
++			if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != want {
++				t.Fatalf("repair did not restore the complete expected state")
++			}
++			mangleCalls := nfr.addConnmarkSaveCalls
++			if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
++				t.Fatal(err)
++			}
++			if nfr.addChainsCalls != rebuildsBefore || nfr.addConnmarkSaveCalls != mangleCalls {
++				t.Fatal("targeted repair or its healthy follow-up rebuilt the firewall")
++			}
++		})
++	}
++
++	t.Run("port_change_retry", func(t *testing.T) {
++		failed := errors.New("mock UDP rule write failed")
++		nfr.failInitialRule, nfr.initialRuleErr = "port", failed
++		if err := linuxRouter.updateMagicsockPort(41643, "udp4"); !errors.Is(err, failed) {
++			t.Fatalf("port update error = %v, want %v", err, failed)
++		}
++		if linuxRouter.magicsockPortV4 != 41641 || linuxRouter.synologyPortV4 != 41643 {
++			t.Fatal("failed write lost desired port or promoted the recorded installed port")
++		}
++		nfr.initialRuleErr = nil
++		if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
++			t.Fatal(err)
++		}
++		if slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41641)) ||
++			!slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41643)) {
++			t.Fatal("retry did not install the desired port")
++		}
++		if err := linuxRouter.updateMagicsockPort(41641, "udp4"); err != nil {
++			t.Fatal(err)
++		}
++	})
++
+ 	// Simulate DSM replacing the filter and NAT tables after tailscaled
+ 	// completed its initial router configuration.
+ 	if err := nfr.DelHooks(t.Logf); err != nil {
+@@ -690,7 +769,7 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+ 		t.Fatalf("retrying partial reconstruction: %v", err)
+ 	}
+-	if nfr.addChainsCalls != addChainsBefore+1 || linuxRouter.netfilterRepairPending {
++	if nfr.addChainsCalls != addChainsBefore || linuxRouter.netfilterRepairPending {
+ 		t.Fatal("partial reconstruction was not retried and cleared")
+ 	}
+ 
+@@ -698,7 +777,7 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 	if err := linuxRouter.ReconcileSynologyNetfilter(t.Context()); err != nil {
+ 		t.Fatalf("checking healthy netfilter: %v", err)
+ 	}
+-	if nfr.addChainsCalls != addChainsBefore+1 {
++	if nfr.addChainsCalls != addChainsBefore {
+ 		t.Fatal("healthy netfilter was rebuilt")
+ 	}
+ 
+@@ -801,6 +880,72 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 	}
+ }
+ 
++func TestSynologyPortUpdateAfterBlockedTeardown(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		mode       preftype.NetfilterMode
++		newBackend string
++	}{
++		{name: "off", mode: netfilterOff},
++		{name: "nodivert", mode: netfilterNoDivert},
++		{name: "backend", mode: netfilterOn, newBackend: "nftables"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
++			bus := eventbustest.NewBus(t)
++			fake := NewFakeOS(t)
++			rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
++			if err != nil {
++				t.Fatal(err)
++			}
++			r := rtr.(*linuxRouter)
++			nfr := fake.nfr.(*fakeIPTablesRunner)
++			r.nfr = nfr
++			if err := r.Up(); err != nil {
++				t.Fatal(err)
++			}
++			cfg := &Config{NetfilterMode: netfilterOn}
++			if err := r.Set(cfg); err != nil {
++				t.Fatal(err)
++			}
++			if err := r.updateMagicsockPort(41641, "udp4"); err != nil {
++				t.Fatal(err)
++			}
++			before := fmt.Sprint(nfr.ipt4, nfr.ipt6)
++			probeErr := errors.New("mock DSM table unreadable")
++			nfr.hookProbeErr = probeErr
++			cfg.NetfilterMode, cfg.NetfilterKind = tc.mode, tc.newBackend
++			if err := r.Set(cfg); !errors.Is(err, probeErr) {
++				t.Fatalf("transition error = %v, want %v", err, probeErr)
++			}
++			if err := r.updateMagicsockPort(41642, "udp4"); err != nil {
++				t.Fatal(err)
++			}
++			if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != before {
++				t.Fatal("port update mutated the firewall after blocked teardown")
++			}
++			if r.synologyPortV4 != 41642 || r.magicsockPortV4 != 41641 {
++				t.Fatal("port update lost intent or falsely recorded installation")
++			}
++
++			nfr.hookProbeErr = nil
++			cfg.NetfilterKind = ""
++			if tc.newBackend == "" {
++				if err := r.Set(cfg); err != nil {
++					t.Fatal(err)
++				}
++			}
++			cfg.NetfilterMode = netfilterOn
++			if err := r.Set(cfg); err != nil {
++				t.Fatal(err)
++			}
++			if r.magicsockPortV4 != 41642 || !slices.Contains(nfr.ipt4["filter/ts-input"], buildMagicsockPortRule(41642)) {
++				t.Fatal("verified re-enable did not use the newest desired port")
++			}
++		})
++	}
++}
++
+ type synologyTeardownReadFailure struct {
+ 	*fakeIPTablesRunner
+ }
+@@ -893,6 +1038,33 @@ func TestSynologyNetfilterReadFailureKeepsRoutingCleanup(t *testing.T) {
+ 	}
+ }
+ 
++func TestSynologyCloseOffAllowsVerifiedConnmarkRemoval(t *testing.T) {
++	tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
++	bus := eventbustest.NewBus(t)
++	fake := NewFakeOS(t)
++	rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := rtr.(*linuxRouter)
++	nfr := fake.nfr.(*fakeIPTablesRunner)
++	r.nfr = nfr
++	if err := r.Up(); err != nil {
++		t.Fatal(err)
++	}
++	// Model an outstanding placement error while already off.
++	// Managed observation fails, but exact physical deletion can proceed.
++	nfr.connmarkPlacementErr = errors.New("mock unresolved DSM connmark placement")
++	foreign := "-p tcp -j ACCEPT"
++	nfr.ipt4["mangle/PREROUTING"] = []string{foreign, fakeConnmarkRestore}
++	if err := r.Close(); err != nil {
++		t.Fatalf("close while off: %v", err)
++	}
++	if got := nfr.ipt4["mangle/PREROUTING"]; !slices.Equal(got, []string{foreign}) {
++		t.Fatalf("close removed the wrong mangle rules: %q", got)
++	}
++}
++
+ func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
+ 	for _, tt := range []struct {
+ 		name     string
+@@ -1006,14 +1178,14 @@ func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
+ 				}
+ 				nfr.hookProbeErr = nil
+ 			}
+-			if r.netfilterMode != netfilterOn || r.netfilterRepairPending || nfr.addChainsCalls != starts+1 {
++			if !tt.postErr && (r.netfilterMode != netfilterOn || r.netfilterRepairPending || nfr.addChainsCalls != starts) {
+ 				t.Fatal("initial failed setup was not fully repaired")
+ 			}
+ 			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
+ 				t.Fatal(err)
+ 			}
+-			if nfr.addChainsCalls != starts+1 {
+-				t.Fatal("healthy follow-up probe repeated completed writes")
++			if nfr.addChainsCalls != starts || r.netfilterMode != netfilterOn || r.netfilterRepairPending {
++				t.Fatal("verified follow-up repeated writes or did not update router state")
+ 			}
+ 
+ 			for _, rule := range []iptRule{
+@@ -1087,6 +1259,7 @@ type fakeIPTablesRunner struct {
+ 	failInitialRule       string
+ 	initialRuleErr        error
+ 	connmarkErr           error
++	connmarkPlacementErr  error
+ 	addConnmarkSaveCalls  int
+ 	addExternalCGNATCalls int
+ }
+@@ -1467,13 +1640,16 @@ func (n *fakeIPTablesRunner) DelMagicsockPortRule(port uint16, network string) e
+ 	return nil
+ }
+ 
++const fakeConnmarkSave = "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++const fakeConnmarkRestore = "-m conntrack --ctstate ESTABLISHED,RELATED -m connmark ! --mark 0x0/0xff0000 -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++
+ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ 	n.addConnmarkSaveCalls++
+ 	if n.connmarkErr != nil {
+ 		return n.connmarkErr
+ 	}
+ 	// PREROUTING rule: restore mark from conntrack
+-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	prerouteRule := fakeConnmarkRestore
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		if slices.Contains(ipt["mangle/PREROUTING"], prerouteRule) {
+ 			continue
+@@ -1484,7 +1660,7 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ 	}
+ 
+ 	// OUTPUT rule: save mark to conntrack for NEW connections
+-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	outputRule := fakeConnmarkSave
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		if slices.Contains(ipt["mangle/OUTPUT"], outputRule) {
+ 			continue
+@@ -1497,12 +1673,12 @@ func (n *fakeIPTablesRunner) AddConnmarkSaveRule() error {
+ }
+ 
+ func (n *fakeIPTablesRunner) DelConnmarkSaveRule() error {
+-	prerouteRule := "-m conntrack --ctstate ESTABLISHED,RELATED -j CONNMARK --restore-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	prerouteRule := fakeConnmarkRestore
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		deleteRule(n, ipt, "mangle/PREROUTING", prerouteRule) // ignore errors
+ 	}
+ 
+-	outputRule := "-m conntrack --ctstate NEW -m mark ! --mark 0x0/0xff0000 -j CONNMARK --save-mark --nfmask 0xff0000 --ctmask 0xff0000"
++	outputRule := fakeConnmarkSave
+ 	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
+ 		deleteRule(n, ipt, "mangle/OUTPUT", outputRule) // ignore errors
+ 	}
+@@ -1559,6 +1735,118 @@ func (n *fakeIPTablesRunner) HasIPV6() bool       { return !n.noV6 }
+ func (n *fakeIPTablesRunner) HasIPV6NAT() bool    { return true }
+ func (n *fakeIPTablesRunner) HasIPV6Filter() bool { return true }
+ 
++func (n *fakeIPTablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, _ *linuxfw.SynologyRuleConfig) error {
++	if _, err := n.HasTailscaleHooks(); err != nil {
++		return err
++	}
++	if ownHooks {
++		if err := n.DelHooks(n.t.Logf); err != nil {
++			return err
++		}
++	}
++	if removeChains {
++		if err := n.DelChains(); err != nil {
++			return err
++		}
++	}
++	return n.DelConnmarkSaveRule()
++}
++
++func (n *fakeIPTablesRunner) CheckSynologyConnmark() (bool, error) {
++	if n.connmarkPlacementErr != nil {
++		return false, n.connmarkPlacementErr
++	}
++	for _, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
++		if !slices.Contains(ipt["mangle/OUTPUT"], fakeConnmarkSave) ||
++			!slices.Contains(ipt["mangle/PREROUTING"], fakeConnmarkRestore) {
++			return false, nil
++		}
++	}
++	return true, nil
++}
++
++// ReconcileSynologyRules models the backend contract for router tests. The
++// production parser, ownership checks and mutation fences are tested in linuxfw.
++func (n *fakeIPTablesRunner) ReconcileSynologyRules(cfg linuxfw.SynologyRuleConfig, _ *linuxfw.SynologyRuleConfig) error {
++	return n.reconcileSynologyRules(cfg, true)
++}
++
++func (n *fakeIPTablesRunner) SetSynologyNoDivertRules(cfg linuxfw.SynologyRuleConfig) error {
++	return n.reconcileSynologyRules(cfg, false)
++}
++
++func (n *fakeIPTablesRunner) reconcileSynologyRules(cfg linuxfw.SynologyRuleConfig, attach bool) error {
++	complete, err := n.HasTailscaleHooks()
++	if err != nil {
++		return err
++	}
++	if attach && !complete {
++		if n.addChainsErr != nil {
++			return n.addChainsErr
++		}
++		n.addChainsCalls++
++		if err := n.AddHooks(); err != nil {
++			return err
++		}
++	}
++	for family, ipt := range []map[string][]string{n.ipt4, n.ipt6} {
++		forward := []string{
++			fmt.Sprintf("-i %s -j MARK --set-mark %s/%s", cfg.Tunnel, tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask),
++			fmt.Sprintf("-m mark --mark %s/%s -j ACCEPT", tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask),
++		}
++		if family == 0 {
++			forward = append(forward, fmt.Sprintf("-o %s -s %s -j DROP", cfg.Tunnel, tsaddr.CGNATRange()))
++		}
++		if cfg.Stateful {
++			forward = append(forward, fmt.Sprintf("-o %s -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP", cfg.Tunnel))
++		}
++		forward = append(forward, fmt.Sprintf("-o %s -j ACCEPT", cfg.Tunnel))
++		var input, snat []string
++		for _, addr := range cfg.LocalAddrs {
++			if addr.Is6() == (family == 1) {
++				input = append(input, fmt.Sprintf("-i lo -s %s -j ACCEPT", addr))
++			}
++		}
++		input = append(input, fmt.Sprintf("-i %s -j ACCEPT", cfg.Tunnel))
++		port := cfg.PortV6
++		if family == 0 {
++			port = cfg.PortV4
++			rules, err := buildExternalCGNATRules(cfg.CGNAT, cfg.Tunnel)
++			if err != nil {
++				return err
++			}
++			for _, rule := range rules {
++				input = append(input, rule.rule)
++			}
++		}
++		if port != 0 {
++			input = append(input, buildMagicsockPortRule(port))
++		}
++		if cfg.SNAT {
++			snat = []string{fmt.Sprintf("-m mark --mark %s/%s -j MASQUERADE", tsconst.LinuxSubnetRouteMark, tsconst.LinuxFwmarkMask)}
++		}
++		if n.initialRuleErr != nil && n.failInitialRule != "connmark" &&
++			(n.failInitialRule != "loopback" || len(cfg.LocalAddrs) != 0) {
++			if n.failInitialRule == "port" {
++				ipt["filter/ts-input"] = slices.DeleteFunc(ipt["filter/ts-input"], func(row string) bool {
++					return strings.HasPrefix(row, "-p udp --dport ")
++				})
++			}
++			return n.initialRuleErr
++		}
++		ipt["filter/ts-input"] = input
++		ipt["filter/ts-forward"] = forward
++		ipt["nat/ts-postrouting"] = snat
++	}
++	if complete, _ := n.CheckSynologyConnmark(); attach && !complete {
++		if err := n.AddConnmarkSaveRule(); err != nil {
++			return err
++		}
++	}
++	_, err = n.HasTailscaleHooks()
++	return err
++}
++
+ func (n *fakeIPTablesRunner) HasTailscaleHooks() (bool, error) {
+ 	n.hookProbeCalls++
+ 	if n.hookProbeErr != nil && (n.hookProbeErrOnCall == 0 || n.hookProbeCalls == n.hookProbeErrOnCall) {

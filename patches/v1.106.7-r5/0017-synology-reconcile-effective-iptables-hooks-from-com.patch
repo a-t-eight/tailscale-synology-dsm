@@ -1,0 +1,1565 @@
+From e6eb1a5d43427eb9085a52977a5f3a69e9b8db02 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 15:51:10 +1100
+Subject: [PATCH 17/25] synology: reconcile effective iptables hooks from
+ complete tables
+
+Read each enabled filter and NAT table with the selected provider and a bounded lock. Require unambiguous paths through built-ins or DSM delegates before managed setup, verify actual changes and preserve foreign references on teardown.
+
+Keep independent route cleanup after a firewall read error. Cover the working and empty-chain DSM layouts, terminal rules, provider failures, optional IPv6 NAT, and mutation read-back in offline fixtures.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ util/linuxfw/iptables.go                      | 143 +++++-
+ util/linuxfw/iptables_runner.go               |  26 +-
+ util/linuxfw/iptables_synology.go             | 399 +++++++++++++++
+ util/linuxfw/iptables_synology_test.go        | 482 ++++++++++++++++++
+ wgengine/router/osrouter/router_linux.go      | 165 +++---
+ wgengine/router/osrouter/router_linux_test.go |  92 ++++
+ 6 files changed, 1227 insertions(+), 80 deletions(-)
+ create mode 100644 util/linuxfw/iptables_synology.go
+ create mode 100644 util/linuxfw/iptables_synology_test.go
+
+diff --git a/util/linuxfw/iptables.go b/util/linuxfw/iptables.go
+index 217efcb8994205b76b878cb326381ef00e414ed9..b50b23134582d003739dea1410d85da5880e534e 100644
+--- a/util/linuxfw/iptables.go
++++ b/util/linuxfw/iptables.go
+@@ -14,6 +14,8 @@
+ 	"strings"
+ 	"unicode"
+ 
++	"golang.org/x/sys/unix"
++
+ 	"github.com/coreos/go-iptables/iptables"
+ 	"tailscale.com/types/logger"
+ 	"tailscale.com/version/distro"
+@@ -96,7 +98,8 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 	supportsV6, supportsV6NAT, supportsV6Filter := false, false, false
+ 	v6err := CheckIPv6(logf)
+ 	ip6terr := checkIP6TablesExists()
+-	var ipt6 *iptables.IPTables
++	var ipt6 *iptablesProvider
++	var probeErr error
+ 	switch {
+ 	case v6err != nil:
+ 		logf("disabling tunneled IPv6 due to system IPv6 config: %v", v6err)
+@@ -111,8 +114,13 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 			logf("disabling tunneled IPv6 due to ip6tables init failure: %v", err)
+ 		} else {
+ 			supportsV6 = true
+-			supportsV6Filter = checkSupportsV6Filter(ipt6, logf)
+-			supportsV6NAT = checkSupportsV6NAT(ipt6, logf)
++			if systemDistro == distro.Synology {
++				probeErr = synologyIPTablesProbeError(ipt6)
++			}
++			if probeErr == nil {
++				supportsV6Filter = checkSupportsV6Filter(ipt6.IPTables, logf)
++				supportsV6NAT = checkSupportsV6NAT(ipt6.IPTables, logf)
++			}
+ 			logf("netfilter running in iptables mode v6 = %v, v6filter = %v, v6nat = %v", supportsV6, supportsV6Filter, supportsV6NAT)
+ 		}
+ 	}
+@@ -124,25 +132,88 @@ func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
+ 		v6FilterAvailable: supportsV6Filter,
+ 	}
+ 	if systemDistro == distro.Synology {
+-		runner.reconcileProbeErr = synologyIPTablesProbeError(ipt4)
+-		if runner.reconcileProbeErr == nil && supportsV6Filter {
+-			runner.reconcileProbeErr = synologyIPTablesProbeError(ipt6)
++		runner.synology = true
++		filterActive, natActive, err := synologyActiveIPv6Tables()
++		runner.v6FilterAvailable = supportsV6Filter || filterActive && v6err == nil
++		runner.v6NATAvailable = supportsV6NAT || natActive && v6err == nil
++		if (runner.v6FilterAvailable || runner.v6NATAvailable) && ipt6 == nil {
++			probeErr = fmt.Errorf("active DSM IPv6 table has no ip6tables provider")
+ 		}
++		runner.reconcileProbeErr = errors.Join(synologyIPTablesProbeError(ipt4), probeErr, err)
+ 	}
+ 	return runner, nil
+ }
+ 
+-func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptables.IPTables, error) {
+-	if systemDistro == distro.Synology {
+-		return iptables.New(iptables.IPFamily(proto), iptables.Timeout(5))
++const synologyIPTablesWaitSeconds = 5
++
++type iptablesProvider struct {
++	*iptables.IPTables
++	path string
++}
++
++func newIPTablesForDistro(proto iptables.Protocol, systemDistro distro.Distro) (*iptablesProvider, error) {
++	if systemDistro != distro.Synology {
++		ipt, err := iptables.NewWithProtocol(proto)
++		if err != nil {
++			return nil, err
++		}
++		return &iptablesProvider{IPTables: ipt}, nil
++	}
++	name := "iptables"
++	if proto == iptables.ProtocolIPv6 {
++		name = "ip6tables"
++	}
++	path, err := exec.LookPath(name)
++	if err != nil {
++		return nil, err
++	}
++	ipt, err := iptables.New(iptables.IPFamily(proto), iptables.Path(path), iptables.Timeout(synologyIPTablesWaitSeconds))
++	if err != nil {
++		return nil, err
++	}
++	return &iptablesProvider{IPTables: ipt, path: path}, nil
++}
++
++// listTable uses the same executable and bounded lock policy as its
++// go-iptables writer. List(table, "") passes an empty chain argument,
++// and ListChains discards the rules that we need to inspect.
++func (p *iptablesProvider) listTable(table string) (string, error) {
++	if err := synologyIPTablesProbeError(p); err != nil {
++		return "", err
++	}
++	args := []string{"-t", table, "-S"}
++	major, minor, _ := p.GetIptablesVersion()
++	if major > 1 || major == 1 && minor >= 6 {
++		args = append(args, "--wait", fmt.Sprint(synologyIPTablesWaitSeconds))
++	} else {
++		// go-iptables takes this lock without blocking for providers
++		// that lack --wait. A contended lock cannot establish absence.
++		lock, err := os.OpenFile("/var/run/xtables.lock", os.O_CREATE|os.O_RDONLY, 0600)
++		if err != nil {
++			return "", err
++		}
++		defer lock.Close()
++		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
++			return "", fmt.Errorf("acquiring xtables lock: %w", err)
++		}
++	}
++	var stderr bytes.Buffer
++	cmd := exec.Command(p.path, args...)
++	cmd.Stderr = &stderr
++	out, err := cmd.Output()
++	if err != nil {
++		return "", fmt.Errorf("%s %v: %w: %s", p.path, args, err, strings.TrimSpace(stderr.String()))
++	}
++	if stderr.Len() > 0 {
++		return "", fmt.Errorf("%s %v: %s", p.path, args, strings.TrimSpace(stderr.String()))
+ 	}
+-	return iptables.NewWithProtocol(proto)
++	return string(out), nil
+ }
+ 
+ // go-iptables uses a nonblocking lock before iptables 1.4.20 and a timed
+ // wait from 1.6.0 onwards. The versions in between always get an unbounded
+ // --wait, even if Timeout is set, so they cannot run periodic repairs.
+-func synologyIPTablesProbeError(ipt *iptables.IPTables) error {
++func synologyIPTablesProbeError(ipt *iptablesProvider) error {
+ 	major, minor, patch := ipt.GetIptablesVersion()
+ 	if major == 1 && (minor == 4 && patch >= 20 || minor == 5) {
+ 		family := "IPv4"
+@@ -217,6 +288,15 @@ func init() {
+ // Any errors that occur are logged to the provided logf.
+ func ipTablesCleanUp(logf logger.Logf) {
+ 	switch distro.Get() {
++	case distro.Synology:
++		filter, nat, err := synologyActiveIPv6Tables()
++		if err == nil {
++			err = clearSynologyRules(filter, nat, logf)
++		}
++		if err != nil {
++			logf("linuxfw: clear DSM iptables: %v", err)
++		}
++		return
+ 	case distro.Gokrazy, distro.JetKVM:
+ 		// These use nftables and don't have the "iptables" command.
+ 		// Avoid log spam on cleanup. (#12277)
+@@ -233,8 +313,45 @@ func ipTablesCleanUp(logf logger.Logf) {
+ 	}
+ }
+ 
+-// clearRules clears all the iptables rules created by Tailscale
+-// for the given protocol. If error occurs, it's logged but not returned.
++// synologyActiveIPv6Tables reports the DSM kernel's loaded IPv6 xtables
++// tables. Standalone cleanup checks these without autoloading a module or
++// probing IPv6 routing support.
++func synologyActiveIPv6Tables() (filter, nat bool, err error) {
++	out, err := os.ReadFile("/proc/net/ip6_tables_names")
++	if errors.Is(err, os.ErrNotExist) {
++		return false, false, nil
++	}
++	if err != nil {
++		return false, false, err
++	}
++	for _, table := range strings.Fields(string(out)) {
++		filter = filter || table == "filter"
++		nat = nat || table == "nat"
++	}
++	return filter, nat, nil
++}
++
++func clearSynologyRules(filter, nat bool, logf logger.Logf) error {
++	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
++	if err != nil {
++		return err
++	}
++	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: filter, v6NATAvailable: nat}
++	if filter || nat {
++		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
++		if err != nil {
++			return err
++		}
++		r.ipt6 = ipt6
++	}
++	if err := r.DelHooks(logf); err != nil {
++		return err
++	}
++	return r.DelChains()
++}
++
++// clearRules clears all the iptables rules created by Tailscale for the given
++// protocol on other distributions.
+ func clearRules(proto iptables.Protocol, logf logger.Logf) error {
+ 	ipt, err := iptables.NewWithProtocol(proto)
+ 	if err != nil {
+diff --git a/util/linuxfw/iptables_runner.go b/util/linuxfw/iptables_runner.go
+index 27fe3b59604bc7002f754098c08e783cea962267..3cc5b385398ae7f905cb55d1215f1a52271aa096 100644
+--- a/util/linuxfw/iptables_runner.go
++++ b/util/linuxfw/iptables_runner.go
+@@ -44,7 +44,8 @@ type iptablesRunner struct {
+ 	v6NATAvailable    bool
+ 	v6FilterAvailable bool
+ 
+-	reconcileProbeErr error // DSM iptables versions that cannot bound their xtables lock wait
++	synology          bool
++	reconcileProbeErr error // DSM provider or capability probe failed
+ }
+ 
+ func checkIP6TablesExists() error {
+@@ -130,8 +131,8 @@ func (i *iptablesRunner) getTables() []iptablesInterface {
+ // If the system does not support IPv6 NAT, only the IPv4 iptablesInterface
+ // is returned.
+ func (i *iptablesRunner) getNATTables() []iptablesInterface {
+-	if i.HasIPV6NAT() {
+-		return i.getTables()
++	if i.HasIPV6NAT() && (i.synology || i.HasIPV6Filter()) {
++		return []iptablesInterface{i.ipt4, i.ipt6}
+ 	}
+ 	return []iptablesInterface{i.ipt4}
+ }
+@@ -174,8 +175,8 @@ func hasTailscaleHook(ipt iptablesInterface, table, chain string) (bool, error)
+ // iptables runner currently exist. An earlier missing jump does not prevent
+ // reporting a later probe error.
+ func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
+-	if i.reconcileProbeErr != nil {
+-		return false, i.reconcileProbeErr
++	if i.synology {
++		return i.hasSynologyHooks()
+ 	}
+ 	complete := true
+ 	err := i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+@@ -190,6 +191,9 @@ func (i *iptablesRunner) HasTailscaleHooks() (bool, error) {
+ // the relevant main netfilter chains. The tailscale chains must
+ // already exist. If they do not, an error is returned.
+ func (i *iptablesRunner) AddHooks() error {
++	if i.synology {
++		return i.changeSynologyHooks(true)
++	}
+ 	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+ 		exists, err := hasTailscaleHook(ipt, table, chain)
+ 		if err != nil || exists {
+@@ -206,6 +210,9 @@ func (i *iptablesRunner) AddHooks() error {
+ // AddChains creates custom Tailscale chains in netfilter via iptables
+ // if the ts-chain doesn't already exist.
+ func (i *iptablesRunner) AddChains() error {
++	if i.synology {
++		return i.changeSynologyChains(synologyPrepareChains, false)
++	}
+ 	// create creates a chain in the given table if it doesn't already exist.
+ 	// If the chain already exists, it is a no-op.
+ 	create := func(ipt iptablesInterface, table, chain string) error {
+@@ -407,6 +414,9 @@ func (i *iptablesRunner) addBase6(tunname string) error {
+ 
+ // DelChains removes the custom Tailscale chains from netfilter via iptables.
+ func (i *iptablesRunner) DelChains() error {
++	if i.synology {
++		return i.changeSynologyChains(synologyDeleteChains, false)
++	}
+ 	for _, ipt := range i.getTables() {
+ 		if err := delChain(ipt, "filter", "ts-input"); err != nil {
+ 			return err
+@@ -428,6 +438,9 @@ func (i *iptablesRunner) DelChains() error {
+ // DelBase empties but does not remove custom Tailscale chains from
+ // netfilter via iptables.
+ func (i *iptablesRunner) DelBase() error {
++	if i.synology {
++		return i.changeSynologyChains(synologyFlushChains, false)
++	}
+ 	del := func(ipt iptablesInterface, table, chain string) error {
+ 		if err := ipt.ClearChain(table, chain); err != nil {
+ 			if isNotExistError(err) {
+@@ -460,6 +473,9 @@ func (i *iptablesRunner) DelBase() error {
+ // DelHooks deletes the calls to tailscale's netfilter chains
+ // in the relevant main netfilter chains.
+ func (i *iptablesRunner) DelHooks(logf logger.Logf) error {
++	if i.synology {
++		return i.changeSynologyHooks(false)
++	}
+ 	return i.forEachTailscaleHook(func(ipt iptablesInterface, table, chain string) error {
+ 		return delTSHook(ipt, table, chain, logf)
+ 	})
+diff --git a/util/linuxfw/iptables_synology.go b/util/linuxfw/iptables_synology.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..94d21623f77c2d56a0ca673be0ccade0c85f2495
+--- /dev/null
++++ b/util/linuxfw/iptables_synology.go
+@@ -0,0 +1,399 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux
++
++package linuxfw
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++
++	"github.com/kballard/go-shellquote"
++)
++
++// synologyTableReader reads the whole table because DSM may reject a named
++// builtin listing or show a logical alias for the physical attachment.
++type synologyTableReader interface {
++	iptablesInterface
++	listTable(table string) (string, error)
++}
++
++type synologyHook struct {
++	parent   string // physical parent of an existing exact jump
++	insertIn string // parent argument used to install a missing jump
++	append   bool   // preserve the current builtin rule order
++	child    string
++	declared bool
++	hasRules bool
++	foreign  bool // a reference to the child that this runner does not own
++}
++
++type synologyHookTable struct {
++	ipt    synologyTableReader
++	family string
++	name   string
++	hooks  []synologyHook
++}
++
++func (t *synologyHookTable) read() error {
++	out, err := t.ipt.listTable(t.name)
++	if err != nil {
++		return fmt.Errorf("listing DSM %s %s table: %w", t.family, t.name, err)
++	}
++	t.hooks, err = parseSynologyTable(t.name, out)
++	if err != nil {
++		return fmt.Errorf("checking DSM %s %s table: %w", t.family, t.name, err)
++	}
++	return nil
++}
++
++// parseSynologyTable validates the table shape before making any inference
++// about an absent hook. A hook must be an exact jump to its declared child
++// from the builtin or via the builtin's single exact DSM delegation.
++func parseSynologyTable(table, output string) ([]synologyHook, error) {
++	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
++	parents := builtins[:2]
++	if table == "nat" {
++		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
++		parents = builtins[3:]
++	}
++
++	if !strings.HasSuffix(output, "\n") {
++		return nil, fmt.Errorf("missing complete table listing")
++	}
++	chains := make(map[string]string)
++	rules := make(map[string][][]string)
++	for lineNo, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
++		fields, err := shellquote.Split(line)
++		if err != nil || len(fields) < 2 || fields[1] == "" {
++			return nil, fmt.Errorf("invalid table listing line %d", lineNo+1)
++		}
++		op, chain := fields[0], fields[1]
++		switch op {
++		case "-P", "-N":
++			if _, exists := chains[chain]; exists {
++				return nil, fmt.Errorf("duplicate declaration of %s", chain)
++			}
++			if op == "-P" && (len(fields) != 3 || !slices.Contains(builtins, chain) || fields[2] != "ACCEPT" && fields[2] != "DROP") ||
++				op == "-N" && (len(fields) != 2 || slices.Contains(builtins, chain)) {
++				return nil, fmt.Errorf("invalid declaration of %s", chain)
++			}
++			chains[chain] = op
++		case "-A":
++			if chains[chain] == "" {
++				return nil, fmt.Errorf("rule in undeclared chain %s", chain)
++			}
++			args := fields[2:]
++			if len(args) > 0 {
++				switch args[len(args)-1] {
++				case "-j", "-g", "--jump", "--goto", "!":
++					return nil, fmt.Errorf("incomplete rule in %s", chain)
++				}
++			}
++			rules[chain] = append(rules[chain], args)
++		default:
++			return nil, fmt.Errorf("unexpected table listing line %d", lineNo+1)
++		}
++	}
++	for _, chain := range builtins {
++		if chains[chain] != "-P" {
++			return nil, fmt.Errorf("missing builtin policy for %s", chain)
++		}
++	}
++
++	var hooks []synologyHook
++	for _, builtin := range parents {
++		child, alias := tsChain(builtin), "DEFAULT_"+builtin
++		hook := synologyHook{
++			insertIn: builtin,
++			child:    child,
++			declared: chains[child] == "-N",
++			hasRules: len(rules[child]) != 0,
++		}
++		delegations, delegationReachable, builtinTerminates := scanSynologyJumps(rules[builtin], alias)
++		if delegations > 1 || delegations == 1 && (chains[alias] != "-N" || !delegationReachable) {
++			return nil, fmt.Errorf("ambiguous DSM delegation from %s to %s", builtin, alias)
++		}
++		direct, directReachable, _ := scanSynologyJumps(rules[builtin], child)
++		viaAlias, aliasReachable, _ := scanSynologyJumps(rules[alias], child)
++		delegates := delegations == 1 && countSynologyReferences(rules, alias) == 1
++		switch {
++		case direct+viaAlias > 1:
++			return nil, fmt.Errorf("duplicate DSM hooks for %s", child)
++		case direct == 1 && !directReachable:
++			return nil, fmt.Errorf("unreachable DSM hook %s to %s", builtin, child)
++		case viaAlias == 1 && (!delegates || !aliasReachable):
++			return nil, fmt.Errorf("orphaned DSM hook %s to %s", alias, child)
++		case direct+viaAlias != 0 && !hook.declared:
++			return nil, fmt.Errorf("missing declaration of hooked chain %s", child)
++		case direct == 1:
++			hook.parent = builtin
++		case viaAlias == 1:
++			hook.parent = alias
++		}
++		if delegates {
++			// Install inside DSM's delegated chain so builtin policy and
++			// the position of its delegation remain intact.
++			hook.insertIn = alias
++		} else {
++			hook.append = true
++			if hook.parent == "" && (chains[alias] == "-N" || builtinTerminates) {
++				// We cannot safely append after a terminal or let DSM
++				// redirect to a detached alias.
++				hook.insertIn = ""
++			}
++		}
++		refs := countSynologyReferences(rules, child)
++		if refs != 0 && !hook.declared {
++			return nil, fmt.Errorf("missing declaration of referenced chain %s", child)
++		}
++		hook.foreign = refs > direct+viaAlias
++		hooks = append(hooks, hook)
++	}
++	return hooks, nil
++}
++
++func countSynologyReferences(rules map[string][][]string, target string) int {
++	n := 0
++	for _, chainRules := range rules {
++		for _, args := range chainRules {
++			for j := 0; j+1 < len(args); j++ {
++				arg := args[j]
++				if (arg == "-j" || arg == "--jump" || arg == "-g" || arg == "--goto") && args[j+1] == target {
++					n++
++					break
++				}
++			}
++		}
++	}
++	return n
++}
++
++// scanSynologyJumps recognizes explicit unconditional terminals in this
++// chain. It does not infer what a caller's packet matches or whether a
++// separate policy chain returns control.
++func scanSynologyJumps(rules [][]string, target string) (count int, reachable, terminates bool) {
++	for _, args := range rules {
++		if len(args) < 2 {
++			continue
++		}
++		switch args[0] {
++		case "-g", "--goto":
++			terminates = true
++		case "-j":
++			if len(args) == 2 && args[1] == target {
++				count++
++				reachable = reachable || !terminates
++			}
++			switch args[1] {
++			// iptables -S renders matches before -j, so trailing
++			// options here describe the target rather than a match.
++			case "ACCEPT", "DROP", "REJECT", "RETURN", "QUEUE", "NFQUEUE",
++				"DNAT", "SNAT", "MASQUERADE", "REDIRECT", "NETMAP":
++				terminates = true
++			}
++		}
++	}
++	return count, reachable, terminates
++}
++
++// readSynologyHooks reads and validates all enabled tables before the caller
++// can mutate any of them. Read each table once, even when it has two hooks.
++func (i *iptablesRunner) readSynologyHooks() ([]synologyHookTable, error) {
++	if i.reconcileProbeErr != nil {
++		return nil, i.reconcileProbeErr
++	}
++	var tables []synologyHookTable
++	add := func(ipt iptablesInterface, table string) error {
++		provider, ok := ipt.(synologyTableReader)
++		if !ok {
++			return fmt.Errorf("no DSM reader for %s table", table)
++		}
++		family := "IPv4"
++		if ipt != i.ipt4 {
++			family = "IPv6"
++		}
++		t := synologyHookTable{ipt: provider, family: family, name: table}
++		if err := t.read(); err != nil {
++			return err
++		}
++		tables = append(tables, t)
++		return nil
++	}
++	for _, ipt := range i.getTables() {
++		if err := add(ipt, "filter"); err != nil {
++			return nil, err
++		}
++	}
++	for _, ipt := range i.getNATTables() {
++		if err := add(ipt, "nat"); err != nil {
++			return nil, err
++		}
++	}
++	return tables, nil
++}
++
++func (t synologyHookTable) checkManagedHook(hook synologyHook, requireChild bool) error {
++	switch {
++	case hook.foreign:
++		return fmt.Errorf("extra reference to DSM %s %s/%s", t.family, t.name, hook.child)
++	case requireChild && !hook.declared:
++		return fmt.Errorf("missing child declaration for DSM %s %s/%s", t.family, t.name, hook.child)
++	case hook.insertIn == "":
++		return fmt.Errorf("no reachable parent for DSM %s %s/%s", t.family, t.name, hook.child)
++	}
++	return nil
++}
++
++func (i *iptablesRunner) hasSynologyHooks() (bool, error) {
++	tables, err := i.readSynologyHooks()
++	if err != nil {
++		return false, err
++	}
++	complete := true
++	for _, t := range tables {
++		for _, hook := range t.hooks {
++			if err := t.checkManagedHook(hook, false); err != nil {
++				return false, err
++			}
++			complete = complete && hook.parent != ""
++		}
++	}
++	return complete, nil
++}
++
++func (i *iptablesRunner) changeSynologyHooks(add bool) error {
++	tables, err := i.readSynologyHooks()
++	if err != nil {
++		return err
++	}
++	if add {
++		for _, t := range tables {
++			for _, hook := range t.hooks {
++				if err := t.checkManagedHook(hook, true); err != nil {
++					return err
++				}
++			}
++		}
++	}
++	for _, t := range tables {
++		for n := range t.hooks {
++			hook := t.hooks[n]
++			if add {
++				if err := t.checkManagedHook(hook, true); err != nil {
++					return err
++				}
++			}
++			if add && hook.parent == "" {
++				if hook.append {
++					// DSM can create a DEFAULT_* delegation during a
++					// logical write. A direct append preserves policy too.
++					err = t.ipt.Append(t.name, hook.insertIn, "-j", hook.child)
++				} else {
++					err = t.ipt.Insert(t.name, hook.insertIn, 1, "-j", hook.child)
++				}
++			} else if !add && hook.parent != "" {
++				err = t.ipt.Delete(t.name, hook.parent, "-j", hook.child)
++			} else {
++				continue
++			}
++			if err != nil {
++				return fmt.Errorf("updating DSM %s %s hook for %s: %w", t.family, t.name, hook.child, err)
++			}
++			if err := t.read(); err != nil {
++				return err
++			}
++			if (t.hooks[n].parent != "") != add {
++				return fmt.Errorf("DSM %s %s hook for %s did not change", t.family, t.name, hook.child)
++			}
++		}
++		for _, hook := range t.hooks {
++			if add {
++				if err := t.checkManagedHook(hook, true); err != nil {
++					return err
++				}
++			}
++			if (hook.parent != "") != add {
++				return fmt.Errorf("DSM %s %s hook for %s changed during update", t.family, t.name, hook.child)
++			}
++		}
++	}
++	return nil
++}
++
++type synologyChainOperation int
++
++const (
++	synologyPrepareChains synologyChainOperation = iota
++	synologyFlushChains
++	synologyDeleteChains
++)
++
++// PrepareSynologyNetfilterChains checks that the parent paths can be used
++// before the router flushes or creates children for hooked mode.
++func (i *iptablesRunner) PrepareSynologyNetfilterChains() error {
++	return i.changeSynologyChains(synologyPrepareChains, true)
++}
++
++// changeSynologyChains keeps chain creation and cleanup guarded by the same
++// complete table reads as hook changes. Cleanup leaves referenced chains
++// intact so it cannot change the behavior of an unrelated jump.
++func (i *iptablesRunner) changeSynologyChains(op synologyChainOperation, requireHookParent bool) error {
++	tables, err := i.readSynologyHooks()
++	if err != nil {
++		return err
++	}
++	check := func(t synologyHookTable, hook synologyHook) error {
++		switch {
++		case requireHookParent:
++			return t.checkManagedHook(hook, false)
++		case op == synologyDeleteChains && hook.parent != "":
++			return fmt.Errorf("DSM %s %s/%s is still hooked", t.family, t.name, hook.child)
++		}
++		return nil
++	}
++	for _, t := range tables {
++		for _, hook := range t.hooks {
++			if err := check(t, hook); err != nil {
++				return err
++			}
++		}
++	}
++	for _, t := range tables {
++		for n := range t.hooks {
++			hook := t.hooks[n]
++			if err := check(t, hook); err != nil {
++				return err
++			}
++			if hook.foreign && op != synologyPrepareChains {
++				continue
++			}
++			switch {
++			case !hook.declared && op == synologyPrepareChains:
++				err = t.ipt.NewChain(t.name, hook.child)
++			case !hook.declared:
++				continue
++			case hook.hasRules:
++				err = t.ipt.ClearChain(t.name, hook.child)
++			case op != synologyDeleteChains:
++				continue
++			}
++			if err == nil && op == synologyDeleteChains {
++				err = t.ipt.DeleteChain(t.name, hook.child)
++			}
++			if err != nil {
++				return fmt.Errorf("updating DSM %s %s/%s: %w", t.family, t.name, hook.child, err)
++			}
++			if err := t.read(); err != nil {
++				return err
++			}
++			actual := t.hooks[n]
++			if actual.declared != (op != synologyDeleteChains) || actual.hasRules {
++				return fmt.Errorf("DSM %s %s/%s did not reach the expected chain state", t.family, t.name, hook.child)
++			}
++		}
++	}
++	return nil
++}
+diff --git a/util/linuxfw/iptables_synology_test.go b/util/linuxfw/iptables_synology_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..32a44e2267e911033b24e2180a44e011ec20da44
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_test.go
+@@ -0,0 +1,482 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"errors"
++	"fmt"
++	"maps"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/coreos/go-iptables/iptables"
++	"tailscale.com/version/distro"
++)
++
++const synologyFilterPolicies = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n"
++
++func TestSynologyTableTopology(t *testing.T) {
++	const declarations = "-N DEFAULT_INPUT\n-N ts-input\n-N ts-forward\n-N FOREIGN\n"
++	for _, tt := range []struct {
++		name  string
++		rules string
++		want  string
++		err   bool
++	}{
++		{name: "direct", rules: "-A INPUT -j ts-input\n", want: "INPUT"},
++		{name: "delegated", rules: "-A INPUT -j FOREIGN\n-A INPUT -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j ts-input\n", want: "DEFAULT_INPUT"},
++		{name: "conditional", rules: "-A INPUT -i eth0 -j DEFAULT_INPUT\n-A INPUT -i lo -j ts-input\n"},
++		{name: "foreign", rules: "-A FOREIGN -j ts-input\n"},
++		{name: "comment", rules: "-A INPUT -m comment --comment \"rule text -j ts-input\" -j FOREIGN\n"},
++		{name: "similar_target", rules: "-N ts-input-other\n-A INPUT -j ts-input-other\n"},
++		{name: "detached_hook", rules: "-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "conditional_delegation", rules: "-A INPUT -i eth0 -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "delegation_after_terminal", rules: "-A INPUT -j DROP\n-A INPUT -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "hook_after_goto", rules: "-A INPUT -g FOREIGN\n-A INPUT -j ts-input\n", err: true},
++		{name: "hook_after_terminal_with_options", rules: "-A INPUT -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j REJECT --reject-with icmp-port-unreachable\n-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "extra_alias_reference", rules: "-A INPUT -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j ts-input\n-A FOREIGN -g DEFAULT_INPUT\n", err: true},
++		{name: "hook_after_terminal", rules: "-A INPUT -j DEFAULT_INPUT\n-A DEFAULT_INPUT -j RETURN\n-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "both_parents", rules: "-A INPUT -j DEFAULT_INPUT\n-A INPUT -j ts-input\n-A DEFAULT_INPUT -j ts-input\n", err: true},
++		{name: "duplicate", rules: "-A INPUT -j ts-input\n-A INPUT -j ts-input\n", err: true},
++		{name: "duplicate_delegation", rules: "-A INPUT -j DEFAULT_INPUT\n-A INPUT -j DEFAULT_INPUT\n", err: true},
++		{name: "undeclared_rule_source", rules: "-A UNKNOWN -j ts-input\n", err: true},
++		{name: "truncated", rules: "-A INPUT -j ts-input", err: true},
++		{name: "missing_target", rules: "-A INPUT -j\n", err: true},
++		{name: "bad_quote", rules: "-A INPUT -m comment --comment \"unclosed\n", err: true},
++		{name: "duplicate_declaration", rules: "-N ts-input\n", err: true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			hooks, err := parseSynologyTable("filter", synologyFilterPolicies+declarations+tt.rules)
++			if (err != nil) != tt.err {
++				t.Fatalf("parseSynologyTable error = %v, want error %v", err, tt.err)
++			}
++			if err == nil && hooks[0].parent != tt.want {
++				t.Fatalf("physical parent = %q, want %q", hooks[0].parent, tt.want)
++			}
++		})
++	}
++	for _, output := range []string{
++		"",
++		"-P INPUT ACCEPT\n-N ts-input\n",
++		"-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n-P PREROUTING ACCEPT\n",
++		synologyFilterPolicies + "-A INPUT -j ts-input\n",
++	} {
++		if _, err := parseSynologyTable("filter", output); err == nil {
++			t.Errorf("accepted incomplete filter listing %q", output)
++		}
++	}
++}
++
++type fakeSynologyIPTables struct {
++	*fakeIPTables
++	readErr     map[string]error
++	reads       map[string]int
++	createAlias bool
++	noProgress  bool
++}
++
++func newFakeSynologyIPTables() *fakeSynologyIPTables {
++	p := &fakeSynologyIPTables{
++		fakeIPTables: newFakeIPTables(),
++		readErr:      make(map[string]error),
++		reads:        make(map[string]int),
++	}
++	p.n["nat/INPUT"] = nil
++	return p
++}
++
++func (p *fakeSynologyIPTables) listTable(table string) (string, error) {
++	p.reads[table]++
++	if err := p.readErr[table]; err != nil {
++		return "", err
++	}
++	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
++	policies := synologyFilterPolicies
++	if table == "nat" {
++		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
++		policies = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n"
++	}
++	var listing strings.Builder
++	listing.WriteString(policies)
++	chains := slices.Sorted(maps.Keys(p.n))
++	for _, key := range chains {
++		name, ok := strings.CutPrefix(key, table+"/")
++		if ok && !slices.Contains(builtins, name) {
++			fmt.Fprintf(&listing, "-N %s\n", name)
++		}
++	}
++	for _, key := range chains {
++		name, ok := strings.CutPrefix(key, table+"/")
++		if ok {
++			for _, rule := range p.n[key] {
++				fmt.Fprintf(&listing, "-A %s %s\n", name, rule)
++			}
++		}
++	}
++	return listing.String(), nil
++}
++
++func (p *fakeSynologyIPTables) List(table, chain string) ([]string, error) {
++	if chain == "INPUT" || chain == "FORWARD" || chain == "POSTROUTING" || chain == "" {
++		return nil, errors.New("DSM named built-in listing failed")
++	}
++	return p.fakeIPTables.List(table, chain)
++}
++
++func (p *fakeSynologyIPTables) Exists(table, chain string, args ...string) (bool, error) {
++	return false, errors.New("hook checks cannot distinguish exit status 1 from an unreadable table")
++}
++
++func (p *fakeSynologyIPTables) Append(table, chain string, args ...string) error {
++	if p.noProgress {
++		return nil
++	}
++	if p.createAlias && slices.Equal(args, []string{"-j", tsChain(chain)}) {
++		alias := "DEFAULT_" + chain
++		if err := p.NewChain(table, alias); err != nil {
++			return err
++		}
++		if err := p.fakeIPTables.Append(table, chain, "-j", alias); err != nil {
++			return err
++		}
++		chain = alias
++	}
++	return p.fakeIPTables.Append(table, chain, args...)
++}
++
++func (p *fakeSynologyIPTables) Insert(table, chain string, pos int, args ...string) error {
++	if p.noProgress {
++		return nil
++	}
++	return p.fakeIPTables.Insert(table, chain, pos, args...)
++}
++
++func (p *fakeSynologyIPTables) Delete(table, chain string, args ...string) error {
++	if p.noProgress {
++		return nil
++	}
++	return p.fakeIPTables.Delete(table, chain, args...)
++}
++
++func synologyFixture(working bool) (*iptablesRunner, *fakeSynologyIPTables, *fakeSynologyIPTables) {
++	v4, v6 := newFakeSynologyIPTables(), newFakeSynologyIPTables()
++	for _, ipt := range []*fakeSynologyIPTables{v4, v6} {
++		ipt.n["filter/INPUT_FIREWALL"] = []string{"-p tcp -j DROP"}
++		ipt.n["filter/FORWARD_FIREWALL"] = []string{"-i guest -j DROP"}
++		ipt.n["filter/INPUT"] = []string{"-j INPUT_FIREWALL"}
++		ipt.n["filter/FORWARD"] = []string{"-j FORWARD_FIREWALL"}
++		ipt.n["filter/ts-input"] = nil
++		ipt.n["filter/ts-forward"] = nil
++		if working {
++			ipt.n["filter/INPUT"] = append(ipt.n["filter/INPUT"], "-j DEFAULT_INPUT")
++			ipt.n["filter/DEFAULT_INPUT"] = []string{"-j ts-input"}
++		}
++		if ipt == v4 || working {
++			ipt.n["filter/FORWARD"] = append(ipt.n["filter/FORWARD"], "-j DEFAULT_FORWARD")
++			ipt.n["filter/DEFAULT_FORWARD"] = nil
++			if working {
++				ipt.n["filter/DEFAULT_FORWARD"] = []string{"-j ts-forward"}
++			}
++		}
++	}
++	v4.n["nat/POSTROUTING"] = []string{"-j DEFAULT_POSTROUTING"}
++	v4.n["nat/DEFAULT_POSTROUTING"] = nil
++	v4.n["nat/ts-postrouting"] = nil
++	if working {
++		v4.n["nat/DEFAULT_POSTROUTING"] = []string{"-j ts-postrouting"}
++	}
++	return &iptablesRunner{
++		ipt4: v4, ipt6: v6, synology: true, v6Available: true, v6FilterAvailable: true,
++	}, v4, v6
++}
++
++func expectSynologyHooks(t *testing.T, r *iptablesRunner, want bool) {
++	t.Helper()
++	if got, err := r.HasTailscaleHooks(); err != nil || got != want {
++		t.Fatalf("HasTailscaleHooks = (%t, %v), want (%t, nil)", got, err, want)
++	}
++}
++
++func TestSynologyHistoricalHookLifecycle(t *testing.T) {
++	t.Run("July_working_snapshot", func(t *testing.T) {
++		r, v4, v6 := synologyFixture(true)
++		expectSynologyHooks(t, r, true)
++		if v4.reads["filter"] != 1 || v4.reads["nat"] != 1 || v6.reads["filter"] != 1 || v6.reads["nat"] != 0 {
++			t.Fatalf("unexpected table reads: IPv4 %v, IPv6 %v", v4.reads, v6.reads)
++		}
++		if err := r.AddHooks(); err != nil {
++			t.Fatal(err)
++		}
++		// An already healthy table is only read once during AddHooks.
++		if v4.reads["filter"] != 2 || v4.reads["nat"] != 2 || v6.reads["filter"] != 2 {
++			t.Fatalf("healthy hooks triggered a write: IPv4 %v, IPv6 %v", v4.reads, v6.reads)
++		}
++	})
++	t.Run("phase_5G_setup_and_repair", func(t *testing.T) {
++		r, v4, v6 := synologyFixture(false)
++		v6.createAlias = true
++		expectSynologyHooks(t, r, false)
++		setup := func() {
++			t.Helper()
++			if err := r.PrepareSynologyNetfilterChains(); err != nil {
++				t.Fatal(err)
++			}
++			if err := r.AddHooks(); err != nil {
++				t.Fatal(err)
++			}
++			if err := r.AddBase("tailscale0"); err != nil {
++				t.Fatal(err)
++			}
++			if err := r.AddSNATRule(); err != nil {
++				t.Fatal(err)
++			}
++			expectSynologyHooks(t, r, true)
++			if got := v4.n["filter/INPUT"]; !slices.Equal(got, []string{"-j INPUT_FIREWALL", "-j ts-input"}) {
++				t.Errorf("direct IPv4 INPUT order = %v", got)
++			}
++			if got := v4.n["filter/FORWARD"]; !slices.Equal(got, []string{"-j FORWARD_FIREWALL", "-j DEFAULT_FORWARD"}) {
++				t.Errorf("delegated IPv4 FORWARD order = %v", got)
++			}
++			if got := v6.n["filter/INPUT"]; !slices.Equal(got, []string{"-j INPUT_FIREWALL", "-j DEFAULT_INPUT"}) {
++				t.Errorf("redirected IPv6 INPUT order = %v", got)
++			}
++			for _, p := range []*fakeSynologyIPTables{v4, v6} {
++				if got := p.n["filter/ts-input"]; !slices.Equal(got, []string{"-i tailscale0 -j ACCEPT"}) {
++					t.Errorf("ts-input base rules = %v", got)
++				}
++			}
++			if got := v4.n["nat/ts-postrouting"]; len(got) != 1 || !strings.HasSuffix(got[0], " -j MASQUERADE") {
++				t.Errorf("ts-postrouting rules = %v", got)
++			}
++		}
++		setup()
++		delete(v6.n, "filter/ts-forward")
++		v6.n["filter/DEFAULT_FORWARD"] = nil
++		expectSynologyHooks(t, r, false)
++		setup()
++
++		v4.n["filter/FOREIGN"] = []string{"-i lo -j ts-input", "-g ts-input"}
++		if err := r.DelHooks(t.Logf); err != nil {
++			t.Fatal(err)
++		}
++		if complete, err := r.HasTailscaleHooks(); err == nil || complete {
++			t.Fatal("foreign reference established a managed hook")
++		}
++		if err := r.DelBase(); err != nil {
++			t.Fatal(err)
++		}
++		if err := r.DelChains(); err != nil {
++			t.Fatal(err)
++		}
++		if got := v4.n["filter/FOREIGN"]; !slices.Equal(got, []string{"-i lo -j ts-input", "-g ts-input"}) {
++			t.Errorf("foreign references changed: %v", got)
++		}
++		if got := v4.n["filter/ts-input"]; !slices.Equal(got, []string{"-i tailscale0 -j ACCEPT"}) {
++			t.Errorf("referenced child changed: %v", got)
++		}
++		if _, exists := v4.n["nat/ts-postrouting"]; exists {
++			t.Error("cleanup did not remove the unreferenced NAT chain")
++		}
++	})
++}
++
++func TestSynologyHookAndChainMutationGuards(t *testing.T) {
++	readErr := errors.New("xtables lock busy")
++	for _, tt := range []struct {
++		name    string
++		breakIt func(*fakeSynologyIPTables)
++	}{
++		{"read_failed_in_last_table", func(v4 *fakeSynologyIPTables) { v4.readErr["nat"] = readErr }},
++		{"duplicate_in_last_table", func(v4 *fakeSynologyIPTables) {
++			v4.n["nat/DEFAULT_POSTROUTING"] = []string{"-j ts-postrouting", "-j ts-postrouting"}
++		}},
++		{"orphan_in_last_table", func(v4 *fakeSynologyIPTables) {
++			v4.n["nat/POSTROUTING"] = nil
++			v4.n["nat/DEFAULT_POSTROUTING"] = []string{"-j ts-postrouting"}
++		}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			r, v4, v6 := synologyFixture(true)
++			tt.breakIt(v4)
++			v6.n["filter/ts-input"] = []string{"-i tailscale0 -j ACCEPT"}
++			before, err := v6.listTable("filter")
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, f := range []func() error{
++				r.PrepareSynologyNetfilterChains, r.AddChains, r.AddHooks, r.DelBase, r.DelChains,
++				func() error { return r.DelHooks(t.Logf) },
++			} {
++				if err := f(); err == nil {
++					t.Fatal("operation treated an unreadable or ambiguous table as writable")
++				}
++				if after, _ := v6.listTable("filter"); after != before {
++					t.Fatal("operation changed IPv6 filter before validating IPv4 NAT")
++				}
++			}
++		})
++	}
++	t.Run("foreign_references_block_managed_setup", func(t *testing.T) {
++		r, v4, _ := synologyFixture(true)
++		v4.n["filter/ts-input"] = []string{"-i tailscale0 -j ACCEPT"}
++		v4.n["nat/DEFAULT_POSTROUTING"] = append(v4.n["nat/DEFAULT_POSTROUTING"], "-o eth0 -j ts-postrouting")
++		if complete, err := r.HasTailscaleHooks(); complete || err == nil {
++			t.Fatalf("HasTailscaleHooks = (%t, %v), want reference conflict", complete, err)
++		}
++		if err := r.PrepareSynologyNetfilterChains(); err == nil {
++			t.Fatal("managed setup accepted an extra reference")
++		}
++		if got := v4.n["filter/ts-input"]; len(got) != 1 {
++			t.Error("managed setup flushed children before detecting the conflict")
++		}
++		if err := r.AddHooks(); err == nil {
++			t.Fatal("AddHooks accepted an extra reference")
++		}
++		if err := r.AddChains(); err != nil {
++			t.Fatalf("no-divert setup must allow operator-managed references: %v", err)
++		}
++		if got := v4.n["nat/DEFAULT_POSTROUTING"]; len(got) != 2 {
++			t.Errorf("no-divert setup changed caller rules: %v", got)
++		}
++	})
++	t.Run("blocked_insertion_leaves_chains_intact", func(t *testing.T) {
++		r, v4, _ := synologyFixture(false)
++		v4.n["nat/POSTROUTING"] = []string{"-j DROP"}
++		v4.n["filter/ts-input"] = []string{"-i tailscale0 -j ACCEPT"}
++		if err := r.PrepareSynologyNetfilterChains(); err == nil {
++			t.Fatal("setup accepted a parent with no reachable insertion point")
++		}
++		if got := v4.n["filter/ts-input"]; len(got) != 1 {
++			t.Error("setup flushed a child before validating NAT")
++		}
++	})
++	t.Run("insert_no_progress", func(t *testing.T) {
++		r, v4, _ := synologyFixture(false)
++		v4.noProgress = true
++		if err := r.AddHooks(); err == nil {
++			t.Fatal("AddHooks succeeded without installing a hook")
++		}
++	})
++	t.Run("delete_no_progress", func(t *testing.T) {
++		r, v4, _ := synologyFixture(true)
++		v4.noProgress = true
++		if err := r.DelHooks(t.Logf); err == nil {
++			t.Fatal("DelHooks succeeded with a retained hook")
++		}
++	})
++}
++
++func TestSynologyTableReaderUsesSelectedProvider(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "iptables")
++	script := "#!/bin/sh\n" +
++		"case \"$*\" in\n" +
++		"  --version) echo 'iptables v1.8.10 (legacy)' ;;\n" +
++		"  '-t filter -S --wait 5') printf '%s' \"$DSM_TABLE\" ;;\n" +
++		"  *) exit 1 ;;\n" +
++		"esac\n"
++	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", dir)
++	p, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", t.TempDir())
++	t.Setenv("DSM_TABLE", synologyFilterPolicies)
++	if got, err := p.listTable("filter"); got != synologyFilterPolicies || err != nil {
++		t.Fatalf("listTable = (%q, %v), want complete listing via %s", got, err, path)
++	}
++	if _, err := p.List("filter", "INPUT"); err == nil {
++		t.Fatal("named built-in listing succeeded in the DSM fixture")
++	}
++}
++
++func TestSynologyStandaloneCleanup(t *testing.T) {
++	dir := t.TempDir()
++	t.Setenv("PATH", dir)
++	script := `#!/bin/sh
++if [ "$1" = --version ]; then
++    echo 'iptables v1.8.10 (legacy)'
++    exit 0
++fi
++[ "$1" = -t ] || exit 1
++file="$DSM_MOCK_TABLES/${0##*/}.$2"
++case "$3" in
++    -S)
++        [ "$*" = "-t $2 -S --wait 5" ] || exit 1
++        /bin/cat "$file"
++        ;;
++    -D)
++        [ "$*" = "-t $2 -D $4 -j $6 --wait 5" ] || exit 1
++        /bin/sed -i "/^-A $4 -j $6$/d" "$file"
++        ;;
++    -X)
++        [ "$*" = "-t $2 -X $4 --wait 5" ] || exit 1
++        /bin/sed -i "/^-N $4$/d" "$file"
++        ;;
++    *) exit 1 ;;
++esac
++`
++	t.Setenv("DSM_MOCK_TABLES", dir)
++	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0755); err != nil {
++		t.Fatal(err)
++	}
++	_, v4, _ := synologyFixture(true)
++	filter, _ := v4.listTable("filter")
++	nat, _ := v4.listTable("nat")
++	for name, data := range map[string]string{"iptables.filter": filter, "iptables.nat": nat} {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// Disabled IPv6 needs no provider. An active IPv6 table requires one.
++	if err := clearSynologyRules(false, false, t.Logf); err != nil {
++		t.Fatalf("IPv4-only cleanup: %v", err)
++	}
++	for name, data := range map[string]string{"iptables.filter": filter, "iptables.nat": nat} {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := clearSynologyRules(false, true, t.Logf); err == nil {
++		t.Fatal("cleanup accepted an enabled IPv6 table with no provider")
++	}
++	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0755); err != nil {
++		t.Fatal(err)
++	}
++	// The enabled IPv6 NAT table is missing. Standalone cleanup must not
++	// remove IPv4 rules based on an incomplete set of enabled table reads.
++	if err := clearSynologyRules(false, true, t.Logf); err == nil {
++		t.Fatal("standalone cleanup succeeded despite the unreadable IPv6 NAT table")
++	}
++	v4Filter := filepath.Join(dir, "iptables.filter")
++	if got, err := os.ReadFile(v4Filter); string(got) != filter || err != nil {
++		t.Fatalf("IPv4 filter changed during a failed read: %q, %v", got, err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "ip6tables.nat"), []byte(nat), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := clearSynologyRules(false, true, t.Logf); err != nil {
++		t.Fatal(err)
++	}
++	for _, file := range []string{v4Filter, filepath.Join(dir, "iptables.nat"), filepath.Join(dir, "ip6tables.nat")} {
++		got, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(string(got), "ts-") {
++			t.Errorf("%s still has Tailscale hooks or children", file)
++		}
++		if !strings.Contains(string(got), "DEFAULT_") {
++			t.Errorf("%s lost its DSM delegation", file)
++		}
++	}
++}
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index 1a75d60be9a9dca38408c1892d976d0b634c396e..eb43d1b44f97e175ee6d6992d4b8a29db34da4d7 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -407,22 +407,37 @@ func (r *linuxRouter) Close() error {
+ 	}
+ 	r.eventClient.Close()
+ 
+-	// Clean up connmark rules
+-	if err := r.nfr.DelConnmarkSaveRule(); err != nil {
+-		r.logf("warning: failed to delete connmark rules: %v", err)
++	// Validate and remove DSM hooks before changing other firewall rules.
++	synologyIPTables := r.usesSynologyIPTables()
++	var firewallErr error
++	if synologyIPTables {
++		firewallErr = r.setNetfilterModeLocked(netfilterOff)
+ 	}
+-
+-	if err := r.downInterface(); err != nil {
+-		return err
+-	}
+-	if err := r.delIPRules(); err != nil {
+-		return err
+-	}
+-	if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+-		return err
++	if firewallErr == nil {
++		if err := r.nfr.DelConnmarkSaveRule(); err != nil {
++			r.logf("warning: failed to delete connmark rules: %v", err)
++		}
+ 	}
+-	if err := r.delRoutes(); err != nil {
+-		return err
++
++	if synologyIPTables {
++		// The route and interface cleanup can still proceed if a DSM
++		// firewall read blocked hook teardown.
++		if err := errors.Join(firewallErr, r.downInterface(), r.delIPRules(), r.delRoutes()); err != nil {
++			return err
++		}
++	} else {
++		if err := r.downInterface(); err != nil {
++			return err
++		}
++		if err := r.delIPRules(); err != nil {
++			return err
++		}
++		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
++			return err
++		}
++		if err := r.delRoutes(); err != nil {
++			return err
++		}
+ 	}
+ 
+ 	r.addrs = nil
+@@ -478,19 +493,20 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	if cfg.RemoveCGNATDropRule {
+ 		cgnatMode = linuxfw.CGNATModeReturn
+ 	}
+-	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && getDistroFunc() == distro.Synology {
+-		if _, ok := r.nfr.(tailscaleHooksChecker); ok {
+-			r.synologyNetfilterWant = &synologyNetfilterConfig{
+-				snatSubnetRoutes:  cfg.SNATSubnetRoutes,
+-				statefulFiltering: cfg.StatefulFiltering,
+-				cgnatMode:         cgnatMode,
+-			}
++	synologyIPTables := r.usesSynologyIPTables()
++	if cfg.NetfilterMode == netfilterOn && cfg.NetfilterKind == r.netfilterKind && synologyIPTables {
++		r.synologyNetfilterWant = &synologyNetfilterConfig{
++			snatSubnetRoutes:  cfg.SNATSubnetRoutes,
++			statefulFiltering: cfg.StatefulFiltering,
++			cgnatMode:         cgnatMode,
+ 		}
+ 	}
+ 
+-	if err := r.setNetfilterModeLocked(cfg.NetfilterMode); err != nil {
+-		errs = append(errs, err)
++	netfilterErr := r.setNetfilterModeLocked(cfg.NetfilterMode)
++	if netfilterErr != nil {
++		errs = append(errs, netfilterErr)
+ 	}
++	skipFirewallWrites := synologyIPTables && netfilterErr != nil
+ 
+ 	newLocalRoutes, err := cidrDiff("localRoute", r.localRoutes, cfg.LocalRoutes, r.addThrowRoute, r.delThrowRoute, r.logf)
+ 	if err != nil {
+@@ -516,6 +532,10 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		if err := r.addAddress(addr); err != nil {
+ 			return err
+ 		}
++		if skipFirewallWrites {
++			r.markSynologyNetfilterWriteFailedLocked()
++			return nil
++		}
+ 		if err := r.addLoopbackRule(addr.Addr()); err != nil {
+ 			if r.synologyNetfilterWant == nil {
+ 				return err
+@@ -527,8 +547,16 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		return nil
+ 	}
+ 
++	delLocalAddr := r.delAddress
++	if skipFirewallWrites {
++		delLocalAddr = func(addr netip.Prefix) error {
++			r.markSynologyNetfilterWriteFailedLocked()
++			return r.delAddrRaw(addr)
++		}
++	}
++
+ 	prevAddrs := r.addrs
+-	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, addLocalAddr, r.delAddress, r.logf)
++	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, addLocalAddr, delLocalAddr, r.logf)
+ 	if err != nil {
+ 		errs = append(errs, err)
+ 	}
+@@ -572,7 +600,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 				if serviceAddrs.Contains(p.Addr()) {
+ 					continue // assigned by the operator for a Service; not ours to remove
+ 				}
+-				if err := r.delAddress(p); err != nil {
++				if err := delLocalAddr(p); err != nil {
+ 					r.logf("router: removing stale address %v from %s failed: %v", p, r.tunname, err)
+ 					errs = append(errs, err)
+ 					continue
+@@ -585,6 +613,10 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		}
+ 	}
+ 
++	if skipFirewallWrites {
++		return errors.Join(errs...)
++	}
++
+ 	// Ensure that the SNAT rule is added or removed as needed.
+ 	switch {
+ 	case cfg.SNATSubnetRoutes == r.snatSubnetRoutes:
+@@ -810,6 +842,11 @@ type tailscaleHooksChecker interface {
+ 	HasTailscaleHooks() (bool, error)
+ }
+ 
++func (r *linuxRouter) usesSynologyIPTables() bool {
++	_, ok := r.nfr.(tailscaleHooksChecker)
++	return ok && getDistroFunc() == distro.Synology
++}
++
+ // ReconcileSynologyNetfilter applies the desired netfilter configuration
+ // after a failed write or an external DSM firewall reload.
+ func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
+@@ -922,13 +959,7 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 	if mode == netfilterOn && r.synologyNetfilterWant != nil && (r.netfilterMode == mode || r.netfilterRepairPending) {
+ 		// Reapply only tracked addresses here. Set's address diff below will
+ 		// install the loopback rules for newly added addresses.
+-		if err := r.reconcileSynologyNetfilterLocked(context.Background()); err != nil {
+-			if r.netfilterMode != netfilterOn {
+-				return err
+-			}
+-			r.logf("Synology netfilter reconciliation failed: %v", err)
+-		}
+-		return nil
++		return r.reconcileSynologyNetfilterLocked(context.Background())
+ 	}
+ 
+ 	currentMode := r.netfilterMode
+@@ -972,29 +1003,24 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 
+ 	switch mode {
+ 	case netfilterOff:
+-		switch currentMode {
+-		case netfilterNoDivert:
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
+-			if err := r.nfr.DelChains(); err != nil {
+-				r.logf("note: %v", err)
+-				// harmless, continue.
+-				// This can happen if someone left a ref to
+-				// this table somewhere else.
+-			}
+-		case netfilterOn:
++		if currentMode == netfilterOn {
+ 			if err := r.nfr.DelHooks(r.logf); err != nil {
+ 				return err
+ 			}
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
++		}
++		if currentMode == netfilterOn || currentMode == netfilterNoDivert {
++			synologyIPTables := r.usesSynologyIPTables()
++			if !synologyIPTables {
++				if err := r.nfr.DelBase(); err != nil {
++					return err
++				}
+ 			}
+ 			if err := r.nfr.DelChains(); err != nil {
++				if synologyIPTables {
++					return err
++				}
++				// A foreign reference can leave an empty chain.
+ 				r.logf("note: %v", err)
+-				// harmless, continue.
+-				// This can happen if someone left a ref to
+-				// this table somewhere else.
+ 			}
+ 		}
+ 		r.snatSubnetRoutes = false
+@@ -1027,14 +1053,20 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ 			r.snatSubnetRoutes = false
+ 		case netfilterNoDivert:
+ 			reprocess = true
+-			if err := r.nfr.DelBase(); err != nil {
+-				return err
+-			}
+-			if err := r.nfr.AddHooks(); err != nil {
+-				return err
+-			}
+-			if err := r.nfr.AddBase(r.tunname); err != nil {
+-				return err
++			if r.usesSynologyIPTables() {
++				if err := r.addNetfilterChainsLocked(mode); err != nil {
++					return err
++				}
++			} else {
++				if err := r.nfr.DelBase(); err != nil {
++					return err
++				}
++				if err := r.nfr.AddHooks(); err != nil {
++					return err
++				}
++				if err := r.nfr.AddBase(r.tunname); err != nil {
++					return err
++				}
+ 			}
+ 			r.snatSubnetRoutes = false
+ 		}
+@@ -1075,13 +1107,22 @@ func (r *linuxRouter) setNetfilterModeLocked(mode preftype.NetfilterMode) (err e
+ // ts-forward because older iptables-compat cannot insert jumps to chains that
+ // already contain mark matches.
+ func (r *linuxRouter) addNetfilterChainsLocked(mode preftype.NetfilterMode) error {
+-	if err := r.nfr.AddChains(); err != nil {
+-		return err
+-	}
+-	if mode == netfilterOn {
+-		if err := r.nfr.DelBase(); err != nil {
++	prepare, synology := r.nfr.(interface{ PrepareSynologyNetfilterChains() error })
++	if mode == netfilterOn && synology && r.usesSynologyIPTables() {
++		if err := prepare.PrepareSynologyNetfilterChains(); err != nil {
+ 			return err
+ 		}
++	} else {
++		if err := r.nfr.AddChains(); err != nil {
++			return err
++		}
++		if mode == netfilterOn {
++			if err := r.nfr.DelBase(); err != nil {
++				return err
++			}
++		}
++	}
++	if mode == netfilterOn {
+ 		if err := r.nfr.AddHooks(); err != nil {
+ 			return err
+ 		}
+diff --git a/wgengine/router/osrouter/router_linux_test.go b/wgengine/router/osrouter/router_linux_test.go
+index 3fc9bdc7bac9b31254034cdda2822d8b15bb8435..e176ceb8805488f8fd551484a8e3f996637b5472 100644
+--- a/wgengine/router/osrouter/router_linux_test.go
++++ b/wgengine/router/osrouter/router_linux_test.go
+@@ -801,6 +801,98 @@ func TestSynologyNetfilterSelfHealing(t *testing.T) {
+ 	}
+ }
+ 
++type synologyTeardownReadFailure struct {
++	*fakeIPTablesRunner
++}
++
++func (n synologyTeardownReadFailure) DelHooks(logf logger.Logf) error {
++	if n.hookProbeErr != nil {
++		return n.hookProbeErr
++	}
++	return n.fakeIPTablesRunner.DelHooks(logf)
++}
++
++type synologyTeardownFakeOS struct {
++	*fakeOS
++	ruleDeletes []string
++}
++
++func (o *synologyTeardownFakeOS) run(args ...string) error {
++	if len(args) >= 5 && args[2] == "rule" && args[3] == "del" {
++		o.ruleDeletes = append(o.ruleDeletes, args[1]+" "+strings.Join(args[4:], " "))
++	}
++	return o.fakeOS.run(args...)
++}
++
++func TestSynologyNetfilterReadFailureKeepsRoutingCleanup(t *testing.T) {
++	tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
++	tstest.Replace(t, &disableSrcValidMark, func() bool { return true })
++	bus := eventbustest.NewBus(t)
++	fake := &synologyTeardownFakeOS{fakeOS: NewFakeOS(t)}
++	rtr, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := rtr.(*linuxRouter)
++	nfr := fake.nfr.(*fakeIPTablesRunner)
++	r.nfr = synologyTeardownReadFailure{nfr}
++	if err := r.Up(); err != nil {
++		t.Fatal(err)
++	}
++	cfg := &Config{
++		LocalAddrs:    mustCIDRs("100.101.102.105/32"),
++		LocalRoutes:   mustCIDRs("192.0.2.0/24"),
++		NetfilterMode: netfilterOn,
++	}
++	if err := r.Set(cfg); err != nil {
++		t.Fatal(err)
++	}
++	if len(fake.ips) != 1 || len(fake.routes) == 0 || len(fake.rules) == 0 {
++		t.Fatal("setup did not establish the mock routing state")
++	}
++
++	firewallBefore := fmt.Sprint(nfr.ipt4, nfr.ipt6)
++	probeErr := errors.New("mock unable to read DSM filter table")
++	nfr.hookProbeErr = probeErr
++	cfg.LocalAddrs = mustCIDRs("100.101.102.106/32")
++	cfg.SNATSubnetRoutes = true
++	if err := r.Set(cfg); !errors.Is(err, probeErr) {
++		t.Fatalf("Set error = %v, want %v", err, probeErr)
++	}
++	if !r.addrs[netip.MustParsePrefix("100.101.102.106/32")] || !r.netfilterRepairPending {
++		t.Fatal("Set must track the new address for a later guarded repair")
++	}
++	if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != firewallBefore {
++		t.Fatal("a failed DSM probe allowed firewall changes in Set")
++	}
++	var wantDeletes []string
++	for _, rule := range fake.rules {
++		fields := strings.Fields(rule)
++		// Cleanup matches family, preference and routing target. The
++		// fake records the commands because its rule store uses exact
++		// strings, including the mark used on add.
++		if i := slices.Index(fields, "fwmark"); i >= 0 {
++			fields = slices.Delete(fields, i, i+2)
++		}
++		wantDeletes = append(wantDeletes, strings.Join(fields, " "))
++	}
++	fake.ruleDeletes = nil
++	if err := r.Close(); !errors.Is(err, probeErr) {
++		t.Fatalf("Close error = %v, want %v", err, probeErr)
++	}
++	if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != firewallBefore {
++		t.Fatal("an unreadable DSM table allowed firewall changes in Close")
++	}
++	if fake.up || len(fake.routes) != 0 {
++		t.Errorf("Close left the interface or throw route after a firewall read failed: up=%v, routes=%v", fake.up, fake.routes)
++	}
++	slices.Sort(wantDeletes)
++	slices.Sort(fake.ruleDeletes)
++	if !slices.Equal(fake.ruleDeletes, wantDeletes) {
++		t.Errorf("Close issued %v policy-rule deletes, want %v", fake.ruleDeletes, wantDeletes)
++	}
++}
++
+ func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {
+ 	for _, tt := range []struct {
+ 		name     string

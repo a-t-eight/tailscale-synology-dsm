@@ -1,0 +1,298 @@
+From 4592a7d10c3c80293325c5aba99d6fc5d9f1e6ca Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Mon, 28 Dec 2026 20:45:57 +1100
+Subject: [PATCH 04/25] ci: validate the pinned Synology product source
+
+Run the focused Synology shell and Go suites against the exact push or pull-request source SHA. Verify the upstream version pin and include the Linux OS router tests without coupling the product workflow to control tooling.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .github/workflows/synology-product.yml        | 107 ++++++++++++++++++
+ release/dist/synology/pkgs_test.go            |  11 +-
+ .../tests/bootstrap-synopkg-path-test.sh      |   3 +
+ .../netfilter-reconciler-shutdown-test.sh     |   9 +-
+ .../tests/netfilter-reconciler-test.sh        |   2 +
+ .../synology/tests/root-bootstrap-test.sh     |  10 ++
+ .../dist/synology/tests/tun-device-test.sh    |   4 +
+ 7 files changed, 136 insertions(+), 10 deletions(-)
+ create mode 100644 .github/workflows/synology-product.yml
+
+diff --git a/.github/workflows/synology-product.yml b/.github/workflows/synology-product.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3eb55e6d9a82394599e7b5dd53846285a6953fe
+--- /dev/null
++++ b/.github/workflows/synology-product.yml
+@@ -0,0 +1,107 @@
++name: Synology product
++
++on:
++  push:
++    branches:
++      - "work/v1.106.7-r1-synology"
++  pull_request:
++    branches:
++      - "release/*-synology"
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  synology-product:
++    name: synology-product
++    runs-on: ubuntu-24.04
++    timeout-minutes: 45
++    env:
++      UPSTREAM_COMMIT: d2641f8fb86254fe12d145ff57e6846603ef0257
++      SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
++    steps:
++      - name: Check out source commit
++        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
++        with:
++          ref: ${{ env.SOURCE_COMMIT }}
++          fetch-depth: 0
++          persist-credentials: false
++      - name: Install ShellCheck 0.11.0
++        shell: bash
++        env:
++          SHELLCHECK_VERSION: v0.11.0
++          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
++        run: |
++          set -euo pipefail
++          archive="$RUNNER_TEMP/shellcheck.tar.xz"
++          shellcheck_dir="$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION"
++
++          curl \
++            --fail \
++            --location \
++            --silent \
++            --show-error \
++            --output "$archive" \
++            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
++          printf '%s  %s\n' "$SHELLCHECK_SHA256" "$archive" | sha256sum --check --strict
++          tar -xJf "$archive" -C "$RUNNER_TEMP"
++          echo "$shellcheck_dir" >> "$GITHUB_PATH"
++      - name: Verify source and Synology version identity
++        shell: bash
++        run: |
++          set -euo pipefail
++          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
++          git merge-base --is-ancestor "$UPSTREAM_COMMIT" "$SOURCE_COMMIT"
++          test "$(git show "$UPSTREAM_COMMIT:VERSION.txt")" = "1.106.7"
++          git diff --check "$UPSTREAM_COMMIT" "$SOURCE_COMMIT"
++
++          version_metadata="$(./tool/go run ./cmd/mkversion)"
++          grep -Fx 'VERSION_SHORT="1.106.7"' <<< "$version_metadata"
++          grep -Fx "VERSION_GIT_HASH=\"$SOURCE_COMMIT\"" <<< "$version_metadata"
++      - name: Validate Synology shell scripts
++        shell: bash
++        run: |
++          set -euo pipefail
++          shopt -s nullglob
++          synology_tests=(release/dist/synology/tests/*-test.sh)
++          test "${#synology_tests[@]}" -gt 0
++
++          scripts=(
++            tool/build-synology-root-bootstrap.sh
++            release/dist/synology/files/scripts/start-stop-status
++            release/dist/synology/files/scripts/tailscale-netfilter-reconciler
++            release/dist/synology/files/scripts/tailscale-synology-bootstrap
++            "${synology_tests[@]}"
++          )
++
++          for script in "${scripts[@]}"; do
++            bash -n "$script"
++          done
++          shellcheck --severity=style "${scripts[@]}"
++
++          for script in "${synology_tests[@]}"; do
++            bash "$script"
++          done
++      - name: Run focused Go tests with the repository toolchain
++        shell: bash
++        run: |
++          set -euo pipefail
++          ./tool/go test -count=1 \
++            ./release/dist \
++            ./release/dist/synology \
++            ./cmd/tailscale/cli \
++            ./cmd/tailscaled \
++            ./ipn/ipnlocal \
++            ./util/linuxfw \
++            ./wgengine/router/...
++      - name: Verify source checkout is clean
++        shell: bash
++        run: |
++          set -euo pipefail
++          git diff --check
++          status="$(git status --porcelain=v1 --untracked-files=all)"
++          if [[ -n "$status" ]]; then
++            printf 'ERROR: validation changed source checkout:\n%s\n' "$status" >&2
++            exit 1
++          fi
+diff --git a/release/dist/synology/pkgs_test.go b/release/dist/synology/pkgs_test.go
+index 7f20a7c14e58a578de0a8e1697e2fa0d32662d97..8f04be1a9fcd04eb0da9cfbb00bbaa9ea7e11d74 100644
+--- a/release/dist/synology/pkgs_test.go
++++ b/release/dist/synology/pkgs_test.go
+@@ -363,6 +363,7 @@ func testBuild() *dist.Build {
+ 	return &dist.Build{Version: mkversion.VersionInfo{
+ 		Short: "1.106.7",
+ 		Synology: map[int]int64{
++			60: 600106007,
+ 			70: 700106007,
+ 			72: 720106007,
+ 		},
+@@ -374,6 +375,7 @@ func TestSynologyPackageRevision(t *testing.T) {
+ 		t.Fatalf("revision=%d, want 1", synologyPackageRevision)
+ 	}
+ 	for base, want := range map[int64]int64{
++		600106007: 600106007,
+ 		700106007: 700106007,
+ 		720106007: 720106007,
+ 	} {
+@@ -455,10 +457,11 @@ func TestDSM7SPKFilenames(t *testing.T) {
+ 
+ func TestLegacyDSMInfoRanges(t *testing.T) {
+ 	tests := []struct {
+-		name    string
+-		target  target
+-		wantMin string
+-		wantMax string
++		name        string
++		target      target
++		wantMin     string
++		wantMax     string
++		wantVersion string
+ 	}{
+ 		{
+ 			"dsm6-package-center",
+diff --git a/release/dist/synology/tests/bootstrap-synopkg-path-test.sh b/release/dist/synology/tests/bootstrap-synopkg-path-test.sh
+index 8ad4351b1bd166768c1ed058cdf44bd2bdf11b8f..49e8bab7ebee5da1eb90513ed0ebc294f8596c86 100755
+--- a/release/dist/synology/tests/bootstrap-synopkg-path-test.sh
++++ b/release/dist/synology/tests/bootstrap-synopkg-path-test.sh
+@@ -1,5 +1,8 @@
+ #!/bin/bash
+ 
++# Each command substitution isolates that case's path overrides.
++# shellcheck disable=SC2030,SC2031
++
+ set -euo pipefail
+ 
+ SCRIPT_DIR="$(
+diff --git a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+index db8076070086c943538857e346e86cc2d1855be0..0b83b0698e8600e0961c964cebe15a9b523e0be9 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+@@ -106,8 +106,7 @@ bash "${RUNNER}" \
+ 
+ RUNNER_PID=$!
+ 
+-for ATTEMPT in $(seq 1 50)
+-do
++for ((attempt = 0; attempt < 50; attempt++)); do
+     [ -e "${READY_FILE}" ] &&
+         break
+ 
+@@ -119,8 +118,7 @@ done
+ 
+ CHILDREN_FILE="/proc/${RUNNER_PID}/task/${RUNNER_PID}/children"
+ 
+-for ATTEMPT in $(seq 1 50)
+-do
++for ((attempt = 0; attempt < 50; attempt++)); do
+     if [ -r "${CHILDREN_FILE}" ]; then
+         SLEEP_PID="$(
+             awk '
+@@ -164,8 +162,7 @@ kill -TERM "${RUNNER_PID}"
+ 
+ EXITED=0
+ 
+-for ATTEMPT in $(seq 1 30)
+-do
++for ((attempt = 0; attempt < 30; attempt++)); do
+     if ! kill -0 "${RUNNER_PID}" >/dev/null 2>&1; then
+         EXITED=1
+         break
+diff --git a/release/dist/synology/tests/netfilter-reconciler-test.sh b/release/dist/synology/tests/netfilter-reconciler-test.sh
+index d37c26c1fd7e44ffd0e2c3a3a13859fe727715bc..fc54a414c214a2bee73a5003b7db5936961ea187 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-test.sh
+@@ -264,6 +264,8 @@ awk '
+     }
+ ' "${RECONCILER}" >"${DEFINITIONS}"
+ 
++# The child shell resolves its own positional argument.
++# shellcheck disable=SC2016
+ env \
+     MOCK_STATE="${STATE}" \
+     TAILSCALE_RECONCILER_LOGGER_BIN="${MOCK_BIN}/logger" \
+diff --git a/release/dist/synology/tests/root-bootstrap-test.sh b/release/dist/synology/tests/root-bootstrap-test.sh
+index b318d42063e2cc47388b6c88b54d74fa89031c2e..4d39f33515d5724ea4509dfa1346c847f9599476 100755
+--- a/release/dist/synology/tests/root-bootstrap-test.sh
++++ b/release/dist/synology/tests/root-bootstrap-test.sh
+@@ -828,6 +828,8 @@ test_concurrent_target_mutation_is_detected() {
+     setup_fixture
+     load_bootstrap
+ 
++    # The sourced bootstrap invokes this checkpoint.
++    # shellcheck disable=SC2329
+     tailscale_synology_bootstrap_test_checkpoint() {
+       local stage="$1"
+       local relative="$2"
+@@ -866,6 +868,8 @@ test_promotion_failures_roll_back_each_stage() {
+     setup_fixture
+     load_bootstrap
+ 
++    # The sourced bootstrap invokes this checkpoint.
++    # shellcheck disable=SC2329
+     tailscale_synology_bootstrap_test_checkpoint() {
+       [ "$1" != "${checkpoint}" ]
+     }
+@@ -886,6 +890,8 @@ test_failed_rollback_retains_one_blocking_transaction() {
+   setup_fixture
+   load_bootstrap
+ 
++  # The sourced bootstrap invokes this checkpoint.
++  # shellcheck disable=SC2329
+   tailscale_synology_bootstrap_test_checkpoint() {
+     case "$1" in
+     after-transaction-create)
+@@ -916,6 +922,8 @@ test_transaction_backup_substitution_is_retained_for_recovery() {
+   setup_fixture
+   load_bootstrap
+ 
++  # The sourced bootstrap invokes this checkpoint.
++  # shellcheck disable=SC2329
+   tailscale_synology_bootstrap_test_checkpoint() {
+     local transaction
+ 
+@@ -940,6 +948,8 @@ test_privilege_is_installed_after_final_target_verification() {
+   setup_fixture
+   load_bootstrap
+ 
++  # Invoked by the sourced bootstrap during promotion.
++  # shellcheck disable=SC2329
+   verify_promoted_target_payload() {
+     assert_files_equal \
+       "${PACKAGE_ROOT}/conf/privilege" \
+diff --git a/release/dist/synology/tests/tun-device-test.sh b/release/dist/synology/tests/tun-device-test.sh
+index f4ac48c01048cf8d9914f576d57f3e25100595f7..19160e171082312723adb91b87f1dbeffed74667 100755
+--- a/release/dist/synology/tests/tun-device-test.sh
++++ b/release/dist/synology/tests/tun-device-test.sh
+@@ -1,5 +1,8 @@
+ #!/bin/bash
+ 
++# The generated definitions consume the fixture variables and mocked functions.
++# shellcheck disable=SC2034,SC2329
++
+ set -euo pipefail
+ 
+ SCRIPT_DIR="$(
+@@ -44,6 +47,7 @@ export SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar"
+ export SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest"
+ export SYNOPKG_PKGNAME=Tailscale
+ 
++# shellcheck source=/dev/null
+ source "${DEFINITIONS}"
+ 
+ 

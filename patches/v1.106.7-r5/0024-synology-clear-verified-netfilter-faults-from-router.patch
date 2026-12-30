@@ -1,0 +1,481 @@
+From 917ad7f98d415799414b8a2ee2693744847d3711 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Wed, 30 Dec 2026 17:22:52 +1100
+Subject: [PATCH 24/25] synology: clear verified netfilter faults from router
+ health
+
+Allow periodic firewall verification to resolve the sole failure of the Synology netfilter reconciliation stage. Tie resolution and publication to the same error and router health generation so a stale repair cannot clear a superseding failure.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ health/health.go                              |  69 ++++-
+ wgengine/router/osrouter/router_linux.go      |  44 ++-
+ .../router_synology_health_linux_test.go      | 258 ++++++++++++++++++
+ 3 files changed, 357 insertions(+), 14 deletions(-)
+ create mode 100644 wgengine/router/osrouter/router_synology_health_linux_test.go
+
+diff --git a/health/health.go b/health/health.go
+index 7611f08f7002e9979d31dd93dd812e9fdd19b3e5..4c289976550e83dcfff90af9f30fdf1ee1baaa12 100644
+--- a/health/health.go
++++ b/health/health.go
+@@ -75,6 +75,9 @@ type Tracker struct {
+ 	sysErr map[Subsystem]error
+ 	timer  tstime.TimerController
+ 
++	// routerHealthGeneration advances on each SetRouterHealth publication.
++	routerHealthGeneration uint64
++
+ 	latestVersion   *tailcfg.ClientVersion // or nil
+ 	checkForUpdates bool
+ 	applyUpdates    opt.Bool
+@@ -561,7 +564,71 @@ type Change struct {
+ // SetRouterHealth sets the state of the wgengine/router.Router.
+ //
+ // Deprecated: Warnables should be preferred over Subsystem errors.
+-func (t *Tracker) SetRouterHealth(err error) { t.setErr(SysRouter, err) }
++func (t *Tracker) SetRouterHealth(err error) {
++	if t.nil() {
++		return
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if recoverable, ok := err.(*RecoverableRouterError); ok && recoverable.tracker == t {
++		if recoverable.generation != t.routerHealthGeneration {
++			return // A newer router health publication superseded this result.
++		}
++		if recoverable.resolved {
++			err = nil
++		}
++	}
++	t.routerHealthGeneration++
++	t.setLocked(SysRouter, err)
++}
++
++// RecoverableRouterError is an individual router configuration failure that
++// the router can independently verify it has repaired. It retains the
++// original error for callers of Set.
++type RecoverableRouterError struct {
++	err     error
++	tracker *Tracker
++
++	generation uint64 // health generation before the configuration result is published
++	resolved   bool   // guarded by tracker.mu
++}
++
++// NewRecoverableRouterError marks a non-nil, independently repairable router
++// failure. Pass the returned error directly to [Tracker.SetRouterHealth].
++// Resolving it before or after publication has the same effect on health.
++func (t *Tracker) NewRecoverableRouterError(err error) *RecoverableRouterError {
++	e := &RecoverableRouterError{err: err}
++	if !t.nil() {
++		t.mu.Lock()
++		defer t.mu.Unlock()
++		e.tracker = t
++		e.generation = t.routerHealthGeneration
++	}
++	return e
++}
++
++func (e *RecoverableRouterError) Error() string { return e.err.Error() }
++func (e *RecoverableRouterError) Unwrap() error { return e.err }
++
++// Resolve records a verified repair. It clears router health only if this
++// exact failure is still current. It returns false if ctx was canceled before
++// resolution, so a later successful verification may still resolve it.
++func (e *RecoverableRouterError) Resolve(ctx context.Context) bool {
++	t := e.tracker
++	if t == nil {
++		return ctx.Err() == nil
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if ctx.Err() != nil {
++		return false
++	}
++	e.resolved = true
++	if t.sysErr[SysRouter] == e {
++		t.setLocked(SysRouter, nil)
++	}
++	return true
++}
+ 
+ // RouterHealth returns the wgengine/router.Router error state.
+ //
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index 1390fb5f5cec08bed3eb261b08341982f0dc31fe..e04935b782bb0e2bd1956e1d8c30ac47972b5fc6 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -109,11 +109,12 @@ type linuxRouter struct {
+ 	statefulFiltering         bool
+ 	connmarkEnabled           bool // whether connmark rules are currently enabled
+ 	netfilterMode             preftype.NetfilterMode
+-	synologyNetfilterWant     *synologyNetfilterConfig    // nil unless the current DSM config requests netfilter on
+-	synologyUnhooked          *linuxfw.SynologyRuleConfig // prior no-divert state during a pending transition
+-	synologyNoDivertPending   bool                        // an unhooked setup has yet to verify
+-	synologyTransitionBlocked bool                        // a teardown failed; port events may only retain intent
+-	netfilterRepairPending    bool                        // a DSM rule write may have left partial rules
++	synologyNetfilterWant     *synologyNetfilterConfig       // nil unless the current DSM config requests netfilter on
++	synologyUnhooked          *linuxfw.SynologyRuleConfig    // prior no-divert state during a pending transition
++	synologyNoDivertPending   bool                           // an unhooked setup has yet to verify
++	synologyTransitionBlocked bool                           // a teardown failed; port events may only retain intent
++	synologyHealthErr         *health.RecoverableRouterError // sole reconcile failure for the current Set
++	netfilterRepairPending    bool                           // a DSM rule write may have left partial rules
+ 	netfilterKind             string
+ 	cgnatMode                 linuxfw.CGNATMode
+ 	magicsockPortV4           uint16
+@@ -407,6 +408,7 @@ func (r *linuxRouter) Close() error {
+ 	defer r.mu.Unlock()
+ 	r.closed.Store(true)
+ 	r.synologyNetfilterWant = nil
++	r.synologyHealthErr = nil
+ 	if r.unregNetMon != nil {
+ 		r.unregNetMon()
+ 	}
+@@ -478,6 +480,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	}
+ 
+ 	r.synologyNetfilterWant = nil
++	r.synologyHealthErr = nil
+ 	var netfilterErr error
+ 	if cfg.NetfilterKind != r.netfilterKind {
+ 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
+@@ -622,7 +625,15 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	if reconcileSynology && netfilterErr == nil {
+ 		var err error
+ 		if cfg.NetfilterMode == netfilterOn {
+-			err = r.reconcileSynologyNetfilterLocked(context.Background())
++			_, err = r.reconcileSynologyNetfilterLocked(context.Background())
++			var joined interface{ Unwrap() []error }
++			if err != nil && len(errs) == 0 && !errors.As(err, &joined) {
++				// A verified periodic reconciliation can cover this stage
++				// alone. Return the receipt directly so engine publication
++				// and repair can coordinate in either order.
++				r.synologyHealthErr = r.health.NewRecoverableRouterError(err)
++				return r.synologyHealthErr
++			}
+ 		} else {
+ 			err = r.setSynologyNoDivertRulesLocked(want)
+ 		}
+@@ -842,7 +853,8 @@ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
+ 		case r.synologyTransitionBlocked || r.closed.Load():
+ 			return nil
+ 		case r.synologyNetfilterWant != nil:
+-			return r.reconcileSynologyNetfilterLocked(context.Background())
++			_, err := r.reconcileSynologyNetfilterLocked(context.Background())
++			return err
+ 		case r.synologyNoDivertPending:
+ 			return nil
+ 		case r.netfilterMode == netfilterNoDivert:
+@@ -894,7 +906,11 @@ func (r *linuxRouter) usesSynologyIPTables() bool {
+ func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+-	return r.reconcileSynologyNetfilterLocked(ctx)
++	verified, err := r.reconcileSynologyNetfilterLocked(ctx)
++	if verified && r.synologyHealthErr != nil && r.synologyHealthErr.Resolve(ctx) {
++		r.synologyHealthErr = nil
++	}
++	return err
+ }
+ 
+ func (r *linuxRouter) appliedSynologyConfig() synologyNetfilterConfig {
+@@ -927,20 +943,22 @@ func (r *linuxRouter) synologyRuleConfig(want synologyNetfilterConfig) linuxfw.S
+ 	}
+ }
+ 
+-func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
++// reconcileSynologyNetfilterLocked reports whether it successfully verified
++// the desired firewall state. An inactive router skips verification.
++func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) (verified bool, err error) {
+ 	want := r.synologyNetfilterWant
+ 	if r.closed.Load() || want == nil || !r.usesSynologyIPTables() {
+-		return nil
++		return false, nil
+ 	}
+ 	if err := ctx.Err(); err != nil {
+-		return err
++		return false, err
+ 	}
+ 
+ 	// Finish an in-flight repair even if the calling worker disconnects.
+ 	rules := r.synologyRuleConfig(*want)
+ 	r.netfilterRepairPending = true
+ 	if err := r.nfr.(synologyIPTablesRunner).ReconcileSynologyRules(rules, r.synologyUnhooked); err != nil {
+-		return fmt.Errorf("reconciling Synology netfilter: %w", err)
++		return false, fmt.Errorf("reconciling Synology netfilter: %w", err)
+ 	}
+ 	if !r.connmarkEnabled {
+ 		r.enableSrcValidMark()
+@@ -949,7 +967,7 @@ func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) erro
+ 	r.connmarkEnabled = true
+ 	r.netfilterRepairPending = false
+ 	r.synologyUnhooked = nil
+-	return nil
++	return true, nil
+ }
+ 
+ func (r *linuxRouter) setSynologyNoDivertRulesLocked(want synologyNetfilterConfig) error {
+diff --git a/wgengine/router/osrouter/router_synology_health_linux_test.go b/wgengine/router/osrouter/router_synology_health_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..604680fce0bb071dfe9410335053b22366d306b3
+--- /dev/null
++++ b/wgengine/router/osrouter/router_synology_health_linux_test.go
+@@ -0,0 +1,258 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package osrouter
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"tailscale.com/health"
++	"tailscale.com/net/netmon"
++	"tailscale.com/tstest"
++	"tailscale.com/util/eventbus/eventbustest"
++	"tailscale.com/util/linuxfw"
++	"tailscale.com/version/distro"
++)
++
++func TestSynologyNetfilterHealthRecovered(t *testing.T) {
++	for _, tt := range []struct {
++		name        string
++		latePublish bool
++		removeHooks bool
++	}{
++		{name: "published_before_repair", removeHooks: true},
++		{name: "published_after_repair", latePublish: true, removeHooks: true},
++		{name: "verified_without_reinstalling_hooks"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			r, _, nfr := newSynologyHealthTestRouter(t)
++			r.health.SetIPNState("Running", true)
++			r.health.GotStreamedMapResponse()
++			dnsErr := errors.New("mock independent DNS failure")
++			r.health.SetDNSHealth(dnsErr)
++			cfg := &Config{NetfilterMode: netfilterOn}
++			if err := r.Set(cfg); err != nil {
++				t.Fatal(err)
++			}
++			if tt.removeHooks {
++				if err := nfr.DelHooks(t.Logf); err != nil {
++					t.Fatal(err)
++				}
++			}
++			wantErr := errors.New("mock DSM changed the table during Set")
++			nfr.hookProbeErr = wantErr
++			setErr := r.Set(cfg)
++			if !errors.Is(setErr, wantErr) {
++				t.Fatalf("Set error = %v, want %v", setErr, wantErr)
++			}
++			// These are the two interleavings of userspaceEngine.Reconfig's
++			// router.Set and health publication with a periodic repair.
++			if !tt.latePublish {
++				r.health.SetRouterHealth(setErr)
++				if got := r.health.RouterHealth(); got != setErr {
++					t.Fatalf("published router health = %v, want %v", got, setErr)
++				}
++				if _, ok := r.health.CurrentState().Warnings[health.WarnableCode(health.SysRouter)]; !ok {
++					t.Fatal("published router failure is missing from structured health")
++				}
++			}
++			nfr.hookProbeErr = nil
++			probes := nfr.hookProbeCalls
++			reinstalls := nfr.addChainsCalls
++			if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
++				t.Fatalf("periodic repair: %v", err)
++			}
++			if nfr.hookProbeCalls <= probes {
++				t.Fatal("periodic repair did not verify the firewall")
++			}
++			if got := nfr.addChainsCalls > reinstalls; got != tt.removeHooks {
++				t.Fatalf("periodic repair reinstalled hooks = %t, want %t", got, tt.removeHooks)
++			}
++			if tt.latePublish {
++				r.health.SetRouterHealth(setErr)
++			}
++			if got := r.health.RouterHealth(); got != nil {
++				t.Fatalf("router health after verified periodic repair = %v, want nil", got)
++			}
++			if _, ok := r.health.CurrentState().Warnings[health.WarnableCode(health.SysRouter)]; ok {
++				t.Fatal("structured health retained the verified router failure")
++			}
++			if got := r.health.DNSHealth(); got != dnsErr {
++				t.Fatalf("DNS health after router repair = %v, want %v", got, dnsErr)
++			}
++		})
++	}
++}
++
++func TestSynologyNetfilterHealthRetained(t *testing.T) {
++	probeErr := errors.New("mock table changed during Set")
++	routeErr := errors.New("mock route installation failed")
++	for _, name := range []string{
++		"mixed", "joined_firewall", "route_only", "newer_health", "newer_config", "failed",
++		"canceled_before", "canceled_in_flight", "closed", "skipped_disable_failed", "skipped_nodivert",
++	} {
++		t.Run(name, func(t *testing.T) {
++			r, fake, nfr := newSynologyHealthTestRouter(t)
++			cfg := &Config{NetfilterMode: netfilterOn}
++			switch name {
++			case "route_only":
++				cfg.Routes = mustCIDRs("192.0.2.0/24")
++				fake.routeErr = routeErr
++			case "mixed":
++				cfg.Routes = mustCIDRs("192.0.2.0/24")
++				fake.routeErr = routeErr
++				nfr.hookProbeErr = probeErr
++			case "joined_firewall":
++				nfr.hookProbeErr = errors.Join(probeErr, errors.New("mock additional firewall failure"))
++			case "skipped_nodivert":
++				cfg.NetfilterMode = netfilterNoDivert
++				nfr.hookProbeErr = probeErr
++			default:
++				nfr.hookProbeErr = probeErr
++			}
++			setErr := r.Set(cfg)
++			for _, want := range []error{fake.routeErr, nfr.hookProbeErr} {
++				if want != nil && !errors.Is(setErr, want) {
++					t.Fatalf("Set error = %v, want %v", setErr, want)
++				}
++			}
++			r.health.SetRouterHealth(setErr)
++			nfr.hookProbeErr = nil
++			ctx := t.Context()
++			var repairErr error
++			switch name {
++			case "newer_health":
++				// A newer writer may even report the same underlying cause.
++				setErr = probeErr
++				r.health.SetRouterHealth(setErr)
++			case "newer_config":
++				cfg.Routes = mustCIDRs("192.0.2.0/24")
++				fake.routeErr = routeErr
++				setErr = r.Set(cfg)
++				if !errors.Is(setErr, routeErr) {
++					t.Fatalf("newer Set error = %v, want %v", setErr, routeErr)
++				}
++				r.health.SetRouterHealth(setErr)
++			case "failed":
++				repairErr = errors.New("mock later probe failed")
++				nfr.hookProbeErr = repairErr
++			case "canceled_before", "canceled_in_flight":
++				var cancel context.CancelFunc
++				ctx, cancel = context.WithCancel(ctx)
++				defer cancel()
++				if name == "canceled_before" {
++					cancel()
++					repairErr = context.Canceled
++				} else {
++					nfr.afterReconcile = cancel
++				}
++			case "closed":
++				if err := r.Close(); err != nil {
++					t.Fatal(err)
++				}
++			case "skipped_disable_failed":
++				nfr.hookProbeErr = probeErr
++				cfg.NetfilterMode = netfilterOff
++				setErr = r.Set(cfg)
++				if !errors.Is(setErr, probeErr) {
++					t.Fatalf("disabling netfilter = %v, want %v", setErr, probeErr)
++				}
++				r.health.SetRouterHealth(setErr)
++				nfr.hookProbeErr = nil
++			}
++			probes := nfr.hookProbeCalls
++			if err := r.ReconcileSynologyNetfilter(ctx); !errors.Is(err, repairErr) {
++				t.Fatalf("periodic repair = %v, want %v", err, repairErr)
++			}
++			switch name {
++			case "canceled_before", "closed", "skipped_disable_failed", "skipped_nodivert":
++				if got := nfr.hookProbeCalls; got != probes {
++					t.Fatalf("skipped repair ran firewall probes: before %d, after %d", probes, got)
++				}
++			default:
++				if nfr.hookProbeCalls <= probes {
++					t.Fatal("periodic repair did not verify the firewall")
++				}
++			}
++			if got := r.health.RouterHealth(); got != setErr {
++				t.Fatalf("router health after periodic repair = %v, want %v", got, setErr)
++			}
++			if name == "canceled_in_flight" {
++				nfr.afterReconcile = nil
++				if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
++					t.Fatal(err)
++				}
++				if got := r.health.RouterHealth(); got != nil {
++					t.Fatalf("router health after uncanceled verification = %v, want nil", got)
++				}
++			}
++		})
++	}
++}
++
++func TestSynologyNetfilterHealthLatePublicationPreservesNewerError(t *testing.T) {
++	r, _, nfr := newSynologyHealthTestRouter(t)
++	probeErr := errors.New("mock table changed during Set")
++	nfr.hookProbeErr = probeErr
++	setErr := r.Set(&Config{NetfilterMode: netfilterOn})
++	if !errors.Is(setErr, probeErr) {
++		t.Fatalf("Set error = %v, want %v", setErr, probeErr)
++	}
++	nfr.hookProbeErr = nil
++	if err := r.ReconcileSynologyNetfilter(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	newerErr := errors.New("mock newer router failure")
++	r.health.SetRouterHealth(newerErr)
++	r.health.SetRouterHealth(setErr)
++	if got := r.health.RouterHealth(); got != newerErr {
++		t.Fatalf("router health after delayed publication = %v, want %v", got, newerErr)
++	}
++}
++
++type synologyHealthTestOS struct {
++	*fakeOS
++	routeErr error
++}
++
++func (o *synologyHealthTestOS) run(args ...string) error {
++	if o.routeErr != nil && len(args) >= 3 && args[0] == "ip" && args[1] == "route" && args[2] == "add" {
++		return o.routeErr
++	}
++	return o.fakeOS.run(args...)
++}
++
++type synologyHealthTestRunner struct {
++	*fakeIPTablesRunner
++	afterReconcile func()
++}
++
++func (n *synologyHealthTestRunner) ReconcileSynologyRules(cfg linuxfw.SynologyRuleConfig, prior *linuxfw.SynologyRuleConfig) error {
++	err := n.fakeIPTablesRunner.ReconcileSynologyRules(cfg, prior)
++	if n.afterReconcile != nil {
++		n.afterReconcile()
++	}
++	return err
++}
++
++func newSynologyHealthTestRouter(t *testing.T) (*linuxRouter, *synologyHealthTestOS, *synologyHealthTestRunner) {
++	t.Helper()
++	tstest.Replace(t, &getDistroFunc, func() distro.Distro { return distro.Synology })
++	tstest.Replace(t, &disableSrcValidMark, func() bool { return true })
++	bus := eventbustest.NewBus(t)
++	fake := &synologyHealthTestOS{fakeOS: NewFakeOS(t)}
++	router, err := newUserspaceRouterAdvanced(t.Logf, "tailscale0", netmon.NewStatic(), fake, health.NewTracker(bus), bus)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := router.(*linuxRouter)
++	nfr := &synologyHealthTestRunner{fakeIPTablesRunner: fake.nfr.(*fakeIPTablesRunner)}
++	r.nfr = nfr
++	r.interfaceV6Usable = func() bool { return true }
++	if err := r.Up(); err != nil {
++		t.Fatal(err)
++	}
++	return r, fake, nfr
++}
