@@ -1,7 +1,8 @@
-# Synology v1.106.7-r5 source checkpoint
+# Synology v1.106.7-r5 local build
 
-This is an unaccepted, local source candidate. There is no r5 package,
-package checksum, hardware result or release tag at this checkpoint.
+**Unaccepted local candidate.** Both [5N package builds](#5n-local-build-and-review)
+matched by role. Hosted validation and DSM acceptance remain open.
+There is no r5 release tag.
 The companion stays at `1.1.0-4`. The [reboot analysis](RESEARCH.md)
 explains which observations from r4 led to the changes.
 
@@ -9,9 +10,9 @@ explains which observations from r4 led to the changes.
 
 The [reviewed input](../../../release/candidates/v1.106.7-r5.yaml) pins
 the annotated upstream tag, its target, the preceding source commit
-and tree, and the two intended x86_64 package numbers. The intended
+and tree, and the two x86_64 package numbers. The
 sideload is `1.106.7-700106167`. The Package Center reference is
-`1.106.7-720106167`. Neither number identifies a built artifact.
+`1.106.7-720106167`. Verify each artifact by filename and SHA-256.
 
 | Item | Identity |
 | --- | --- |
@@ -111,7 +112,7 @@ approved separate destination and fresh connections. Direct NAS
 traffic alone leaves forwarding unqualified. Follow the [evidence
 plan](RESEARCH.md) for IPv6 route selection and packet traversal.
 
-## Verification and handoff
+## 5M source verification
 
 The scoped tag verifier matched the local upstream tag, target, tree
 and pinned SSH signature. The initial SSH remote lookup did not
@@ -163,13 +164,80 @@ The accepted manifest and earlier candidate records are unchanged.
 The [ordered export](../../../patches/v1.106.7-r5/series) reproduces
 the source trees. Preserve the original signed commits separately from
 the mail patches. Re-export and repeat verification after any correction.
+
+## 5N local build and review
+
+Two builds on the same Linux amd64 host produced byte-identical
+packages for each role. Each SPK is 42,109,440 bytes. The first build
+used the shared compilation cache. The independent build started with
+an empty compilation cache and a separate temporary directory. Both
+used pinned Go 1.27.4, the verified module cache, offline module
+resolution and Git committer epoch `1798612160`.
+
+| Retained file | SHA-256 |
+| --- | --- |
+| `sideload/tailscale-x86_64-1.106.7-700106167-dsm7.spk` | `2d039efbece20b17d13418085b0d0375cf172cd8a145cefd511522174d803c51` |
+| `package-center-reference/tailscale-x86_64-1.106.7-720106167-dsm7-2.spk` | `82f05ef9b1ae0319a110891091b5dbad6a81c773d3418642794066a42e2d6e2f` |
+
+The external artifact directory beside the source worktree is
+`tailscale-synology-dsm-v1.106.7-r5-artifacts-cd86a9c98`.
+Keep the [result](../../../tests/releases/v1.106.7-r5/release-identity.yaml),
+[asset ledger](../../../tests/releases/v1.106.7-r5/release-assets.tsv),
+[source receipt](../../../tests/releases/v1.106.7-r5/source-validation/summary.json)
+and [reproduction record](../../../tests/releases/v1.106.7-r5/reproducible-build/manifest.json)
+together. The SHA-256 of the [evidence checksum list](../../../tests/releases/v1.106.7-r5/SHA256SUMS)
+is `4d8331d4a6c8c4503fd4787fc3156ca705bbe3c75c01315a43d145a4927ad08a`. A standalone restore of the incremental bundle from the
+pinned upstream commit passed strict Git integrity checks and recovered
+all 25 original signatures, matching sign-offs and trees.
+
+### Package findings
+
+- Both roles embed `1.106.7-25-tcd86a9c98` in the CLI and daemon.
+  The shared inner archive SHA-256 is
+  `7ab46dbc4047c284b57bfb0864ff38c6f6370e6426d7d30edf139f87c8e6f355`.
+  The [independent archive inspection](../../../tests/releases/v1.106.7-r5/reproducible-build/static-package-review.json)
+  checked both roles, each with 19 outer members, 11 inner members,
+  16 root payload records and five lifecycle scripts.
+- The [r4 comparison](../../../tests/releases/v1.106.7-r5/reproducible-build/previous-package-comparison.json)
+  found only the CLI and daemon changed in the inner payload. The
+  outer differences were the inner archive, root payload manifest
+  and INFO version, creation time and extraction size. File modes,
+  ownership, service scripts and role-specific privilege settings
+  matched r4. Both revisions report CGO enabled. ELF inspection found
+  no external program interpreter or required shared library entries
+  in either binary.
+- Use only the sideload role for a future attended trial. Its active
+  package privilege has no tool capabilities. The Package Center
+  reference declares capabilities for the daemon. Both require DSM
+  `7.3-86009` or later and companion `1.1.0-2` or later. This trial
+  retains the verified `1.1.0-4` companion.
+- Both packaged CLIs [sent the expected reconciliation request](../../../tests/releases/v1.106.7-r5/reproducible-build/package-action.json)
+  to a private mock Unix socket and received HTTP 200. This tests
+  the request format. It cannot establish daemon behavior on DSM.
+
+### Test scope and remaining uncertainty
+
+All five deferred packaging cases passed. The canonical release
+validator passed all nine Go packages and reproduced the exact
+source tree. The offline controls passed 19 reboot, 54 runtime,
+12 rollback and 25 companion tests with the retained companion SPK.
+
+A supplemental loopback-only run reported an `ipn/ipnlocal` failure.
+Its disposable log was removed before the failing assertion was
+captured, so the cause remains unknown. A focused rerun, a complete
+isolated repeat and the separate clean-cache release validation
+passed. The isolated repeat recorded 506 top-level tests and 1,934
+subtests passed, with 16 top-level and three subtest skips. Its full
+log is retained privately. If the failure recurs, preserve the first
+failing assertion and test context before any retry.
+
 The [version update procedure](../../runbooks/tailscale-synology-version-update.md)
-resumes at first build intake only with separate approval. Defer
-SPK-producing tests, inspection, independent reproduction and the
-result manifest until then. Hosted checks and attended hardware
-acceptance remain open.
+still requires separate hosted checks and attended DSM qualification.
+Keep the reboot, forwarding, source NAT and native IPv6 checks open.
+No automatic changes to DSM routing or operator-owned rules are
+authorized by these results.
 
 To set this candidate aside, keep the r5 branch and evidence intact
 and continue using the pinned r4 worktree for comparison. The r4
-reboot qualification remains open. There is no r5 service, package
-or networking change to undo.
+reboot qualification remains open. No r5 package has been installed.
+There is no live service or networking change to undo.

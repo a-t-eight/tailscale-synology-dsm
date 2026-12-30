@@ -1,0 +1,94 @@
+{
+  "artifact_set": "intake",
+  "artifacts": {
+    "package-center-reference": {
+      "active_privilege": "package-capabilities",
+      "binaries": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "long_version": "1.106.7-25-tcd86a9c98",
+          "sha256": "ebe125121fe972eba56b04e280bea385795c755477d5a498fec7f392990a2e2d",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "cd86a9c9897675ae1677bb0563e90adb0071da7d"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "long_version": "1.106.7-25-tcd86a9c98",
+          "sha256": "33f742d659bed0fe9aa1fbb2501c6e0e197d3618e56ecdc6577701191051d293",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "cd86a9c9897675ae1677bb0563e90adb0071da7d"
+        }
+      },
+      "bytes": 42109440,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "filename": "tailscale-x86_64-1.106.7-720106167-dsm7-2.spk",
+      "full_version": "1.106.7-720106167",
+      "independent_archive_and_source_checks": "PASS",
+      "inner_members": 11,
+      "inner_sha256": "7ab46dbc4047c284b57bfb0864ff38c6f6370e6426d7d30edf139f87c8e6f355",
+      "lifecycle_shell_scripts": 5,
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "root_payload_records": 16,
+      "sha256": "82f05ef9b1ae0319a110891091b5dbad6a81c773d3418642794066a42e2d6e2f"
+    },
+    "sideload": {
+      "active_privilege": "package-only",
+      "binaries": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "long_version": "1.106.7-25-tcd86a9c98",
+          "sha256": "ebe125121fe972eba56b04e280bea385795c755477d5a498fec7f392990a2e2d",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "cd86a9c9897675ae1677bb0563e90adb0071da7d"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "long_version": "1.106.7-25-tcd86a9c98",
+          "sha256": "33f742d659bed0fe9aa1fbb2501c6e0e197d3618e56ecdc6577701191051d293",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "cd86a9c9897675ae1677bb0563e90adb0071da7d"
+        }
+      },
+      "bytes": 42109440,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "filename": "tailscale-x86_64-1.106.7-700106167-dsm7.spk",
+      "full_version": "1.106.7-700106167",
+      "independent_archive_and_source_checks": "PASS",
+      "inner_members": 11,
+      "inner_sha256": "7ab46dbc4047c284b57bfb0864ff38c6f6370e6426d7d30edf139f87c8e6f355",
+      "lifecycle_shell_scripts": 5,
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "root_payload_records": 16,
+      "sha256": "2d039efbece20b17d13418085b0d0375cf172cd8a145cefd511522174d803c51"
+    }
+  },
+  "cross_role_differences": [
+    "INFO",
+    "conf/privilege",
+    "conf/privilege.bootstrap-package",
+    "conf/root-payload.manifest"
+  ],
+  "cross_role_inner_archive_identical": true,
+  "package_binaries_executed": false,
+  "pinned_go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "schema_version": 1,
+  "scope": "independent offline static SPK intake inspection",
+  "source_commit": "cd86a9c9897675ae1677bb0563e90adb0071da7d",
+  "source_date_epoch": 1798612160,
+  "source_tree": "63a251ee724dae8aab3fa931c4193c125c907966",
+  "verdict": "PASS"
+}

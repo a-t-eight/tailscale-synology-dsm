@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "release_commit": "cd86a9c9897675ae1677bb0563e90adb0071da7d",
+  "release_tree": "63a251ee724dae8aab3fa931c4193c125c907966",
+  "source_base": {
+    "candidate": "v1.106.7-r4",
+    "commit": "ee4d1f74e323ba099e5d53a311b99faa0d4acdb9",
+    "tree": "117a86258bc1cebfbb0fe21c313be6b785479154"
+  },
+  "upstream": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.106.7",
+    "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+  },
+  "upstream_verification": "PASS",
+  "downstream_commit_count": 25,
+  "valid_signature_count": 25,
+  "matching_single_signoff_count": 25,
+  "new_signed_commits": [
+    "fc536c6d9d121784f8a9e40470bc5b6ca7b35ccc",
+    "80ace7d0fbbac6fc3f896427485d7240c7899b35",
+    "0c8a712f433d047757f54d7a38bd7d5c0dabdc6b",
+    "917ad7f98d415799414b8a2ee2693744847d3711",
+    "cd86a9c9897675ae1677bb0563e90adb0071da7d"
+  ],
+  "patch_format": "mail",
+  "patch_count": 25,
+  "patch_checksum": "PASS",
+  "patch_round_trip_tree": "63a251ee724dae8aab3fa931c4193c125c907966",
+  "patch_round_trip": "PASS",
+  "patch_intermediate_tree_match": "PASS",
+  "pinned_go_version": "go1.27.4 linux/amd64",
+  "declared_go_patterns": [
+    "./release/dist",
+    "./release/dist/synology",
+    "./cmd/tailscale/cli",
+    "./cmd/tailscaled",
+    "./ipn/ipnlocal",
+    "./ipn/localapi",
+    "./util/linuxfw",
+    "./wgengine/router/..."
+  ],
+  "go_passed_packages": [
+    "tailscale.com/release/dist",
+    "tailscale.com/release/dist/synology",
+    "tailscale.com/cmd/tailscale/cli",
+    "tailscale.com/cmd/tailscaled",
+    "tailscale.com/ipn/ipnlocal",
+    "tailscale.com/ipn/localapi",
+    "tailscale.com/util/linuxfw",
+    "tailscale.com/wgengine/router",
+    "tailscale.com/wgengine/router/osrouter"
+  ],
+  "go_tests": "PASS",
+  "shell_syntax": "PASS",
+  "offline_control_test_counts": {
+    "check-synology-reboot": 19,
+    "validate-synology-runtime": 54,
+    "compare-synology-rollback": 12,
+    "check-synology-companion": 25
+  },
+  "synology_package_tests": {
+    "deferred_cases_passed": 5,
+    "package_tests_passed": 17,
+    "package_subtests_passed": 25
+  },
+  "supplemental_isolated_tests": {
+    "first_run": "FAIL",
+    "package": "tailscale.com/ipn/ipnlocal",
+    "limitation": "The first disposable log was removed before the failing assertion was captured. The cause remains unknown.",
+    "first_run_log_digest": "4bed460024cdfe39381f697df6b0ca8892f0852300f9aa16a46b326c7e098f0a",
+    "focused_package_repeat": "PASS",
+    "full_loopback_only_repeat": "PASS",
+    "full_repeat_counts": {
+      "top_level_pass": 506,
+      "top_level_skip": 16,
+      "subtest_pass": 1934,
+      "subtest_skip": 3
+    }
+  },
+  "external_receipt_sha256": {
+    "verification/check-synology-reboot.log": "165eb164a159f60cd6737da79b4d3bb4aa25e032e66534ee0006a721fc80d9c5",
+    "verification/validate-synology-runtime.log": "22d591e9475c13563182123c36bcf012fd56ac565de3adfdb53b03954480c33e",
+    "verification/compare-synology-rollback.log": "b8cb24de44010a731c69611f50e567c019710c496131cd5c723cdb3cdbed96a1",
+    "verification/check-synology-companion.log": "14d8d46bbef7aa06fb8d6ee1654513e3a04b017367fe997554520dcd47854502",
+    "verification/elf-linkage.log": "aaf906a2c285901920885ce5e0b222140941788a3d32edd541e10ae52c640872",
+    "verification/intermediate-replay.log": "9cc3a222eb9a81628080b480e468bb767741aebe55d624ee50330b2a583cf0f5",
+    "verification/upstream-tag.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
+    "verification/patch-checksums.log": "62c7e140ce5ffec18958c168d2edef0135cef520d66d70265751370e26a4856f",
+    "verification/signed-source-bundle-restore.log": "6ecb9790659a00fe7bc28bda7245177c8ecfb992b145c9994ada2e5f655dc264",
+    "verification/inspect-sideload.log": "9144316720a7e3f13b0a03551d911ccafaa1db4aa2f81c6b1d0bd7aa83c791d6",
+    "verification/inspect-package-center-reference.log": "05f827faeef2563f9e6945eeedbf42480e71be9ca9f05513ae165e7574f4822c",
+    "verification/collection.log": "d4d435888d62f0f61be452b7807310bb070434c6cdc4cca676b7dce411a26bc7",
+    "verification/signed-series.txt": "ce3dc7b32972b748a794581db4c62e9da1af81fc31e42e63719e69ad4e1aa031",
+    "verification/isolated-repeat/command.txt": "2731acb82026ca37a36787d661812addde5b27de18f6c49b206d1ff50188751a",
+    "verification/isolated-repeat/go-test.jsonl": "1048b82037ddd4554c09683704a54cbcc295b08772b37507c3eeb15010ede58c",
+    "verification/isolated-repeat/outcome.txt": "15266668ec6995c797e42db5b897d85a0d37fdce81954ad80b759008e0373b3b",
+    "intake-receipts/intake-build.log": "7493170308f6378f028a99a0276cba1ec74a54c0241c76a892882cd2d5724db7",
+    "intake-receipts/build-deps-mod-verify.log": "b4537ed75f533f993f371954de47e42a793b8e5b0587577de7e27fb3e50696bd",
+    "rebuild-receipts/reproduction-build.log": "adb155cd0168885d63b5edfeb11fba02e5fd72f0febdeefc4bbbc96506c7ac1a",
+    "rebuild-receipts/dry-run.log": "f6775a85761426f672f68eeb40745f864051f94b79589cfab6a7f368dd058b54",
+    "rebuild-receipts/storage-progress.log": "c3dfd331bad21cebbacda587053cd6460ef46dbd656cfb9307b0afdd5a9118d6"
+  },
+  "hardware_acceptance": "pending",
+  "hosted_validation": "pending"
+}
