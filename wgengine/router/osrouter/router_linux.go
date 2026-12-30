@@ -126,6 +126,7 @@ type linuxRouter struct {
 type synologyNetfilterConfig struct {
 	snatSubnetRoutes  bool
 	statefulFiltering bool
+	advertisingRoutes bool
 	cgnatMode         linuxfw.CGNATMode
 }
 
@@ -507,9 +508,12 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	synologyIPTables := r.usesSynologyIPTables()
 	reconcileSynology := netfilterErr == nil && synologyIPTables &&
 		(cfg.NetfilterMode == netfilterOn || cfg.NetfilterMode == netfilterNoDivert)
+	// SubnetRoutes includes default routes advertised by exit nodes.
+	advertisingRoutes := len(cfg.SubnetRoutes) > 0
 	want := synologyNetfilterConfig{
 		snatSubnetRoutes:  cfg.SNATSubnetRoutes,
 		statefulFiltering: cfg.StatefulFiltering,
+		advertisingRoutes: advertisingRoutes,
 		cgnatMode:         cgnatMode,
 	}
 	switch {
@@ -640,7 +644,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		if err != nil {
 			errs = append(errs, err)
 		} else {
-			r.updateStatefulFilteringWithDockerWarning(cfg)
+			r.updateStatefulFilteringWithDockerWarning(advertisingRoutes)
 		}
 	}
 	if skipFirewallWrites {
@@ -676,7 +680,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		}
 	}
 	r.statefulFiltering = cfg.StatefulFiltering
-	r.updateStatefulFilteringWithDockerWarning(cfg)
+	r.updateStatefulFilteringWithDockerWarning(advertisingRoutes)
 
 	// Connmark rules for rp_filter compatibility.
 	// Always enabled when netfilter is ON to handle all rp_filter=1 scenarios
@@ -711,7 +715,6 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	}
 
 	// Issue 11405: enable IP forwarding on gokrazy.
-	advertisingRoutes := len(cfg.SubnetRoutes) > 0
 	if getDistroFunc() == distro.Gokrazy && advertisingRoutes {
 		r.enableIPForwarding()
 	}
@@ -773,14 +776,12 @@ var dockerStatefulFilteringWarnable = health.Register(&health.Warnable{
 	Text:     health.StaticMessage("Stateful filtering is enabled and Docker was detected; this may prevent Docker containers on this host from resolving DNS and connecting to Tailscale nodes. See https://tailscale.com/s/stateful-docker"),
 })
 
-func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(cfg *router.Config) {
+func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(advertisingRoutes bool) {
 	// If stateful filtering is disabled, clear the warning.
 	if !r.statefulFiltering {
 		r.health.SetHealthy(dockerStatefulFilteringWarnable)
 		return
 	}
-
-	advertisingRoutes := len(cfg.SubnetRoutes) > 0
 
 	// TODO(andrew-d,maisem): we might want to check if we're running in a
 	// container, since, if so, stateful filtering might prevent other
@@ -793,9 +794,6 @@ func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(cfg *router.Confi
 	// have allowed traffic from a Docker container in to Tailscale, since
 	// there wouldn't be an AllowedIP for the container's source IP. So we
 	// don't need to warn in this case.
-	//
-	// cfg.SubnetRoutes contains all subnet routes for the node, including
-	// the default route (0.0.0.0/0 or ::/0) if this node is an exit node.
 	if advertisingRoutes {
 		// Check for the presence of a Docker interface and warn if it's found
 		// on the system.
@@ -909,6 +907,7 @@ func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
 	verified, err := r.reconcileSynologyNetfilterLocked(ctx)
 	if verified && r.synologyHealthErr != nil && r.synologyHealthErr.Resolve(ctx) {
 		r.synologyHealthErr = nil
+		r.updateStatefulFilteringWithDockerWarning(r.synologyNetfilterWant.advertisingRoutes)
 	}
 	return err
 }

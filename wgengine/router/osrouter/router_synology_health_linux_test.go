@@ -6,6 +6,7 @@ package osrouter
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 
 	"tailscale.com/health"
@@ -209,6 +210,110 @@ func TestSynologyNetfilterHealthLatePublicationPreservesNewerError(t *testing.T)
 	r.health.SetRouterHealth(setErr)
 	if got := r.health.RouterHealth(); got != newerErr {
 		t.Fatalf("router health after delayed publication = %v, want %v", got, newerErr)
+	}
+}
+
+func TestSynologyNetfilterHealthRecoversDockerWarning(t *testing.T) {
+	tstest.AssertNotParallel(t)
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		return []netmon.Interface{{
+			Interface: &net.Interface{Index: 1, Name: "docker0"},
+			AltAddrs:  []net.Addr{},
+		}}, nil
+	})
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	probeErr := errors.New("mock DSM table changed")
+	routes := mustCIDRs("0.0.0.0/0")
+	for _, tt := range []struct {
+		name              string
+		beforeAdvertising bool
+		afterAdvertising  bool
+		repair            string
+	}{
+		{name: "sets_on_recovered_advertisement", afterAdvertising: true, repair: "verified"},
+		{name: "clears_on_recovered_withdrawal", beforeAdvertising: true, repair: "verified"},
+		{name: "retains_on_failed_repair", beforeAdvertising: true, repair: "failed"},
+		{name: "retains_on_canceled_verification", beforeAdvertising: true, repair: "canceled"},
+		{name: "retains_on_skipped_repair", beforeAdvertising: true, repair: "skipped"},
+		{name: "retains_on_superseded_config", beforeAdvertising: true, repair: "superseded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, fake, nfr := newSynologyHealthTestRouter(t)
+			cfg := &Config{NetfilterMode: netfilterOn, StatefulFiltering: true}
+			if tt.beforeAdvertising {
+				cfg.SubnetRoutes = routes
+			}
+			if err := r.Set(cfg); err != nil {
+				t.Fatal(err)
+			}
+			hasWarning := func() bool { return r.health.IsUnhealthy(dockerStatefulFilteringWarnable) }
+			if got := hasWarning(); got != tt.beforeAdvertising {
+				t.Fatalf("warning after successful Set = %t, want %t", got, tt.beforeAdvertising)
+			}
+
+			cfg.SubnetRoutes = nil
+			if tt.afterAdvertising {
+				cfg.SubnetRoutes = routes
+			}
+			nfr.hookProbeErr = probeErr
+			setErr := r.Set(cfg)
+			if !errors.Is(setErr, probeErr) {
+				t.Fatalf("Set error = %v, want %v", setErr, probeErr)
+			}
+			r.health.SetRouterHealth(setErr)
+			if got := hasWarning(); got != tt.beforeAdvertising {
+				t.Fatalf("warning after failed Set = %t, want %t", got, tt.beforeAdvertising)
+			}
+
+			ctx := t.Context()
+			var repairErr error
+			switch tt.repair {
+			case "verified":
+				// A repair must use the intent that was passed to Set.
+				cfg.SubnetRoutes = routes
+				if tt.afterAdvertising {
+					cfg.SubnetRoutes = nil
+				}
+			case "failed":
+				repairErr = probeErr
+			case "canceled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				nfr.afterReconcile = cancel
+			case "skipped":
+				cfg.NetfilterMode = netfilterOff
+				setErr = r.Set(cfg)
+				if !errors.Is(setErr, probeErr) {
+					t.Fatalf("off Set error = %v, want %v", setErr, probeErr)
+				}
+				r.health.SetRouterHealth(setErr)
+			case "superseded":
+				fake.routeErr = errors.New("mock distinct routing error")
+				cfg.Routes = mustCIDRs("192.0.2.0/24")
+				setErr = r.Set(cfg)
+				if !errors.Is(setErr, fake.routeErr) || !errors.Is(setErr, probeErr) {
+					t.Fatalf("superseding Set error = %v, want route and firewall failures", setErr)
+				}
+				r.health.SetRouterHealth(setErr)
+			}
+			nfr.hookProbeErr = repairErr
+			if err := r.ReconcileSynologyNetfilter(ctx); !errors.Is(err, repairErr) {
+				t.Fatalf("periodic repair = %v, want %v", err, repairErr)
+			}
+			wantWarning := tt.beforeAdvertising
+			if tt.repair == "verified" {
+				wantWarning = tt.afterAdvertising
+				setErr = nil
+			}
+			if got := r.health.RouterHealth(); got != setErr {
+				t.Fatalf("router health after repair = %v, want %v", got, setErr)
+			}
+			if got := hasWarning(); got != wantWarning {
+				t.Fatalf("Docker warning after repair = %t, want %t", got, wantWarning)
+			}
+		})
 	}
 }
 
