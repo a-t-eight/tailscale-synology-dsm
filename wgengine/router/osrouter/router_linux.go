@@ -109,11 +109,12 @@ type linuxRouter struct {
 	statefulFiltering         bool
 	connmarkEnabled           bool // whether connmark rules are currently enabled
 	netfilterMode             preftype.NetfilterMode
-	synologyNetfilterWant     *synologyNetfilterConfig    // nil unless the current DSM config requests netfilter on
-	synologyUnhooked          *linuxfw.SynologyRuleConfig // prior no-divert state during a pending transition
-	synologyNoDivertPending   bool                        // an unhooked setup has yet to verify
-	synologyTransitionBlocked bool                        // a teardown failed; port events may only retain intent
-	netfilterRepairPending    bool                        // a DSM rule write may have left partial rules
+	synologyNetfilterWant     *synologyNetfilterConfig       // nil unless the current DSM config requests netfilter on
+	synologyUnhooked          *linuxfw.SynologyRuleConfig    // prior no-divert state during a pending transition
+	synologyNoDivertPending   bool                           // an unhooked setup has yet to verify
+	synologyTransitionBlocked bool                           // a teardown failed; port events may only retain intent
+	synologyHealthErr         *health.RecoverableRouterError // sole reconcile failure for the current Set
+	netfilterRepairPending    bool                           // a DSM rule write may have left partial rules
 	netfilterKind             string
 	cgnatMode                 linuxfw.CGNATMode
 	magicsockPortV4           uint16
@@ -407,6 +408,7 @@ func (r *linuxRouter) Close() error {
 	defer r.mu.Unlock()
 	r.closed.Store(true)
 	r.synologyNetfilterWant = nil
+	r.synologyHealthErr = nil
 	if r.unregNetMon != nil {
 		r.unregNetMon()
 	}
@@ -478,6 +480,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	}
 
 	r.synologyNetfilterWant = nil
+	r.synologyHealthErr = nil
 	var netfilterErr error
 	if cfg.NetfilterKind != r.netfilterKind {
 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
@@ -622,7 +625,15 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	if reconcileSynology && netfilterErr == nil {
 		var err error
 		if cfg.NetfilterMode == netfilterOn {
-			err = r.reconcileSynologyNetfilterLocked(context.Background())
+			_, err = r.reconcileSynologyNetfilterLocked(context.Background())
+			var joined interface{ Unwrap() []error }
+			if err != nil && len(errs) == 0 && !errors.As(err, &joined) {
+				// A verified periodic reconciliation can cover this stage
+				// alone. Return the receipt directly so engine publication
+				// and repair can coordinate in either order.
+				r.synologyHealthErr = r.health.NewRecoverableRouterError(err)
+				return r.synologyHealthErr
+			}
 		} else {
 			err = r.setSynologyNoDivertRulesLocked(want)
 		}
@@ -842,7 +853,8 @@ func (r *linuxRouter) updateMagicsockPort(port uint16, network string) error {
 		case r.synologyTransitionBlocked || r.closed.Load():
 			return nil
 		case r.synologyNetfilterWant != nil:
-			return r.reconcileSynologyNetfilterLocked(context.Background())
+			_, err := r.reconcileSynologyNetfilterLocked(context.Background())
+			return err
 		case r.synologyNoDivertPending:
 			return nil
 		case r.netfilterMode == netfilterNoDivert:
@@ -894,7 +906,11 @@ func (r *linuxRouter) usesSynologyIPTables() bool {
 func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.reconcileSynologyNetfilterLocked(ctx)
+	verified, err := r.reconcileSynologyNetfilterLocked(ctx)
+	if verified && r.synologyHealthErr != nil && r.synologyHealthErr.Resolve(ctx) {
+		r.synologyHealthErr = nil
+	}
+	return err
 }
 
 func (r *linuxRouter) appliedSynologyConfig() synologyNetfilterConfig {
@@ -927,20 +943,22 @@ func (r *linuxRouter) synologyRuleConfig(want synologyNetfilterConfig) linuxfw.S
 	}
 }
 
-func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) error {
+// reconcileSynologyNetfilterLocked reports whether it successfully verified
+// the desired firewall state. An inactive router skips verification.
+func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) (verified bool, err error) {
 	want := r.synologyNetfilterWant
 	if r.closed.Load() || want == nil || !r.usesSynologyIPTables() {
-		return nil
+		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 
 	// Finish an in-flight repair even if the calling worker disconnects.
 	rules := r.synologyRuleConfig(*want)
 	r.netfilterRepairPending = true
 	if err := r.nfr.(synologyIPTablesRunner).ReconcileSynologyRules(rules, r.synologyUnhooked); err != nil {
-		return fmt.Errorf("reconciling Synology netfilter: %w", err)
+		return false, fmt.Errorf("reconciling Synology netfilter: %w", err)
 	}
 	if !r.connmarkEnabled {
 		r.enableSrcValidMark()
@@ -949,7 +967,7 @@ func (r *linuxRouter) reconcileSynologyNetfilterLocked(ctx context.Context) erro
 	r.connmarkEnabled = true
 	r.netfilterRepairPending = false
 	r.synologyUnhooked = nil
-	return nil
+	return true, nil
 }
 
 func (r *linuxRouter) setSynologyNoDivertRulesLocked(want synologyNetfilterConfig) error {

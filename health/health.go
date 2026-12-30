@@ -75,6 +75,9 @@ type Tracker struct {
 	sysErr map[Subsystem]error
 	timer  tstime.TimerController
 
+	// routerHealthGeneration advances on each SetRouterHealth publication.
+	routerHealthGeneration uint64
+
 	latestVersion   *tailcfg.ClientVersion // or nil
 	checkForUpdates bool
 	applyUpdates    opt.Bool
@@ -561,7 +564,71 @@ type Change struct {
 // SetRouterHealth sets the state of the wgengine/router.Router.
 //
 // Deprecated: Warnables should be preferred over Subsystem errors.
-func (t *Tracker) SetRouterHealth(err error) { t.setErr(SysRouter, err) }
+func (t *Tracker) SetRouterHealth(err error) {
+	if t.nil() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if recoverable, ok := err.(*RecoverableRouterError); ok && recoverable.tracker == t {
+		if recoverable.generation != t.routerHealthGeneration {
+			return // A newer router health publication superseded this result.
+		}
+		if recoverable.resolved {
+			err = nil
+		}
+	}
+	t.routerHealthGeneration++
+	t.setLocked(SysRouter, err)
+}
+
+// RecoverableRouterError is an individual router configuration failure that
+// the router can independently verify it has repaired. It retains the
+// original error for callers of Set.
+type RecoverableRouterError struct {
+	err     error
+	tracker *Tracker
+
+	generation uint64 // health generation before the configuration result is published
+	resolved   bool   // guarded by tracker.mu
+}
+
+// NewRecoverableRouterError marks a non-nil, independently repairable router
+// failure. Pass the returned error directly to [Tracker.SetRouterHealth].
+// Resolving it before or after publication has the same effect on health.
+func (t *Tracker) NewRecoverableRouterError(err error) *RecoverableRouterError {
+	e := &RecoverableRouterError{err: err}
+	if !t.nil() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		e.tracker = t
+		e.generation = t.routerHealthGeneration
+	}
+	return e
+}
+
+func (e *RecoverableRouterError) Error() string { return e.err.Error() }
+func (e *RecoverableRouterError) Unwrap() error { return e.err }
+
+// Resolve records a verified repair. It clears router health only if this
+// exact failure is still current. It returns false if ctx was canceled before
+// resolution, so a later successful verification may still resolve it.
+func (e *RecoverableRouterError) Resolve(ctx context.Context) bool {
+	t := e.tracker
+	if t == nil {
+		return ctx.Err() == nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	e.resolved = true
+	if t.sysErr[SysRouter] == e {
+		t.setLocked(SysRouter, nil)
+	}
+	return true
+}
 
 // RouterHealth returns the wgengine/router.Router error state.
 //
