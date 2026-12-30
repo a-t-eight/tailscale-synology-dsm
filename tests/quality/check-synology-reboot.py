@@ -195,7 +195,7 @@ class RebootCheckTest(unittest.TestCase):
     def test_dsm_outer_policy_can_return_to_the_builtin_chain(self):
         edge = "-A FORWARD_FIREWALL -j RETURN"
         self.write("ipv4-filter", FILTER.replace(
-            edge, "-A FORWARD_FIREWALL -s 198.51.100.0/24 -j RETURN\n-A FORWARD_FIREWALL -j DROP",
+            edge, "-A FORWARD_FIREWALL -s 203.0.113.0/24 -j RETURN\n-A FORWARD_FIREWALL -j DROP",
         ))
         self.run_check(0, "PASS: IPv4 FORWARD")
 

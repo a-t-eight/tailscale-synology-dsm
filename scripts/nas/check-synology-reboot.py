@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Check private startup and network captures from an attended DSM reboot.
 
-Collect evidence independently using the commands named below. The capture
-provenance, artifact identity, process continuity, and packet traversal
-remain part of the separate attended qualification procedure.
+Collect evidence independently using the commands named below. Verify capture
+provenance, artifact identity, and process continuity during attended qualification.
+The hook check examines placement and unconditional termination. Use independent
+flow tests to establish reachability across overlapping or complementary
+conditional rules and verify packet delivery.
 """
 
 import argparse
