@@ -8,15 +8,14 @@ package linuxfw
 import (
 	"errors"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
 const (
-	ownedV4Filter = synologyFilterPolicies +
+	ownedV4PortRule = "-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n"
+	ownedV4Filter   = synologyFilterPolicies +
 		"-N DEFAULT_INPUT\n-N INPUT_FIREWALL\n-N ts-input\n-N ts-forward\n" +
 		"-A INPUT -j INPUT_FIREWALL\n-A INPUT -j DEFAULT_INPUT\n" +
 		"-A DEFAULT_INPUT -j ts-input\n-A INPUT_FIREWALL -i eth0 -j DROP\n" +
@@ -25,7 +24,7 @@ const (
 		"-A ts-input -i tailscale0 -j ACCEPT\n" +
 		"-A ts-input -s 100.115.92.0/23 ! -i tailscale0 -j RETURN\n" +
 		"-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP\n" +
-		"-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n" +
+		ownedV4PortRule +
 		"-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000\n" +
 		"-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT\n" +
 		"-A ts-forward -s 100.64.0.0/10 -o tailscale0 -j DROP\n" +
@@ -243,14 +242,235 @@ func (p dsmFaultyRuleProvider) Insert(table, chain string, pos int, args ...stri
 	return p.iptablesProvider.Insert(table, chain, pos, args...)
 }
 
+func TestDSMOwnedRulesReplansAfterLateForeignRules(t *testing.T) {
+	const (
+		forwardHook = "-A FORWARD -j ts-forward\n"
+		natHook     = "-A DEFAULT_POSTROUTING -j ts-postrouting\n"
+	)
+	withDocker := func(filter string) string {
+		filter = strings.Replace(filter, "-N ts-input\n", "-N DOCKER-USER\n-N DOCKER-FORWARD\n-N ts-input\n", 1)
+		return strings.Replace(filter, forwardHook, "-A FORWARD -j DOCKER-USER\n-A FORWARD -j DOCKER-FORWARD\n"+forwardHook, 1)
+	}
+	nat := strings.Replace(ownedV4NAT, "-N ts-postrouting\n", "-N LIBVIRT_PRT\n-N ts-postrouting\n", 1)
+	nat = strings.Replace(nat, natHook, "-A DEFAULT_POSTROUTING -j LIBVIRT_PRT\n"+
+		"-A DEFAULT_POSTROUTING -s 192.168.122.0/24 ! -d 192.168.122.0/24 -p tcp -j MASQUERADE\n"+
+		"-A DEFAULT_POSTROUTING -s 192.168.122.0/24 ! -d 192.168.122.0/24 -p udp -j MASQUERADE\n"+natHook, 1)
+	for _, tc := range []struct {
+		name      string
+		driftRead int
+	}{
+		{"before_first_write", 2},
+		{"after_verified_write", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The reads are initial scan, pre-write guard, immediate
+			// readback, and final table recheck.
+			f, cfg := newDSMPartialRuleFixture(t)
+			reads := 0
+			f.runner.ipt4 = &dsmFaultyRuleProvider{
+				iptablesProvider: f.runner.ipt4.(*iptablesProvider),
+				onRead: func() error {
+					reads++
+					if reads == tc.driftRead {
+						f.writeFile(t, "iptables.filter", withDocker(f.read(t, "iptables.filter")))
+						f.writeFile(t, "iptables.nat", nat)
+					}
+					return nil
+				},
+			}
+			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
+				t.Fatalf("repair after late startup updates: %v", err)
+			}
+			if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
+				t.Fatalf("recheck after repair: %v", err)
+			}
+			writes := dsmOwnedWrites(t, f)
+			if len(writes) != 1 || !strings.Contains(writes[0], " -t filter -I ts-input 5 -p udp --dport 41641 ") {
+				t.Fatalf("expected one owned port rule insertion, got %q", writes)
+			}
+
+			// The late Docker and Libvirt rules precede the existing hooks.
+			// Compare all declarations and the exact per-chain ordering.
+			filter := withDocker(strings.Replace(ownedV4Filter, ownedV4PortRule, "-A ts-input -p udp --dport 41641 -j ACCEPT\n", 1))
+			for _, want := range []struct{ table, listing string }{{"filter", filter}, {"nat", nat}} {
+				before, err := decodeSynologyTable(want.table, want.listing)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after, err := decodeSynologyTable(want.table, f.read(t, "iptables."+want.table))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !before.equal(after) {
+					t.Errorf("%s table differs from the expected post-startup rule order", want.table)
+				}
+			}
+		})
+	}
+}
+
+func newDSMPartialRuleFixture(t *testing.T) (dsmMangleFixture, SynologyRuleConfig) {
+	t.Helper()
+	f, cfg := newDSMOwnedRulesFixture(t)
+	f.writeFile(t, "iptables.filter", strings.Replace(ownedV4Filter, ownedV4PortRule, "", 1))
+	return f, cfg
+}
+
+func TestDSMOwnedRulesBoundSnapshotReplans(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		driftRead, wantReads, wantWrites int
+	}{
+		{"before_first_write", 2, 6, 0},
+		{"after_verified_write", 4, 8, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cfg := newDSMPartialRuleFixture(t)
+			const foreign = "-A OUTPUT -p tcp -j ACCEPT\n"
+			reads := 0
+			f.runner.ipt4 = &dsmFaultyRuleProvider{
+				iptablesProvider: f.runner.ipt4.(*iptablesProvider),
+				onRead: func() error {
+					reads++
+					if reads >= tc.driftRead && reads%2 == 0 {
+						current := f.read(t, "iptables.filter")
+						if strings.Contains(current, foreign) {
+							current = strings.Replace(current, foreign, "", 1)
+						} else {
+							current += foreign
+						}
+						f.writeFile(t, "iptables.filter", current)
+					}
+					return nil
+				},
+			}
+			err := f.runner.ReconcileSynologyRules(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "DSM IPv4 filter changed during reconciliation") {
+				t.Fatalf("persistent drift = %v", err)
+			}
+			if reads != tc.wantReads {
+				t.Errorf("persistent drift used %d IPv4 filter reads, want %d", reads, tc.wantReads)
+			}
+			if writes := dsmOwnedWrites(t, f); len(writes) != tc.wantWrites {
+				t.Errorf("persistent drift issued %d writes, want %d: %q", len(writes), tc.wantWrites, writes)
+			}
+		})
+	}
+}
+
+func TestDSMOwnedRulesRefuseUnsafeReplans(t *testing.T) {
+	readFailure := errors.New("mock filter read failure")
+	const foreign = "-A OUTPUT -p tcp -j ACCEPT\n"
+	for _, tc := range []struct {
+		name                  string
+		driftRead, wantWrites int
+		change                func(string) string
+		message               string
+	}{
+		{
+			"foreign_reference", 2, 0,
+			func(s string) string { return s + "-A INPUT_FIREWALL -p udp -j ts-forward\n" },
+			"DSM IPv4 filter changed during reconciliation",
+		},
+		{
+			"unknown_row_after_verified_write", 4, 1,
+			func(s string) string { return s + "-A ts-forward -j DROP\n" },
+			"DSM IPv4 filter changed during reconciliation",
+		},
+		{
+			"ambiguous_hook", 2, 0,
+			func(s string) string { return s + "-A FORWARD -j ts-forward\n" },
+			"duplicate DSM hooks",
+		},
+		{
+			"malformed_table", 2, 0,
+			func(s string) string { return strings.Replace(s, "-P INPUT ACCEPT\n", "", 1) },
+			"rule in undeclared chain INPUT",
+		},
+		{
+			"unreachable_hook", 2, 0,
+			func(s string) string {
+				return strings.Replace(s, "-A FORWARD -j ts-forward\n", "-A FORWARD -j DROP\n-A FORWARD -j ts-forward\n", 1)
+			},
+			"unreachable DSM hook",
+		},
+		{
+			"builtin_policy_change", 2, 0,
+			func(s string) string { return strings.Replace(s, "-P INPUT ACCEPT\n", "-P INPUT DROP\n", 1) },
+			"DSM IPv4 filter changed during reconciliation",
+		},
+		{"read_error", 2, 0, nil, readFailure.Error()},
+		{
+			"during_immediate_readback", 3, 1,
+			func(s string) string { return s + foreign },
+			"did not produce the expected table",
+		},
+		{
+			"before_later_write", 4, 1,
+			func(s string) string { return s + foreign },
+			"DSM IPv4 filter changed during reconciliation",
+		},
+		{
+			"nodivert", 2, 0,
+			func(s string) string { return s + foreign },
+			"DSM IPv4 filter changed during reconciliation",
+		},
+		{
+			"hard_nat_error_after_safe_filter_drift", 4, 1,
+			func(s string) string { return s + foreign },
+			"rule in undeclared chain POSTROUTING",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cfg := newDSMPartialRuleFixture(t)
+			if tc.name == "before_later_write" {
+				filter := f.read(t, "iptables.filter")
+				f.writeFile(t, "iptables.filter", strings.Replace(filter, "-A ts-forward -o tailscale0 -j ACCEPT\n", "", 1))
+			}
+			reads := 0
+			f.runner.ipt4 = &dsmFaultyRuleProvider{
+				iptablesProvider: f.runner.ipt4.(*iptablesProvider),
+				onRead: func() error {
+					reads++
+					if reads != tc.driftRead {
+						return nil
+					}
+					if tc.change == nil {
+						return readFailure
+					}
+					f.writeFile(t, "iptables.filter", tc.change(f.read(t, "iptables.filter")))
+					if tc.name == "hard_nat_error_after_safe_filter_drift" {
+						f.writeFile(t, "iptables.nat", strings.Replace(ownedV4NAT, "-P POSTROUTING ACCEPT\n", "", 1))
+					}
+					return nil
+				},
+			}
+			var err error
+			if tc.name == "nodivert" {
+				err = f.runner.SetSynologyNoDivertRules(cfg)
+			} else {
+				err = f.runner.ReconcileSynologyRules(cfg, nil)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("reconciliation = %v, want error containing %q", err, tc.message)
+			}
+			if reads != tc.driftRead {
+				t.Errorf("unsafe outcome retried after %d reads, got %d reads in total", tc.driftRead, reads)
+			}
+			if writes := dsmOwnedWrites(t, f); len(writes) != tc.wantWrites {
+				t.Errorf("issued %d writes, want %d: %q", len(writes), tc.wantWrites, writes)
+			}
+		})
+	}
+}
+
 func TestDSMOwnedRuleWriteVerification(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		writeErr, concurrent bool
+		name     string
+		writeErr bool
 	}{
 		{name: "success_without_progress"},
 		{name: "partial_port_change", writeErr: true},
-		{name: "external_change_before_write", concurrent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfg := newDSMOwnedRulesFixture(t)
@@ -259,18 +479,11 @@ func TestDSMOwnedRuleWriteVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			failure := errors.New("mock write failed")
-			attempted, reads := 0, 0
+			attempted := 0
 			f.runner.ipt4 = &dsmFaultyRuleProvider{iptablesProvider: provider, onInsert: func() error {
 				attempted++
 				if tc.writeErr {
 					return failure
-				}
-				return nil
-			}, onRead: func() error {
-				reads++
-				if tc.concurrent && reads == 2 {
-					path := filepath.Join(f.dir, "iptables.filter")
-					return os.WriteFile(path, []byte(strings.Replace(ownedV4Filter, "-A INPUT_FIREWALL -i eth0 -j DROP\n", "-A INPUT_FIREWALL -i eth0 -j RETURN\n", 1)), 0600)
 				}
 				return nil
 			}}
@@ -278,11 +491,7 @@ func TestDSMOwnedRuleWriteVerification(t *testing.T) {
 			if err := f.runner.ReconcileSynologyRules(cfg, nil); err == nil || tc.writeErr && !errors.Is(err, failure) {
 				t.Fatalf("port repair = %v", err)
 			}
-			if tc.concurrent {
-				if attempted != 0 || len(dsmOwnedWrites(t, f)) != 0 {
-					t.Fatal("snapshot change allowed a write")
-				}
-			} else if attempted != 1 {
+			if attempted != 1 {
 				t.Fatalf("made %d insertion attempts after retiring the old UDP row", attempted)
 			}
 			f.runner.ipt4 = provider

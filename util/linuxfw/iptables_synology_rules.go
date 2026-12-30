@@ -6,6 +6,7 @@
 package linuxfw
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -149,27 +150,56 @@ type synologyChildPlan struct {
 	known map[string]int
 }
 
+// synologyReconcileAttempt accompanies one netfilter-on plan across all
+// enabled tables. A provider command can mutate a table even if it fails.
+type synologyReconcileAttempt struct {
+	writeAttempted bool
+	recheck        bool // verify a fresh retry even if it needs no writes
+}
+
+// synologySnapshotDrift identifies compatible filter or NAT changes either
+// before the first write or after all writes have been verified.
+type synologySnapshotDrift struct{ error }
+
 // ReconcileSynologyRules verifies all applicable filter and NAT tables and
 // repairs only the differences from want after checking mangle. unhooked
-// supplies the previously configured
-// rules when transitioning from nodivert.
+// supplies the previously configured rules when transitioning from nodivert.
 func (i *iptablesRunner) ReconcileSynologyRules(want SynologyRuleConfig, unhooked *SynologyRuleConfig) error {
-	return i.reconcileSynologyRules(want, unhooked, true)
+	const maxAttempts = 3
+	var err error
+	for n := range maxAttempts {
+		prior := i.synologyRuleState
+		attempt := synologyReconcileAttempt{recheck: n > 0}
+		err = i.reconcileSynologyRules(want, unhooked, &attempt)
+		if _, ok := errors.AsType[synologySnapshotDrift](err); !ok {
+			return err
+		}
+		if !attempt.writeAttempted {
+			// Discard this stale plan's ledger. Keep any verified writes
+			// from a prior attempt so a new plan can recognize them.
+			i.synologyRuleState = prior
+		}
+	}
+	return err
 }
 
 // SetSynologyNoDivertRules configures the children without creating managed
 // hooks or connmark rules. Existing operator attachments stay in place.
 func (i *iptablesRunner) SetSynologyNoDivertRules(want SynologyRuleConfig) error {
-	return i.reconcileSynologyRules(want, nil, false)
+	return i.reconcileSynologyRules(want, nil, nil)
 }
 
-func (i *iptablesRunner) reconcileSynologyRules(want SynologyRuleConfig, unhooked *SynologyRuleConfig, attach bool) error {
+func (i *iptablesRunner) reconcileSynologyRules(want SynologyRuleConfig, unhooked *SynologyRuleConfig, attempt *synologyReconcileAttempt) error {
+	attach := attempt != nil
 	if want.Tunnel == "" || want.CGNAT != CGNATModeDrop && want.CGNAT != CGNATModeReturn {
 		return fmt.Errorf("incomplete DSM child rule configuration")
 	}
 	tables, err := i.readSynologyHooks()
 	if err != nil {
 		return err
+	}
+	for n := range tables {
+		tables[n].attempt = attempt
 	}
 	plans := make(map[string]map[string]int)
 	attachments := i.synologyRuleState.attachments
@@ -250,11 +280,12 @@ func (i *iptablesRunner) reconcileSynologyRules(want SynologyRuleConfig, unhooke
 	}
 
 	if attach && !mangleComplete {
+		attempt.writeAttempted = true
 		if err := i.AddConnmarkSaveRule(); err != nil {
 			return err
 		}
 	}
-	if changed || attach && !mangleComplete {
+	if changed || attach && !mangleComplete || attempt != nil && attempt.recheck {
 		if attach {
 			complete, err := i.CheckSynologyConnmark()
 			if err != nil {
@@ -264,11 +295,18 @@ func (i *iptablesRunner) reconcileSynologyRules(want SynologyRuleConfig, unhooke
 				return fmt.Errorf("DSM connmark rules missing after reconciliation")
 			}
 		}
+		var drift error
 		for _, t := range tables {
-			if err := t.checkUnchanged(); err != nil {
-				return err
+			if err := t.checkSnapshot(attempt != nil); err != nil {
+				if _, ok := errors.AsType[synologySnapshotDrift](err); !ok {
+					return err
+				}
+				if drift == nil {
+					drift = err
+				}
 			}
 		}
+		return drift
 	}
 	return nil
 }
@@ -474,20 +512,51 @@ func (s synologyTableListing) replaceRules(chain string, rows [][]string) {
 }
 
 func (t *synologyHookTable) checkUnchanged() error {
-	reviewed := t.listing
+	return t.checkSnapshot(false)
+}
+
+func (t *synologyHookTable) checkSnapshot(allowReplan bool) error {
 	fresh := *t
 	if err := fresh.read(); err != nil {
 		return err
 	}
-	if !reviewed.equal(fresh.listing) {
-		return fmt.Errorf("DSM %s %s changed during reconciliation", t.family, t.name)
+	if t.listing.equal(fresh.listing) {
+		return nil
 	}
-	return nil
+	err := fmt.Errorf("DSM %s %s changed during reconciliation", t.family, t.name)
+	if allowReplan && t.sameManagedState(&fresh) {
+		return synologySnapshotDrift{err}
+	}
+	return err
+}
+
+// sameManagedState permits unrelated drift only when the managed hook parents
+// and ownership, exact child rows, and builtin policies are still as reviewed.
+// The caller must build a new full plan before issuing any further writes.
+func (t *synologyHookTable) sameManagedState(fresh *synologyHookTable) bool {
+	if !slices.Equal(t.hooks, fresh.hooks) {
+		return false
+	}
+	for _, hook := range t.hooks {
+		if !slices.EqualFunc(t.listing.rules[hook.child], fresh.listing.rules[hook.child], slices.Equal) {
+			return false
+		}
+	}
+	for name, policy := range t.listing.chains {
+		if policy != "-N" && fresh.listing.chains[name] != policy {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *synologyHookTable) mutate(match func(synologyTableListing) bool, change func() error) error {
-	if err := t.checkUnchanged(); err != nil {
+	attempt := t.attempt
+	if err := t.checkSnapshot(attempt != nil && !attempt.writeAttempted); err != nil {
 		return err
+	}
+	if attempt != nil {
+		attempt.writeAttempted = true
 	}
 	if err := change(); err != nil {
 		return err

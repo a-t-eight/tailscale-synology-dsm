@@ -37,6 +37,7 @@ type synologyHookTable struct {
 	name    string
 	hooks   []synologyHook
 	listing synologyTableListing
+	attempt *synologyReconcileAttempt // nil outside netfilter-on reconciliation
 }
 
 func (t *synologyHookTable) read() error {
