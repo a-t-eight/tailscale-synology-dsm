@@ -16,6 +16,11 @@ Planned script groups:
 
 ## NAS tools
 
+- `nas/check-synology-reboot.py` checks captured daemon and worker health,
+  managed IPv4 jump order and the native IPv6 default after reboot. Follow the
+  [r5 offline reboot procedure](../docs/releases/v1.106.7-r5/README.md#offline-reboot-check).
+  Run the fixtures from the control checkout with
+  `python3 -IB tests/quality/check-synology-reboot.py -v`.
 - `nas/check-synology-companion.sh` checks the installed Geminilake companion's
   integration before bootstrap. Run it with Bash on DSM. Read the
   [companion runbook](../docs/runbooks/tailscale-synology-companion.md) for
