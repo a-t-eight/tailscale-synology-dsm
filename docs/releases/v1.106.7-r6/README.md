@@ -1,0 +1,177 @@
+# Synology v1.106.7-r6 shutdown qualification
+
+**Unaccepted source work.** The [candidate input](../../../release/candidates/v1.106.7-r6.yaml)
+pins upstream v1.106.7 and the sealed r5 predecessor. The target DSM 7
+sideload version is `1.106.7-700106168`. The Package Center reference
+uses `1.106.7-720106168`. Keep the verified companion at `1.1.0-4`.
+These identifiers describe planned packages. No package or hardware
+result is implied.
+
+## Why the stop needs a second check
+
+During the prior r4 trial, DSM reported a stopped service. The daemon,
+reconciler and tunnel were gone. Both families still had populated
+`ts-input` and `ts-forward` chains without incoming references. In IPv4
+the fourth jump in `DEFAULT_POSTROUTING` still reached `ts-postrouting`
+after a libvirt jump and two unrelated masquerade rules. Its jump counter
+advanced while the marked MASQUERADE rule stayed at zero. The observation
+shows traversal only.
+
+The ordered synthetic case in `util/linuxfw/iptables_synology_verify_test.go`
+checks the retained rules. It removes 22 owned entries, preserves the
+foreign rules in order and issues no writes on the second cleanup. A separate fixture removes an empty DSM delegate immediately after
+one deletion. This reproduces an exact-table mismatch. A new observation
+is required before recovery can continue. The exercise cannot identify
+the writer of the historical changes.
+
+An [operator trace](https://github.com/telnetdoogie-labs/synology-docker/issues/134#issuecomment-6913634316)
+associates interface events with delayed DSM firewall work on another
+system. A [separate report](https://github.com/tailscale/tailscale/issues/18968#issuecomment-4162648852)
+places Docker masquerade rules under the same DSM parent. These are
+community observations. They do not establish a DSM contract for parent
+names or a maximum settle time. Preserve [Docker](https://docs.docker.com/engine/network/firewall-iptables/)
+and [libvirt](https://libvirt.org/firewall.html) policy. Legacy
+[xtables concurrency limits](https://man7.org/linux/man-pages/man8/xtables-legacy.8.html)
+still apply between observation and a write.
+
+## Interpreting r6
+
+- DSM service status describes processes. A stop can complete even if
+  firewall verification fails. The package reports a separate
+  `synology-netfilter-stopped: clean` or `synology-netfilter-stopped: incomplete`
+  result. An error returned by the DSM router on close also emits the
+  fixed `synology-router-close: incomplete` line, including after normal
+  daemon output is capped. Investigate any error even if a later read
+  looks clean.
+- For a separately authorized check on an already approved r6 installation,
+  the trusted outer bootstrap's `verify-stopped-netfilter` action verifies
+  approval, payload and process state and calls the private, read-only
+  daemon option. A missing, unexpected, timed out or failed result is a
+  hold. No clean verdict authorizes any mutation.
+- The verifier reads active legacy tables in both families and compares
+  two complete observations. It rejects remaining managed rows, references
+  or declarations and ambiguous mark usage. It compares rules in order
+  and ignores counters. Check policy routing, identity, native defaults,
+  forwarding settings, host firewall policy and the companion separately.
+- The existing standalone cleanup path, also used during daemon startup,
+  checks each selected writer's legacy backend and reuses that path. It
+  checks the complete plan and independently verifies the final state. Unknown ownership
+  or unexpected table changes stop the plan. A failure can leave a partial
+  result. Never replay a stale deletion, flush a shared table, delete a DSM
+  parent by name or reset shared sysctls. Generic
+  [tailscaled cleanup](https://github.com/tailscale/tailscale/blob/d2641f8fb86254fe12d145ff57e6846603ef0257/cmd/tailscaled/tailscaled.go#L561-L569)
+  also handles DNS and routing and its exit code alone cannot establish
+  netfilter recovery. The stop verifier never invokes it.
+- Before relinquishing the approved r6 payload, require successful
+  privileged checks immediately after stop and following the settling
+  six-second delay. The delay is a minimum sampling interval. Extend the independent
+  observation beyond the actual DSM event window in the lab.
+
+Removal, an approved reinstall and rollback after a start attempt require
+both clean samples. An unsuccessful start does not prove that networking
+never changed. When the stopped checks fail after that attempt, retain the
+approval and private transaction for attended recovery. Do not erase the
+transaction or attempt another start. Successful transaction completion
+removes the empty parent. Any transaction parent left on r6 blocks the
+upgrade hook. On older versions, a visible entry or listing error blocks
+the upgrade. Only a recognized older layout can defer inspection of a
+root-owned private parent to the required administrator check.
+
+## Upgrading from a prior revision
+
+[DSM calls the new preupgrade script](https://help.synology.com/developer-guide/synology_package/scripts.html)
+after stopping an active old package. It may skip the old stop for an
+already-stopped package. The new hook is a check only. It reads the old
+layout and [old package version](https://help.synology.com/developer-guide/synology_package/script_env_var.html)
+and rejects remaining bootstrap approval or unsafe privilege selection.
+The [package account](https://help.synology.com/developer-guide/privilege/privilege_config.html)
+cannot certify the live firewall or the contents of a private legacy
+transaction directory. Keep a separate privileged check for both.
+
+**An older package does not acquire the r6 stop verifier.** Before
+authorizing approval removal on a prior release, check its manifest,
+root-owned payload, transaction directory and stopped identity over
+independent management access. Confirm recovery media, encrypted backup
+and the uniqueness of the node identity. Review the original running and
+stopped states and require the external comparison below. Repeat after
+any authorized change and immediately before upgrade. An active approval,
+incomplete transaction, unverified network or unexplained change blocks
+progress. The earlier r4 residual NAT case fails this qualification.
+Do not use installation, restart or a forced downgrade to clear it.
+
+### Offline comparison for the reviewed managed host
+
+Use the control worktree on Linux with Python 3.11 or later. The
+`stopped-managed` profile is specific to this trial. It expects exactly
+IPv4 filter, mangle, nat and raw, and IPv6 filter, mangle and raw. The
+three global settings in this trial were all 1. These values document
+observed state. The checker makes no sysctl writes. Preserve the
+default stopped-r3 profile for its original baseline.
+
+Collect two independent, private snapshots with the package stopped.
+Confirm the same boot, network namespace, verified provider paths,
+package and process state, capture times and complete active table
+inventories. Preserve the original foreign policy reference. Confirm all
+commands exited successfully with no diagnostics. Never put raw captures
+under version control.
+
+- For each family and time, place the matching save executable's exact
+  `--version` stdout line immediately before its complete legacy export,
+  without a blank separator. For example, the first line may be
+  `iptables-save v1.8.3 (legacy)` or `ip6tables-save v1.8.3 (legacy)`.
+  [Upstream iptables 1.8.3](https://www.netfilter.org/projects/iptables/downloads.html)
+  can omit the backend suffix from the generated table headers. Do not
+  manually add a legacy label. Use the same provider for both commands.
+  An [unqualified table export](https://man7.org/linux/man-pages/man8/iptables-save.8.html)
+  covers the loaded tables. Check success and completeness independently.
+- For each sysctl snapshot include exactly `net.ipv4.ip_forward`,
+  `net.ipv6.conf.all.forwarding` and `net.ipv4.conf.all.src_valid_mark`
+  as key/value lines. Use six distinct regular files in total.
+
+```bash
+python3 -IB scripts/nas/compare-synology-rollback.py \
+  --profile stopped-managed \
+  --before-ipv4 "$early4" --after-ipv4 "$delayed4" \
+  --before-ipv6 "$early6" --after-ipv6 "$delayed6" \
+  --before-sysctl "$early_settings" --after-sysctl "$delayed_settings"
+```
+
+A zero exit means the supplied ordered snapshots satisfy the profile.
+The comparison cannot prove origin, collection success, elapsed time,
+absence of changes before the first snapshot, or application delivery.
+The original reviewed policy and an independent live check are required.
+
+## 5R source checks on Docker-01
+
+The focused Go selection passed 68 top-level tests and 302 subtests across
+nine packages. The race detector covered 14 of the tests and 55 subtests
+in a separate run. The full linuxfw suite passed. The package tests that
+construct artifacts were outside this source-only run. The bootstrap and
+preupgrade fixtures passed 44 cases each. The offline comparison suite
+passed 21 cases. Independent review repeated the failed-start case and
+checked the correction for interrupted transactions and writer selection.
+These results apply to the working files. A signed stack, patch replay,
+package verification and hardware qualification are separate gates.
+
+## Remaining lab gates
+
+Qualify the stock legacy 1.8.x providers. Verify the absolute save paths
+`/usr/bin/iptables-save` and `/usr/bin/ip6tables-save` as well as the
+effective active daemon writers. The standalone cleanup check cannot
+attest the active router's provider. A machine with `/proc/net/if_inet6`
+and no `/proc/net/ip6_tables_names` cannot pass the stopped gate even if
+startup succeeded. Hold other backends and incomplete inventories for
+separate qualification.
+
+Use matching DSM hardware and a disposable identity. Check vendor save
+headers, provider selection, process visibility, timeouts, approval and
+rollback with startup disabled, clean and interrupted stops, delayed
+reloads and shared Docker and VMM activity. Preserve ordered foreign rules
+and observe startup and exit over time. Qualify a supported uninstall and
+manual reinstall of the exact fallback using only matching lab state.
+Keep the [r5 startup and transit gates](../v1.106.7-r5/README.md#offline-reboot-check),
+including actual forwarded traffic, return path, source translation and
+the intended native IPv6 default.
+
+To set this candidate aside, preserve the separate worktree and continue
+using the pinned r5 source for comparison. No service change is needed.
