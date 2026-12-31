@@ -3,7 +3,7 @@ name: Synology product
 on:
   push:
     branches:
-      - "work/v1.106.7-r5-synology"
+      - "work/v1.106.7-r6-synology"
   pull_request:
     branches:
       - "release/*-synology"
@@ -69,6 +69,7 @@ jobs:
 
           scripts=(
             tool/build-synology-root-bootstrap.sh
+            release/dist/synology/files/scripts/preupgrade
             release/dist/synology/files/scripts/start-stop-status
             release/dist/synology/files/scripts/tailscale-netfilter-reconciler
             release/dist/synology/files/scripts/tailscale-synology-bootstrap
@@ -78,6 +79,7 @@ jobs:
           for script in "${scripts[@]}"; do
             bash -n "$script"
           done
+          sh -n release/dist/synology/files/scripts/preupgrade
           shellcheck --severity=style "${scripts[@]}"
 
           for script in "${synology_tests[@]}"; do
