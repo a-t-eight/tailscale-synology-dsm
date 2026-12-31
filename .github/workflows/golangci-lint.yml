@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -32,6 +31,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Prepare pull request diff
+        id: pr-diff
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Missing or invalid pull request commit SHA." >&2
+            exit 1
+          fi
+          parents=$(git rev-list --parents -n 1 HEAD)
+          if [[ "$parents" != "$GITHUB_SHA $PR_BASE_SHA $PR_HEAD_SHA" ]]; then
+            echo "Checkout does not match the event pull request test merge." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$PR_BASE_SHA" "$GITHUB_SHA"; then
+            echo "Pull request base is not available as an ancestor of the test merge." >&2
+            exit 1
+          fi
+          git diff --no-ext-diff --no-textconv --no-color "$PR_BASE_SHA" "$GITHUB_SHA" -- > .git/golangci-pr.diff
+          printf 'args=--new-from-patch=.git/golangci-pr.diff\n' >> "$GITHUB_OUTPUT"
 
       # setup-go's own cache is disabled because its key collides with the
       # one used by the CodeQL workflow, whose saved build cache lacks the
@@ -58,11 +83,11 @@ jobs:
         with:
           version: v2.14.0
 
-          # Show only new issues if it's a pull request.
-          only-new-issues: true
+          # Use the verified local diff on pull requests to avoid API diff limits.
+          only-new-issues: ${{ github.event_name != 'pull_request' }}
 
           # Loading packages with a cold cache takes a while:
-          args: --timeout=10m
+          args: --timeout=10m ${{ steps.pr-diff.outputs.args }}
 
       - name: Save Go cache
         # Save even on lint failure, but only on main and only once per
