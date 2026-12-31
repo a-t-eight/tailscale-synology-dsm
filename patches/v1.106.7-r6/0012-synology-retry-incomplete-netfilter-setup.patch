@@ -1,7 +1,7 @@
 From 4d31ddf007e934018ce6c766d1e08b0587b01b29 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:52:21 +1100
-Subject: [PATCH 12/34] synology: retry incomplete netfilter setup
+Subject: [PATCH 12/36] synology: retry incomplete netfilter setup
 
 Updates #16
 

@@ -1,7 +1,7 @@
 From 05154c902675b8aa522aa71a88ad94f7d754e3c9 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 17:43:57 +1100
-Subject: [PATCH 18/34] synology: probe exact startup rules and verify
+Subject: [PATCH 18/36] synology: probe exact startup rules and verify
  temporary chain removal
 
 Check required tables through the selected provider with a bounded wait.

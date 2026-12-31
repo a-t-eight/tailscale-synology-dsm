@@ -32,3 +32,5 @@
 0032-linuxfw-preserve-unmanaged-Synology-netfilter-state-.patch
 0033-synology-check-routing-dependencies-before-stop-clea.patch
 0034-synology-wait-for-netfilter-to-settle-during-teardow.patch
+0035-synology-use-shell-safe-netfilter-subtest-names.patch
+0036-ci-lint-pull-requests-against-the-verified-local-dif.patch

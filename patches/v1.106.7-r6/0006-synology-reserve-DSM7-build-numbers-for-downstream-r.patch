@@ -1,7 +1,7 @@
 From 73e01ac9e07bd2495521894d915cedc286b0f8e2 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Mon, 28 Dec 2026 21:57:15 +1100
-Subject: [PATCH 06/34] synology: reserve DSM7 build numbers for downstream
+Subject: [PATCH 06/36] synology: reserve DSM7 build numbers for downstream
  revisions
 
 Use the pinned stock DSM prefix with 100 + 9*patch + revision - 1 for stable DSM7 and DSM7.2 candidates. Verify the upstream numbering before packaging, share the result between INFO and the filename, and keep DSM6 stock numbering.

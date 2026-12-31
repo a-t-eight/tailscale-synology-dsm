@@ -1,0 +1,163 @@
+From e7b55cefdf2c9cec4917710b210e4b9dc9424473 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 15:53:41 +1100
+Subject: [PATCH 35/36] synology: use shell-safe netfilter subtest names
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology_netfilter_stop_test.go           | 30 +++++++++----------
+ util/linuxfw/iptables_synology_settle_test.go | 20 ++++++-------
+ 2 files changed, 25 insertions(+), 25 deletions(-)
+
+diff --git a/cmd/tailscaled/synology_netfilter_stop_test.go b/cmd/tailscaled/synology_netfilter_stop_test.go
+index 0dfaa35a80f1f46012ea075f63783a9666aa5ec7..586d2ae1e9f35e73c59036dc3bba1cc17123cb02 100644
+--- a/cmd/tailscaled/synology_netfilter_stop_test.go
++++ b/cmd/tailscaled/synology_netfilter_stop_test.go
+@@ -40,7 +40,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 		wantStderr  string
+ 	}{
+ 		{
+-			name: "ordinary daemon flags",
++			name: "ordinary_daemon_flags",
+ 			argv: []string{"--cleanup"},
+ 		},
+ 		{
+@@ -56,23 +56,23 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "settled without authorization", argv: []string{settleFlag}, denied: true,
++			name: "settled_without_authorization", argv: []string{settleFlag}, denied: true,
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "settled without verifier", argv: []string{settleFlag}, unavailable: true,
++			name: "settled_without_verifier", argv: []string{settleFlag}, unavailable: true,
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "settled with inline value", argv: []string{settleFlag + "=1"},
++			name: "settled_with_inline_value", argv: []string{settleFlag + "=1"},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "settled with single dash", argv: []string{"-verify-synology-netfilter-settled"},
++			name: "settled_with_single_dash", argv: []string{"-verify-synology-netfilter-settled"},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "both verification flags", argv: []string{flag, settleFlag},
++			name: "both_verification_flags", argv: []string{flag, settleFlag},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+@@ -80,7 +80,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "non-DSM or non-root", argv: []string{flag}, denied: true,
++			name: "non_DSM_or_non_root", argv: []string{flag}, denied: true,
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
+ 		},
+ 		{
+@@ -88,27 +88,27 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "following cleanup flag", argv: []string{"--cleanup", flag},
++			name: "following_cleanup_flag", argv: []string{"--cleanup", flag},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "preceding cleanup flag", argv: []string{flag, "--cleanup"},
++			name: "preceding_cleanup_flag", argv: []string{flag, "--cleanup"},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "inline argument", argv: []string{"--cleanup", flag + "=synthetic"},
++			name: "inline_argument", argv: []string{"--cleanup", flag + "=synthetic"},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "single dash", argv: []string{"-verify-synology-netfilter-stopped"},
++			name: "single_dash", argv: []string{"-verify-synology-netfilter-stopped"},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "following separator", argv: []string{"--cleanup", "--", flag},
++			name: "following_separator", argv: []string{"--cleanup", "--", flag},
+ 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+ 		},
+ 		{
+-			name: "can't write status", argv: []string{flag}, stdoutErr: true,
++			name: "cannot_write_status", argv: []string{flag}, stdoutErr: true,
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantStderr: incomplete,
+ 		},
+ 	} {
+@@ -181,8 +181,8 @@ func TestSynologyNetfilterStopCommandPreservesCLIArguments(t *testing.T) {
+ 		binary   string
+ 		forceCLI string
+ 	}{
+-		{name: "CLI basename", binary: "tailscale"},
+-		{name: "forced CLI", binary: "tailscaled", forceCLI: "true"},
++		{name: "CLI_basename", binary: "tailscale"},
++		{name: "forced_CLI", binary: "tailscaled", forceCLI: "true"},
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			t.Setenv("TS_BE_CLI", tt.forceCLI)
+diff --git a/util/linuxfw/iptables_synology_settle_test.go b/util/linuxfw/iptables_synology_settle_test.go
+index d69a8316e7585bc4b883eff1247f90b268ef97e9..a5afb73bc4f3506d81b4ecd430c6550b836ac086 100644
+--- a/util/linuxfw/iptables_synology_settle_test.go
++++ b/util/linuxfw/iptables_synology_settle_test.go
+@@ -26,41 +26,41 @@ func TestSynologyNetfilterSettled(t *testing.T) {
+ 		wantErr         string
+ 	}{
+ 		{
+-			name: "counter and timestamp changes", wantCalls: 11, wantDuration: 10 * time.Second,
++			name: "counter_and_timestamp_changes", wantCalls: 11, wantDuration: 10 * time.Second,
+ 		},
+ 		{
+-			name: "late IPv6 policy change", change: "policy", firstChange: 8,
++			name: "late_IPv6_policy_change", change: "policy", firstChange: 8,
+ 			wantCalls: 18, wantDuration: 17 * time.Second,
+ 		},
+ 		{
+-			name: "temporary change between the old two samples", change: "order", firstChange: 4, lastChange: 4,
++			name: "temporary_change_between_the_old_two_samples", change: "order", firstChange: 4, lastChange: 4,
+ 			wantCalls: 15, wantDuration: 14 * time.Second,
+ 		},
+ 		{
+-			name: "foreign chain declaration", change: "declaration", firstChange: 4,
++			name: "foreign_chain_declaration", change: "declaration", firstChange: 4,
+ 			wantCalls: 14, wantDuration: 13 * time.Second,
+ 		},
+ 		{
+-			name: "active table inventory change", change: "table", firstChange: 4,
++			name: "active_table_inventory_change", change: "table", firstChange: 4,
+ 			wantCalls: 14, wantDuration: 13 * time.Second,
+ 		},
+ 		{
+-			name: "cadence interruption", longObservation: 10, wantCalls: 20, wantDuration: 23 * time.Second,
++			name: "cadence_interruption", longObservation: 10, wantCalls: 20, wantDuration: 23 * time.Second,
+ 		},
+ 		{
+-			name: "clean churn until deadline", change: "churn", wantCalls: 30, wantDuration: 30 * time.Second,
++			name: "clean_churn_until_deadline", change: "churn", wantCalls: 30, wantDuration: 30 * time.Second,
+ 			wantErr: "did not settle",
+ 		},
+ 		{
+-			name: "residue after old settling delay", change: "residue", firstChange: 8,
++			name: "residue_after_old_settling_delay", change: "residue", firstChange: 8,
+ 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "Tailscale chain declaration remains",
+ 		},
+ 		{
+-			name: "invalid observation", change: "malformed", firstChange: 8,
++			name: "invalid_observation", change: "malformed", firstChange: 8,
+ 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "malformed or incomplete",
+ 		},
+ 		{
+-			name: "provider diagnostic", change: "provider", firstChange: 8,
++			name: "provider_diagnostic", change: "provider", firstChange: 8,
+ 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "cannot read synthetic provider",
+ 		},
+ 	} {

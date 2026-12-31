@@ -1,7 +1,7 @@
 From ee4d1f74e323ba099e5d53a311b99faa0d4acdb9 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 17:44:13 +1100
-Subject: [PATCH 20/34] router: reconcile the effective DSM firewall
+Subject: [PATCH 20/36] router: reconcile the effective DSM firewall
  configuration
 
 Retain desired per-family ports independently of verified writes.

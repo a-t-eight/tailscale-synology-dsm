@@ -1,7 +1,7 @@
 From bd1012663391ba5e47e5caa497cec70001deb9e7 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Thu, 31 Dec 2026 13:37:33 +1100
-Subject: [PATCH 31/34] ci: include r6 Synology package fixtures
+Subject: [PATCH 31/36] ci: include r6 Synology package fixtures
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
 ---

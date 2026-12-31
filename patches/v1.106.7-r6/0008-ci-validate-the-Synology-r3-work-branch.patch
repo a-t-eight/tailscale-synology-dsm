@@ -1,7 +1,7 @@
 From 2bd02736ef1a5347f4d737d2c09490e0da418d03 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:30:37 +1100
-Subject: [PATCH 08/34] ci: validate the Synology r3 work branch
+Subject: [PATCH 08/36] ci: validate the Synology r3 work branch
 
 Run the Synology product workflow on r3 work pushes and cover the
 daemon's local API package in the focused Go tests.

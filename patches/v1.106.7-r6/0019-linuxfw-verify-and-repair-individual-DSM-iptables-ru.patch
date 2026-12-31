@@ -1,7 +1,7 @@
 From 9cce087c03641d489e90f146f2dd17cb88fefbc9 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 17:44:07 +1100
-Subject: [PATCH 19/34] linuxfw: verify and repair individual DSM iptables
+Subject: [PATCH 19/36] linuxfw: verify and repair individual DSM iptables
  rules
 
 Derive the ordered child rules and mark transfers from the intended

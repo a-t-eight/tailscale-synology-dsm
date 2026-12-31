@@ -1,7 +1,7 @@
 From 0f81027f5a7ad7f494e646abf8771fa93ec0efa0 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Thu, 31 Dec 2026 13:37:30 +1100
-Subject: [PATCH 26/34] synology: set DSM package revision for r6
+Subject: [PATCH 26/36] synology: set DSM package revision for r6
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
 ---
