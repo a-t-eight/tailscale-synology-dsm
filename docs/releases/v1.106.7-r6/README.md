@@ -7,6 +7,11 @@ uses `1.106.7-720106168`. Keep the verified companion at `1.1.0-4`.
 These identifiers describe planned packages. No package or hardware
 result is implied.
 
+See the [5R-G through 5R-L correction record](CORRECTIONS.md) for the
+current source checkpoint. The [vendor analysis](RESEARCH.md) documents
+why the previous 31-commit checkpoint required changes. Its patch digests
+and line numbers refer to that earlier checkpoint.
+
 ## Why the stop needs a second check
 
 During the prior r4 trial, DSM reported a stopped service. The daemon,
@@ -17,12 +22,14 @@ after a libvirt jump and two unrelated masquerade rules. Its jump counter
 advanced while the marked MASQUERADE rule stayed at zero. The observation
 shows traversal only.
 
-The ordered synthetic case in `util/linuxfw/iptables_synology_verify_test.go`
-checks the retained rules. It removes 22 owned entries, preserves the
-foreign rules in order and issues no writes on the second cleanup. A separate fixture removes an empty DSM delegate immediately after
-one deletion. This reproduces an exact-table mismatch. A new observation
-is required before recovery can continue. The exercise cannot identify
-the writer of the historical changes.
+The ordered fixture in `util/linuxfw/iptables_synology_verify_test.go`
+models the retained residue. The provider fixture in
+`util/linuxfw/iptables_synology_prune_test.go` also starts with the
+running topology. It checks automatic removal of seven empty DSM parents,
+the two shared parents that must survive, optional IPv6 NAT, interruption
+before or after each deletion, and recovery from a fresh observation.
+An unrelated table change still stops the current plan. These fixtures
+cannot identify the writer of the historical changes.
 
 An [operator trace](https://github.com/telnetdoogie-labs/synology-docker/issues/134#issuecomment-6913634316)
 associates interface events with delayed DSM firewall work on another
@@ -62,13 +69,16 @@ still apply between observation and a write.
   [tailscaled cleanup](https://github.com/tailscale/tailscale/blob/d2641f8fb86254fe12d145ff57e6846603ef0257/cmd/tailscaled/tailscaled.go#L561-L569)
   also handles DNS and routing and its exit code alone cannot establish
   netfilter recovery. The stop verifier never invokes it.
-- Before relinquishing the approved r6 payload, require successful
-  privileged checks immediately after stop and following the settling
-  six-second delay. The delay is a minimum sampling interval. Extend the independent
-  observation beyond the actual DSM event window in the lab.
+- Before relinquishing the approved r6 payload, the bootstrap uses a
+  separate settled verdict. Each observation checks two complete reads.
+  It requires at least 11 matching observations over at least ten seconds.
+  A different clean observation or a gap over three seconds restarts
+  the interval. Incomplete evidence, residue or an expired 30-second
+  deadline blocks the operation. The outer command has a 35-second
+  watchdog. Recheck over a longer interval in the lab.
 
 Removal, an approved reinstall and rollback after a start attempt require
-both clean samples. An unsuccessful start does not prove that networking
+the settled verdict. An unsuccessful start does not prove that networking
 never changed. When the stopped checks fail after that attempt, retain the
 approval and private transaction for attended recovery. Do not erase the
 transaction or attempt another start. Successful transaction completion
@@ -76,6 +86,12 @@ removes the empty parent. Any transaction parent left on r6 blocks the
 upgrade hook. On older versions, a visible entry or listing error blocks
 the upgrade. Only a recognized older layout can defer inspection of a
 root-owned private parent to the required administrator check.
+
+When starting a stopped package, the [routing preflight](CORRECTIONS.md#routing-when-starting-a-stopped-package)
+checks reserved policy priorities, aliases, table 52, per-link forwarding
+and native IPv6 defaults. A hold can occur before a write or after a
+partial setup. Inspect the host state over independent management access
+before deciding how to recover. Do not retry automatically.
 
 ## Upgrading from a prior revision
 
@@ -141,7 +157,7 @@ The comparison cannot prove origin, collection success, elapsed time,
 absence of changes before the first snapshot, or application delivery.
 The original reviewed policy and an independent live check are required.
 
-## 5R source checks on Docker-01
+## Earlier 5R-F source checks on Docker-01
 
 The focused Go selection passed 68 top-level tests and 302 subtests across
 nine packages. The race detector covered 14 of the tests and 55 subtests
@@ -150,8 +166,8 @@ construct artifacts were outside this source-only run. The bootstrap and
 preupgrade fixtures passed 44 cases each. The offline comparison suite
 passed 21 cases. Independent review repeated the failed-start case and
 checked the correction for interrupted transactions and writer selection.
-These results apply to the working files. A signed stack, patch replay,
-package verification and hardware qualification are separate gates.
+These results describe the previous source checkpoint. See the
+[correction record](CORRECTIONS.md) for the current tests and replay.
 
 ## Remaining lab gates
 
