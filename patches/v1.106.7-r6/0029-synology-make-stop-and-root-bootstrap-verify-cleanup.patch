@@ -1,0 +1,916 @@
+From 50a8e3f88e357f262d0d5836df1fff9757f82de4 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 13:37:33 +1100
+Subject: [PATCH 29/31] synology: make stop and root bootstrap verify cleanup
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology/files/scripts/start-stop-status  |  75 ++++-
+ .../scripts/tailscale-synology-bootstrap      | 158 ++++++++++-
+ .../synology/tests/root-bootstrap-test.sh     | 268 ++++++++++++++++--
+ .../tests/start-stop-definitions-test.sh      |  72 +++++
+ tool/build-synology-root-bootstrap.sh         |   4 +-
+ 5 files changed, 529 insertions(+), 48 deletions(-)
+
+diff --git a/release/dist/synology/files/scripts/start-stop-status b/release/dist/synology/files/scripts/start-stop-status
+index fe1aabe54683c615f9caf5d9aa86f784b3823819..50b53a3330ed0f4192596eb863f865f9fee3c930 100755
+--- a/release/dist/synology/files/scripts/start-stop-status
++++ b/release/dist/synology/files/scripts/start-stop-status
+@@ -145,7 +145,14 @@ start_daemon() {
+ 
+     ts="$(date --iso-8601=second)"
+     echo "${ts} Starting ${SERVICE_NAME} with: ${SERVICE_COMMAND}" >"${LOG_FILE}"
+-    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '1,200p;201s,.*,[further tailscaled logs suppressed],p;d' >>"${LOG_FILE}" &
++    # Preserve the single fixed router Close diagnostic after the log cap.
++    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '
++        1,200 { p; d; }
++        201i\
++[further tailscaled logs suppressed]
++        /^synology-router-close: incomplete$/p
++        d
++    ' >>"${LOG_FILE}" &
+     # We pipe tailscaled's output to sed, so "$!" retrieves the PID of sed not tailscaled.
+     # Use jobs -p to retrieve the PID of the most recent process group leader.
+     jobs -p >"${PID_FILE}"
+@@ -170,6 +177,7 @@ stop_daemon() {
+ 
+         if [ "${current_pid}" = "${pid}" ]; then
+             kill -KILL -- "${pid}" >>"${LOG_FILE}" 2>&1 || true
++            wait_for_status 1 || return 1
+         fi
+     fi
+ 
+@@ -390,6 +398,36 @@ bootstrap_is_current() {
+     return 0
+ }
+ 
++run_stopped_netfilter_check() {
++    local path
++    local -x PATH="/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
++
++    [ "$(id -u 2>/dev/null)" = "0" ] || return 1
++    [ "${PKG_ROOT}" = "/var/packages/Tailscale" ] || return 1
++    for path in /var /var/packages "${PKG_ROOT}" "${PKG_ROOT}/scripts"; do
++        [ -d "${path}" ] && secure_root_path "${path}" || return 1
++    done
++    secure_root_regular_file "${BOOTSTRAP_SCRIPT}" 755 || return 1
++
++    TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PKG_ROOT}" \
++        "${BOOTSTRAP_SCRIPT}" verify-stopped-netfilter
++}
++
++report_stopped_netfilter() {
++    [ "${SYNOPKG_DSM_VERSION_MAJOR}" = "7" ] || return 0
++
++    if run_stopped_netfilter_check >/dev/null 2>&1; then
++        printf 'synology-netfilter-stopped: clean\n' >&2
++    else
++        printf 'synology-netfilter-stopped: incomplete\n' >&2
++    fi
++}
++
++stop_failed_start() {
++    stop_daemon
++    report_stopped_netfilter
++}
++
+ log_bootstrap_required() {
+     log_message NOTICE \
+         "Tailscale is installed but requires administrator bootstrap."
+@@ -1606,17 +1644,17 @@ start_service() {
+     if ! wait_for_status 0; then
+         log_message ERROR \
+             "tailscaled did not remain running after startup"
+-        stop_daemon
++        stop_failed_start
+         return 1
+     fi
+ 
+     if ! wait_for_localapi; then
+-        stop_daemon
++        stop_failed_start
+         return 1
+     fi
+ 
+     if ! start_reconciler; then
+-        stop_daemon
++        stop_failed_start
+         return 1
+     fi
+ 
+@@ -1624,30 +1662,37 @@ start_service() {
+ }
+ 
+ 
+-case $1 in
+-start)
+-    start_service
+-    exit $?
+-    ;;
+-stop)
+-    STOP_STATUS=0
++stop_service() {
++    local stop_status=0
+ 
+     if [ "$(id -u 2>/dev/null)" = "0" ]; then
+         stop_reconciler ||
+-            STOP_STATUS=1
++            stop_status=1
+     fi
+ 
+     if daemon_status; then
+         stop_daemon ||
+-            STOP_STATUS=1
++            stop_status=1
+     fi
+ 
+     if [ "$(id -u 2>/dev/null)" = "0" ]; then
+         cleanup_reconciler_runtime_dir ||
+-            STOP_STATUS=1
++            stop_status=1
+     fi
+ 
+-    exit "${STOP_STATUS}"
++    report_stopped_netfilter
++    return "${stop_status}"
++}
++
++
++case $1 in
++start)
++    start_service
++    exit $?
++    ;;
++stop)
++    stop_service
++    exit $?
+     ;;
+ status)
+     service_status
+diff --git a/release/dist/synology/files/scripts/tailscale-synology-bootstrap b/release/dist/synology/files/scripts/tailscale-synology-bootstrap
+index 149e5dbea45078c11b5cf9b7543b2e472eee1008..6033d93653377b6209a020ba788b060e73037cf5 100755
+--- a/release/dist/synology/files/scripts/tailscale-synology-bootstrap
++++ b/release/dist/synology/files/scripts/tailscale-synology-bootstrap
+@@ -31,13 +31,15 @@ SYNOPKG_TIMEOUT_SECONDS="${TAILSCALE_SYNOLOGY_SYNOPKG_TIMEOUT_SECONDS:-60}"
+ TARGET_ANCESTOR_STOP="${TAILSCALE_SYNOLOGY_TARGET_ANCESTOR_STOP:-/}"
+ PROC_ROOT="/proc"
+ 
+-if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
++if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ] &&
++    [ "${BASH_SOURCE[0]}" != "$0" ]; then
+     PROC_ROOT="${TAILSCALE_SYNOLOGY_PROC_ROOT:-/proc}"
+ fi
+ 
+ STATE_SCHEMA="2"
+ MANIFEST_SCHEMA="tailscale-synology-root-payload-v1"
+ ROLLBACK_ARMED=0
++START_ATTEMPTED=0
+ TRANSACTION_DIR=""
+ STAGED_TEMP=""
+ PREVIOUS_MODE="package"
+@@ -568,7 +570,7 @@ inventory_target_payload() {
+ }
+ 
+ verify_promoted_target_payload() {
+-    require_root_identity "${RESOLVED_TARGET}"
++    require_trusted_safe_directory "${RESOLVED_TARGET}"
+     inventory_target_payload root
+ }
+ 
+@@ -676,6 +678,113 @@ stop_package() {
+     die "tailscaled did not stop"
+ }
+ 
++verify_package_processes_stopped() {
++    local process
++    local stat_line
++    local fields
++    local field
++    local state
++    local flags
++    local process_name
++    local arg
++    local has_argv
++
++    # A missing PID file does not prove that either package process exited.
++    [ -r "${PROC_ROOT}/self/stat" ] || return 1
++    for process in "${PROC_ROOT}"/[0-9]*; do
++        [ -d "${process}" ] || continue
++        if ! IFS= read -r stat_line <"${process}/stat"; then
++            [ ! -d "${process}" ] && continue
++            return 1
++        fi
++
++        # /proc/PID/stat's command name can contain spaces and parentheses.
++        # The fields after its closing parenthesis begin with state and flags
++        # is the seventh field in that remainder. PF_KTHREAD is 0x00200000.
++        fields="${stat_line##*) }"
++        state="${fields%% *}"
++        for ((field = 1; field < 7; field++)); do
++            fields="${fields#* }"
++        done
++        flags="${fields%% *}"
++        [[ "${state}" = [A-Za-z] && "${flags}" =~ ^[0-9]+$ ]] || return 1
++        if [ "${state}" = "Z" ] || (( (10#${flags} & 0x00200000) != 0 )); then
++            continue
++        fi
++
++        process_name="${stat_line%") "*}"
++        [ "${process_name#*(}" != "tailscaled" ] || return 1
++
++        # The reconciler is a script and its executable is the interpreter.
++        # Check the launch arguments as well as the kernel's process name.
++        has_argv=0
++        if ! {
++            while IFS= read -r -d '' arg; do
++                has_argv=1
++                case "${arg}" in
++                "${PACKAGE_TARGET}/bin/tailscaled"|"${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler")
++                    return 1
++                    ;;
++                esac
++            done
++        } <"${process}/cmdline"; then
++            [ ! -d "${process}" ] && continue
++            return 1
++        fi
++        if [ "${has_argv}" -eq 0 ] && [ -d "${process}" ]; then
++            # It may have exited since reading stat. A live user process
++            # without readable launch arguments leaves the result unknown.
++            if IFS= read -r stat_line <"${process}/stat" &&
++                [[ "${stat_line##*) }" = "Z "* ]]; then
++                continue
++            fi
++            [ ! -d "${process}" ] || return 1
++        fi
++    done
++}
++
++verify_stopped_netfilter() (
++    set -o pipefail
++
++    bootstrap_is_current || return 1
++    verify_package_processes_stopped 2>/dev/null || return 1
++
++    # Compare the complete byte stream and require the command's zero exit
++    # status. Any stderr is marked separately and makes the comparison fail.
++    PATH=/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin \
++        /usr/bin/timeout -k 2 15 "${PACKAGE_TARGET}/bin/tailscaled" \
++        --verify-synology-netfilter-stopped \
++        2> >(sed 's/^/stderr: /') | \
++        cmp -s - <(printf 'synology-netfilter-stopped: clean\n') || return 1
++
++    verify_package_processes_stopped 2>/dev/null
++)
++
++verify_settled_stopped_netfilter() {
++    verify_stopped_netfilter || {
++        log_message ERROR "synology-netfilter-stopped: incomplete (first sample)" >&2
++        return 1
++    }
++    # DSM interface handlers can update the firewall after synopkg returns.
++    sleep 6 || {
++        log_message ERROR "synology-netfilter-stopped: incomplete (settling delay interrupted)" >&2
++        return 1
++    }
++    verify_stopped_netfilter || {
++        log_message ERROR "synology-netfilter-stopped: incomplete (second sample)" >&2
++        return 1
++    }
++    log_message INFO "synology-netfilter-stopped: clean (two samples)"
++}
++
++verify_stopped_netfilter_action() {
++    require_root
++    require_outer_mutation_entrypoint
++    validate_dsm
++    verify_stopped_netfilter || die "synology-netfilter-stopped: incomplete"
++    printf 'synology-netfilter-stopped: clean\n'
++}
++
+ transaction_root_is_clear() {
+     local entry
+ 
+@@ -889,6 +998,13 @@ cleanup_transaction() {
+     TRANSACTION_DIR=""
+ }
+ 
++finish_transaction() {
++    cleanup_transaction || return 1
++    ROLLBACK_ARMED=0
++    trap - EXIT
++    rmdir -- "${TRANSACTION_ROOT}"
++}
++
+ restore_transaction() {
+     local state_present
+     local previous_mode
+@@ -897,6 +1013,9 @@ restore_transaction() {
+     bootstrap_test_checkpoint before-rollback-restore \
+         "${TRANSACTION_DIR}" || return 1
+     run_synopkg_with_timeout stop "${PACKAGE_NAME}" >/dev/null || return 1
++    if [ "${START_ATTEMPTED}" = "1" ]; then
++        verify_settled_stopped_netfilter || return 1
++    fi
+     require_trusted_regular_file "${TRANSACTION_DIR}/privilege" 600
+     install_privilege "${TRANSACTION_DIR}/privilege" || return 1
+ 
+@@ -934,8 +1053,7 @@ restore_transaction() {
+         rm -f -- "${STAGED_TEMP}" || return 1
+         STAGED_TEMP=""
+     fi
+-    cleanup_transaction || return 1
+-    ROLLBACK_ARMED=0
++    finish_transaction
+ }
+ 
+ rollback_on_exit() {
+@@ -945,13 +1063,15 @@ rollback_on_exit() {
+     if [ "${ROLLBACK_ARMED}" = "1" ]; then
+         log_message ERROR "bootstrap failed; restoring the private transaction"
+         if ! restore_transaction; then
+-            log_message ERROR "automatic rollback failed; retained ${TRANSACTION_DIR}"
++            log_message ERROR "automatic rollback failed; retained ${TRANSACTION_DIR:-${TRANSACTION_ROOT}}"
+         fi
+     fi
+     exit "${status}"
+ }
+ 
+ install_action() {
++    local replacing_approved_root=0
++
+     require_root
+     require_outer_mutation_entrypoint
+     validate_dsm
+@@ -960,8 +1080,16 @@ install_action() {
+     parse_root_payload_manifest
+     verify_outer_payload
+     inventory_target_payload any
++    if cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"; then
++        bootstrap_is_current || die "matching trusted root approval is required before reinstallation"
++        replacing_approved_root=1
++    fi
+     stop_package
++    if [ "${replacing_approved_root}" = "1" ]; then
++        verify_settled_stopped_netfilter || exit 1
++    fi
+ 
++    transaction_root_is_clear
+     parse_root_payload_manifest
+     verify_outer_payload
+     inventory_target_payload any
+@@ -984,6 +1112,7 @@ install_action() {
+         die "privilege checkpoint failed"
+     install_privilege "${ROOT_TEMPLATE}" || die "cannot install root privilege manifest"
+     bootstrap_is_current || die "bootstrap state validation failed"
++    START_ATTEMPTED=1
+     start_and_verify || die "root package startup validation failed"
+ 
+     bootstrap_test_checkpoint before-legacy-cleanup ||
+@@ -991,9 +1120,7 @@ install_action() {
+     remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
+     bootstrap_test_checkpoint before-transaction-cleanup ||
+         die "transaction cleanup checkpoint failed"
+-    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
+-    ROLLBACK_ARMED=0
+-    trap - EXIT
++    finish_transaction || die "cannot remove the completed bootstrap transaction"
+     log_message INFO "root runtime bootstrap completed"
+ }
+ 
+@@ -1003,10 +1130,11 @@ remove_action() {
+     validate_dsm
+     validate_trusted_layout
+     transaction_root_is_clear
+-    parse_root_payload_manifest
+-    verify_outer_payload
+-    inventory_target_payload root
++    bootstrap_is_current || die "matching trusted root approval is required before removal"
+     stop_package
++
++    verify_settled_stopped_netfilter || exit 1
++    transaction_root_is_clear
+     create_transaction
+     ROLLBACK_ARMED=1
+     trap rollback_on_exit EXIT
+@@ -1015,9 +1143,7 @@ remove_action() {
+     set_target_owner tailscale tailscale || die "cannot restore package target ownership"
+     rm -f -- "${STATE_FILE}" || die "cannot remove bootstrap state"
+     remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
+-    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
+-    ROLLBACK_ARMED=0
+-    trap - EXIT
++    finish_transaction || die "cannot remove the completed bootstrap transaction"
+     log_message INFO "root runtime permission removed"
+     log_message INFO "the package remains stopped"
+ }
+@@ -1060,6 +1186,7 @@ Usage:
+ Commands:
+   install  Enable and validate the root runtime using the root-owned script
+   status   Show privilege, approval and runtime state
++  verify-stopped-netfilter  Verify stopped netfilter with the approved root payload
+   remove   Restore the safe package-user manifest using the root-owned script
+ EOF
+ }
+@@ -1082,6 +1209,9 @@ main() {
+     verify-current)
+         bootstrap_is_current
+         ;;
++    verify-stopped-netfilter)
++        verify_stopped_netfilter_action
++        ;;
+     *)
+         usage >&2
+         exit 2
+diff --git a/release/dist/synology/tests/root-bootstrap-test.sh b/release/dist/synology/tests/root-bootstrap-test.sh
+index 4d39f33515d5724ea4509dfa1346c847f9599476..b8954326fafb2d7052c2ff0b8cafcd47ae1805e8 100755
+--- a/release/dist/synology/tests/root-bootstrap-test.sh
++++ b/release/dist/synology/tests/root-bootstrap-test.sh
+@@ -112,16 +112,6 @@ assert_files_equal() {
+     fail "files differ: ${first} and ${second}"
+ }
+ 
+-assert_directory_empty() {
+-  local path="$1"
+-
+-  [ -d "${path}" ] || fail "expected directory to exist: ${path}"
+-
+-  if find "${path}" -mindepth 1 -print -quit | grep -q .; then
+-    fail "expected directory to be empty: ${path}"
+-  fi
+-}
+-
+ manifest_record() {
+   local mode="$1"
+   local relative="$2"
+@@ -181,9 +171,11 @@ setup_fixture() {
+     "${TARGET_REAL}/bin" \
+     "${TARGET_REAL}/conf" \
+     "${TARGET_REAL}/ui" \
+-    "${FAKE_PROC_ROOT}" \
++    "${FAKE_PROC_ROOT}/self" \
+     "${MOCK_BIN}"
+ 
++  : >"${FAKE_PROC_ROOT}/self/stat"
++
+   chmod 0700 "${CASE_ROOT}"
+   chmod 0755 \
+     "${PACKAGE_ROOT}" \
+@@ -226,7 +218,27 @@ setup_fixture() {
+ 
+   cat >"${TARGET_REAL}/bin/tailscaled" <<'TAILSCALED'
+ #!/bin/sh
+-exit 0
++set -eu
++[ "$#" = 1 ] && [ "$1" = --verify-synology-netfilter-stopped ] || exit 99
++printf 'verify\n' >>"${MOCK_VERIFY_TRACE}"
++result="${MOCK_VERIFY_RESULT}"
++if [ -f "${MOCK_VERIFY_SETTLED}" ]; then
++    result="${MOCK_VERIFY_SECOND_RESULT:-${result}}"
++fi
++case "${result}" in
++clean) printf 'synology-netfilter-stopped: clean\n' ;;
++nonzero) printf 'synology-netfilter-stopped: clean\n'; exit 1 ;;
++extra-line) printf 'synology-netfilter-stopped: clean\n\n' ;;
++partial) printf 'synology-netfilter-stopped: clean' ;;
++nul) printf 'synology-netfilter-stopped: clean\000\n' ;;
++stderr) printf 'synology-netfilter-stopped: clean\n' >&2 ;;
++extra-stderr)
++    printf 'synology-netfilter-stopped: clean\n'
++    printf 'synthetic sensitive detail\n' >&2
++    ;;
++timeout) exec sleep 30 ;;
++*) printf 'synthetic sensitive detail\n'; exit 1 ;;
++esac
+ TAILSCALED
+ 
+   cat >"${TARGET_REAL}/bin/tailscale" <<'TAILSCALE'
+@@ -292,8 +304,9 @@ stop)
+     rm -f -- \
+         "${MOCK_PACKAGE_ROOT}/var/tailscaled.pid"
+ 
+-    rm -rf -- \
+-        "${MOCK_PROC_ROOT}/${MOCK_PID}"
++    if [ "${MOCK_STOP_LINGER:-0}" != "1" ]; then
++        rm -rf -- "${MOCK_PROC_ROOT}/${MOCK_PID}"
++    fi
+ 
+     exit 0
+     ;;
+@@ -313,6 +326,11 @@ start)
+         "${MOCK_TAILSCALED}" \
+         "${MOCK_PROC_ROOT}/${MOCK_PID}/exe"
+ 
++    printf '%s (tailscaled) S 1 1 1 0 -1 0\n' "${MOCK_PID}" \
++        >"${MOCK_PROC_ROOT}/${MOCK_PID}/stat"
++    printf '%s\000' "${MOCK_TAILSCALED}" \
++        >"${MOCK_PROC_ROOT}/${MOCK_PID}/cmdline"
++
+     printf '%s\n' \
+         "${MOCK_PID}" \
+         >"${MOCK_PACKAGE_ROOT}/var/tailscaled.pid"
+@@ -363,6 +381,11 @@ SYNOPKG
+   export MOCK_STOP_FAIL
+   export MOCK_STOP_HANG
+   export MOCK_PID
++  export MOCK_VERIFY_TRACE="${CASE_ROOT}/verify-trace"
++  export MOCK_VERIFY_SETTLED="${CASE_ROOT}/verify-settled"
++  export MOCK_VERIFY_RESULT=clean
++  export MOCK_VERIFY_SECOND_RESULT=""
++  export MOCK_STOP_LINGER=0
+   export TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PACKAGE_ROOT}"
+   export TAILSCALE_SYNOLOGY_SYNOPKG="${MOCK_SYNOPKG}"
+   export TAILSCALE_SYNOLOGY_TEST_MODE=1
+@@ -404,6 +427,18 @@ install_command_mocks() {
+     command stat "$@"
+   }
+ 
++  sleep() {
++    if [ "$*" = "6" ]; then
++      printf 'delay 6\n' >>"${MOCK_VERIFY_TRACE}"
++      : >"${MOCK_VERIFY_SETTLED}"
++      if [ "${MOCK_REVOKE_APPROVAL_AFTER_DELAY:-0}" = "1" ]; then
++        mv -- "${STATE_FILE}" "${CASE_ROOT}/withheld-approval"
++      fi
++      return 0
++    fi
++    command sleep "$@"
++  }
++
+   # Invoked by the sourced bootstrap implementation.
+   # shellcheck disable=SC2329
+   chown() {
+@@ -881,8 +916,16 @@ test_promotion_failures_roll_back_each_stage() {
+       "${PACKAGE_ROOT}/conf/privilege.bootstrap-package"
+     assert_file_absent \
+       "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
+-    assert_directory_empty \
+-      "${PACKAGE_ROOT}/conf/root-control/transactions"
++    assert_file_absent "${TRANSACTION_ROOT}"
++    case "${checkpoint}" in
++    before-legacy-cleanup|before-transaction-cleanup)
++      [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
++        fail "rollback after startup did not verify netfilter twice"
++      ;;
++    *)
++      assert_file_absent "${MOCK_VERIFY_TRACE}"
++      ;;
++    esac
+   done
+ }
+ 
+@@ -968,10 +1011,30 @@ test_privilege_is_installed_after_final_target_verification() {
+ test_success_removes_private_transaction() {
+   perform_successful_install
+ 
+-  assert_directory_empty \
++  assert_file_absent \
+     "${PACKAGE_ROOT}/conf/root-control/transactions"
+ }
+ 
++test_transaction_parent_cleanup_retains_foreign_content() {
++  setup_fixture
++  load_bootstrap
++
++  # Simulate a foreign entry appearing after this transaction began.
++  # shellcheck disable=SC2329
++  tailscale_synology_bootstrap_test_checkpoint() {
++    if [ "$1" = before-transaction-cleanup ]; then
++      : >"${TRANSACTION_ROOT}/foreign"
++    fi
++  }
++
++  capture_main install
++  assert_nonzero_status "${CAPTURED_STATUS}"
++  assert_contains "${CAPTURED_OUTPUT}" "cannot remove the completed bootstrap transaction"
++  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
++  [ -f "${STATE_FILE}" ] || fail "finalized approval was rolled back"
++  [ -f "${TRANSACTION_ROOT}/foreign" ] || fail "foreign transaction entry was removed"
++}
++
+ test_legacy_state_is_not_trusted() {
+   setup_fixture
+   load_bootstrap
+@@ -1178,6 +1241,44 @@ test_failed_start_rolls_back() {
+     "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
+ }
+ 
++test_start_attempt_with_incomplete_netfilter_retains_transaction() {
++  setup_fixture
++  load_bootstrap
++  export MOCK_DAEMON_UID=1024
++  export MOCK_VERIFY_SECOND_RESULT=dirty
++
++  capture_main install
++  assert_nonzero_status "${CAPTURED_STATUS}"
++  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete (second sample)"
++  assert_contains "${CAPTURED_OUTPUT}" "automatic rollback failed; retained"
++  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
++  [ -f "${STATE_FILE}" ] || fail "rollback removed the approval after incomplete netfilter"
++  [ "$(find "${TRANSACTION_ROOT}" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ] ||
++    fail "rollback did not retain the pending transaction"
++  if grep -q '^tailscale:tailscale ' "${CHOWN_LOG}"; then
++    fail "rollback released ownership after incomplete netfilter"
++  fi
++}
++
++test_approved_reinstallation_requires_clean_stop() {
++  perform_successful_install
++  : >"${CHOWN_LOG}"
++  export MOCK_VERIFY_SECOND_RESULT=dirty
++  capture_main install
++  assert_removal_blocked
++  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
++  [ -f "${STATE_FILE}" ] || fail "reinstallation lost the original approval"
++
++  export MOCK_VERIFY_SECOND_RESULT=clean
++  rm -f -- "${MOCK_VERIFY_SETTLED}"
++  : >"${MOCK_VERIFY_TRACE}"
++  capture_main install
++  assert_status 0 "${CAPTURED_STATUS}"
++  assert_file_absent "${TRANSACTION_ROOT}"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
++    fail "reinstallation did not take two fresh samples"
++}
++
+ test_hung_package_start_times_out_and_rolls_back() {
+   local started_at
+   local elapsed
+@@ -1239,6 +1340,106 @@ test_hung_package_stop_aborts_before_mutation() {
+     "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
+ }
+ 
++assert_removal_blocked() {
++  assert_nonzero_status "${CAPTURED_STATUS}"
++  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete"
++  [[ "${CAPTURED_OUTPUT}" != *"synthetic sensitive detail"* ]] ||
++    fail "raw verifier output escaped the sanitized verdict"
++  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
++  assert_file_absent "${TRANSACTION_ROOT}"
++  [ ! -s "${CHOWN_LOG}" ] || fail "a failed gate requested ownership changes"
++}
++
++test_remove_requires_clean_verifier_output() {
++  local outcome
++
++  perform_successful_install
++  : >"${CHOWN_LOG}"
++
++  for outcome in nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
++    export MOCK_VERIFY_RESULT="${outcome}"
++    : >"${MOCK_VERIFY_TRACE}"
++    capture_main remove
++    assert_removal_blocked
++    assert_contains "${CAPTURED_OUTPUT}" "(first sample)"
++    [ "$(cat "${MOCK_VERIFY_TRACE}")" = "verify" ] ||
++      fail "the first failure should stop verification for ${outcome}"
++    [ -f "${STATE_FILE}" ] || fail "approval was removed after ${outcome}"
++  done
++}
++
++test_remove_reverifies_after_delay() {
++  perform_successful_install
++  : >"${CHOWN_LOG}"
++  export MOCK_VERIFY_SECOND_RESULT=dirty
++  capture_main remove
++  assert_removal_blocked
++  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
++    fail "remove did not take two separated samples"
++
++  # The package was already stopped. Repeating removal must sample again.
++  rm -f -- "${MOCK_VERIFY_SETTLED}"
++  : >"${MOCK_VERIFY_TRACE}"
++  export MOCK_VERIFY_SECOND_RESULT=clean
++  capture_main remove
++  assert_status 0 "${CAPTURED_STATUS}"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
++    fail "repeat removal reused earlier evidence"
++}
++
++test_remove_refreshes_approval_after_delay() {
++  perform_successful_install
++  : >"${CHOWN_LOG}"
++  MOCK_REVOKE_APPROVAL_AFTER_DELAY=1
++  capture_main remove
++  assert_removal_blocked
++  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\n')" ] ||
++    fail "the verifier ran after its matching approval was withdrawn"
++}
++
++test_remove_checks_for_processes_without_pid_files() {
++  local worker
++
++  perform_successful_install
++  worker="${FAKE_PROC_ROOT}/9876"
++  : >"${CHOWN_LOG}"
++  export MOCK_STOP_LINGER=1
++  capture_main remove
++  assert_removal_blocked
++  assert_file_absent "${MOCK_VERIFY_TRACE}"
++
++  export MOCK_STOP_LINGER=0
++  mkdir "${worker}"
++  printf '9876 (tailscale-netfi) S 1 1 1 0 -1 0\n' >"${worker}/stat"
++  printf 'bash\000%s\000' "${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" \
++    >"${worker}/cmdline"
++  capture_main remove
++  assert_removal_blocked
++  assert_file_absent "${MOCK_VERIFY_TRACE}"
++
++  # An occupied process slot without a readable identity is inconclusive.
++  rm -f -- "${worker}/cmdline"
++  capture_main remove
++  assert_removal_blocked
++  assert_file_absent "${MOCK_VERIFY_TRACE}"
++}
++
++test_verify_stopped_rejects_untrusted_payload() {
++  perform_successful_install
++  capture_main verify-stopped-netfilter
++  assert_nonzero_status "${CAPTURED_STATUS}"
++  assert_file_absent "${MOCK_VERIFY_TRACE}"
++
++  capture_main remove
++  assert_status 0 "${CAPTURED_STATUS}"
++  : >"${MOCK_VERIFY_TRACE}"
++  capture_main verify-stopped-netfilter
++  assert_nonzero_status "${CAPTURED_STATUS}"
++  [ ! -s "${MOCK_VERIFY_TRACE}" ] || fail "the verifier ran without root approval"
++}
++
+ test_remove_restores_safe_state() {
+   perform_successful_install
+ 
+@@ -1259,6 +1460,7 @@ test_remove_restores_safe_state() {
+ 
+   assert_file_absent \
+     "${PACKAGE_ROOT}/var/tailscaled.pid"
++  assert_file_absent "${TRANSACTION_ROOT}"
+ 
+   grep -F -- \
+     "tailscale:tailscale ${TARGET_REAL}" \
+@@ -1390,6 +1592,10 @@ run_case \
+   "successful bootstrap removes its private transaction" \
+   test_success_removes_private_transaction
+ 
++run_case \
++  "transaction parent cleanup holds without rolling back finalized approval" \
++  test_transaction_parent_cleanup_retains_foreign_content
++
+ run_case \
+   "legacy r2 state is not trusted" \
+   test_legacy_state_is_not_trusted
+@@ -1434,6 +1640,14 @@ run_case \
+   "failed package start causes rollback" \
+   test_failed_start_rolls_back
+ 
++run_case \
++  "failed startup with incomplete netfilter retains approval and transaction" \
++  test_start_attempt_with_incomplete_netfilter_retains_transaction
++
++run_case \
++  "reinstallation requires a fresh clean stop of the approved instance" \
++  test_approved_reinstallation_requires_clean_stop
++
+ run_case \
+   "hung package start times out and rolls back" \
+   test_hung_package_start_times_out_and_rolls_back
+@@ -1442,6 +1656,26 @@ run_case \
+   "hung package stop aborts before mutation" \
+   test_hung_package_stop_aborts_before_mutation
+ 
++run_case \
++  "remove requires a clean verifier exit and exact output" \
++  test_remove_requires_clean_verifier_output
++
++run_case \
++  "remove takes two fresh samples around the settling delay" \
++  test_remove_reverifies_after_delay
++
++run_case \
++  "remove refreshes approval before the second sample" \
++  test_remove_refreshes_approval_after_delay
++
++run_case \
++  "remove detects running processes without PID files" \
++  test_remove_checks_for_processes_without_pid_files
++
++run_case \
++  "the stopped verifier refuses a running daemon or absent approval" \
++  test_verify_stopped_rejects_untrusted_payload
++
+ run_case \
+   "remove restores safe package state" \
+   test_remove_restores_safe_state
+diff --git a/release/dist/synology/tests/start-stop-definitions-test.sh b/release/dist/synology/tests/start-stop-definitions-test.sh
+index fc15e95ba576a4f2ef58d2ac1356696c534b31a4..23710e287d481e83c582ab0ed41de68e24a048ed 100755
+--- a/release/dist/synology/tests/start-stop-definitions-test.sh
++++ b/release/dist/synology/tests/start-stop-definitions-test.sh
+@@ -610,6 +610,42 @@ env \
+         check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
+ 
+         printf "repeat-start-checks-pass\n"
++
++        daemon_status() {
++            [ "$daemon_running" -eq 1 ]
++        }
++
++        stop_reconciler() {
++            actions+=" stop-reconciler"
++            [ "$reconciler_running" -eq 1 ] || return 0
++            reconciler_running=0
++        }
++
++        cleanup_reconciler_runtime_dir() {
++            actions+=" runtime-cleanup"
++        }
++
++        run_stopped_netfilter_check() {
++            actions+=" verify"
++            printf "raw synthetic verifier output\n" >&2
++            [ "$verify_result" -eq 0 ]
++        }
++
++        daemon_running=1
++        reconciler_running=1
++        verify_result=0
++        actions=""
++        stop_service >"$2/stop-result" 2>&1 || exit 68
++        [ "$actions" = " stop-reconciler stop-daemon runtime-cleanup verify" ] || exit 69
++        [ "$(cat "$2/stop-result")" = "synology-netfilter-stopped: clean" ] || exit 70
++
++        daemon_running=0
++        verify_result=1
++        actions=""
++        stop_service >"$2/stop-result" 2>&1 || exit 71
++        [ "$actions" = " stop-reconciler runtime-cleanup verify" ] || exit 72
++        [ "$(cat "$2/stop-result")" = "synology-netfilter-stopped: incomplete" ] || exit 73
++        printf "stopped-netfilter-report-checks-pass\n"
+     ' bash "${DEFINITIONS}" \
+     "${TEST_ROOT}" \
+     >"${STDOUT_FILE}" \
+@@ -659,6 +695,7 @@ printf '%s\n' \
+     runtime-contract-check-pass \
+     degraded-status-check-pass \
+     repeat-start-checks-pass \
++    stopped-netfilter-report-checks-pass \
+     >"${EXPECTED}"
+ 
+ if ! cmp -s \
+@@ -676,4 +713,39 @@ then
+     exit 1
+ fi
+ 
++
++DAEMON_OUTPUT_MOCK="${TEST_ROOT}/synthetic-daemon-output"
++cat >"${DAEMON_OUTPUT_MOCK}" <<'MOCK'
++#!/bin/bash
++for ((line=1; line<=200; line++)); do
++    printf 'synthetic daemon line %s\n' "${line}"
++done
++printf 'synology-router-close: incomplete\n' >&2
++printf 'synology-router-close: incomplete extra detail\n' >&2
++printf 'other synthetic daemon output\n'
++printf 'synology-router-close: incomplete\n' >&2
++MOCK
++chmod 0700 "${DAEMON_OUTPUT_MOCK}"
++
++SYNOPKG_DSM_VERSION_MAJOR=7 \
++    SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar" \
++    SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest" \
++    bash -c '
++        source "$1"
++        SERVICE_COMMAND="$2"
++        start_daemon
++        wait
++    ' bash "${DEFINITIONS}" "${DAEMON_OUTPUT_MOCK}"
++
++LIFECYCLE_LOG="${TEST_ROOT}/pkgvar/tailscaled.stdout.log"
++if [ "$(wc -l <"${LIFECYCLE_LOG}")" -ne 204 ] ||
++    [ "$(tail -n 3 "${LIFECYCLE_LOG}")" != "$(printf '%s\n' \
++        '[further tailscaled logs suppressed]' \
++        'synology-router-close: incomplete' \
++        'synology-router-close: incomplete')" ]; then
++    printf 'ERROR: the capped log did not retain only the fixed router Close diagnostic\n' >&2
++    tail -n 10 "${LIFECYCLE_LOG}" >&2
++    exit 1
++fi
++
+ printf 'TEST: start-stop definitions load cleanly ... PASS\n'
+diff --git a/tool/build-synology-root-bootstrap.sh b/tool/build-synology-root-bootstrap.sh
+index c7f5f63d72635c243066a5744c53f00fdb168f20..2dec7d1ccf7abb7bda20f8af042f7a2ef389a678 100755
+--- a/tool/build-synology-root-bootstrap.sh
++++ b/tool/build-synology-root-bootstrap.sh
+@@ -3,8 +3,8 @@ set -euo pipefail
+ 
+ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ PACKAGE_VERSION="1.106.7"
+-SIDELOAD_VERSION="${PACKAGE_VERSION}-700106167"
+-PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106167"
++SIDELOAD_VERSION="${PACKAGE_VERSION}-700106168"
++PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106168"
+ 
+ if [[ "$#" -ne 1 || "$1" != /* ]]; then
+     printf 'Usage: %s /absolute/path/to/new-output-directory\n' "$0" >&2

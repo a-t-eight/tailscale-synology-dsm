@@ -1,0 +1,39 @@
+From bd1012663391ba5e47e5caa497cec70001deb9e7 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 13:37:33 +1100
+Subject: [PATCH 31/31] ci: include r6 Synology package fixtures
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .github/workflows/synology-product.yml | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/.github/workflows/synology-product.yml b/.github/workflows/synology-product.yml
+index 1f1ea7715fcb43bbfd0c1282d3cf1694f12dc4c2..16d3525f58290a01fa0a5725d4f5f72edc632c0e 100644
+--- a/.github/workflows/synology-product.yml
++++ b/.github/workflows/synology-product.yml
+@@ -3,7 +3,7 @@ name: Synology product
+ on:
+   push:
+     branches:
+-      - "work/v1.106.7-r5-synology"
++      - "work/v1.106.7-r6-synology"
+   pull_request:
+     branches:
+       - "release/*-synology"
+@@ -69,6 +69,7 @@ jobs:
+ 
+           scripts=(
+             tool/build-synology-root-bootstrap.sh
++            release/dist/synology/files/scripts/preupgrade
+             release/dist/synology/files/scripts/start-stop-status
+             release/dist/synology/files/scripts/tailscale-netfilter-reconciler
+             release/dist/synology/files/scripts/tailscale-synology-bootstrap
+@@ -78,6 +79,7 @@ jobs:
+           for script in "${scripts[@]}"; do
+             bash -n "$script"
+           done
++          sh -n release/dist/synology/files/scripts/preupgrade
+           shellcheck --severity=style "${scripts[@]}"
+ 
+           for script in "${synology_tests[@]}"; do

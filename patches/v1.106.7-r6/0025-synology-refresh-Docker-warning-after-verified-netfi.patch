@@ -1,0 +1,226 @@
+From cd86a9c9897675ae1677bb0563e90adb0071da7d Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Wed, 30 Dec 2026 17:29:20 +1100
+Subject: [PATCH 25/31] synology: refresh Docker warning after verified
+ netfilter recovery
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Retain whether the current Synology configuration advertises routes. Reuse the successful Set warning check when periodic verification resolves that configuration’s netfilter failure.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ wgengine/router/osrouter/router_linux.go      |  17 ++-
+ .../router_synology_health_linux_test.go      | 105 ++++++++++++++++++
+ 2 files changed, 113 insertions(+), 9 deletions(-)
+
+diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
+index e04935b782bb0e2bd1956e1d8c30ac47972b5fc6..778ef4f8143e8642a5da114cfef7dd15b4deb5c9 100644
+--- a/wgengine/router/osrouter/router_linux.go
++++ b/wgengine/router/osrouter/router_linux.go
+@@ -126,6 +126,7 @@ type linuxRouter struct {
+ type synologyNetfilterConfig struct {
+ 	snatSubnetRoutes  bool
+ 	statefulFiltering bool
++	advertisingRoutes bool
+ 	cgnatMode         linuxfw.CGNATMode
+ }
+ 
+@@ -507,9 +508,12 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	synologyIPTables := r.usesSynologyIPTables()
+ 	reconcileSynology := netfilterErr == nil && synologyIPTables &&
+ 		(cfg.NetfilterMode == netfilterOn || cfg.NetfilterMode == netfilterNoDivert)
++	// SubnetRoutes includes default routes advertised by exit nodes.
++	advertisingRoutes := len(cfg.SubnetRoutes) > 0
+ 	want := synologyNetfilterConfig{
+ 		snatSubnetRoutes:  cfg.SNATSubnetRoutes,
+ 		statefulFiltering: cfg.StatefulFiltering,
++		advertisingRoutes: advertisingRoutes,
+ 		cgnatMode:         cgnatMode,
+ 	}
+ 	switch {
+@@ -640,7 +644,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		if err != nil {
+ 			errs = append(errs, err)
+ 		} else {
+-			r.updateStatefulFilteringWithDockerWarning(cfg)
++			r.updateStatefulFilteringWithDockerWarning(advertisingRoutes)
+ 		}
+ 	}
+ 	if skipFirewallWrites {
+@@ -676,7 +680,7 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 		}
+ 	}
+ 	r.statefulFiltering = cfg.StatefulFiltering
+-	r.updateStatefulFilteringWithDockerWarning(cfg)
++	r.updateStatefulFilteringWithDockerWarning(advertisingRoutes)
+ 
+ 	// Connmark rules for rp_filter compatibility.
+ 	// Always enabled when netfilter is ON to handle all rp_filter=1 scenarios
+@@ -711,7 +715,6 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+ 	}
+ 
+ 	// Issue 11405: enable IP forwarding on gokrazy.
+-	advertisingRoutes := len(cfg.SubnetRoutes) > 0
+ 	if getDistroFunc() == distro.Gokrazy && advertisingRoutes {
+ 		r.enableIPForwarding()
+ 	}
+@@ -773,15 +776,13 @@ func (r *linuxRouter) setCGNATDropModeLocked(want linuxfw.CGNATMode) error {
+ 	Text:     health.StaticMessage("Stateful filtering is enabled and Docker was detected; this may prevent Docker containers on this host from resolving DNS and connecting to Tailscale nodes. See https://tailscale.com/s/stateful-docker"),
+ })
+ 
+-func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(cfg *router.Config) {
++func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(advertisingRoutes bool) {
+ 	// If stateful filtering is disabled, clear the warning.
+ 	if !r.statefulFiltering {
+ 		r.health.SetHealthy(dockerStatefulFilteringWarnable)
+ 		return
+ 	}
+ 
+-	advertisingRoutes := len(cfg.SubnetRoutes) > 0
+-
+ 	// TODO(andrew-d,maisem): we might want to check if we're running in a
+ 	// container, since, if so, stateful filtering might prevent other
+ 	// containers from connecting through the Tailscale in this container.
+@@ -793,9 +794,6 @@ func (r *linuxRouter) updateStatefulFilteringWithDockerWarning(cfg *router.Confi
+ 	// have allowed traffic from a Docker container in to Tailscale, since
+ 	// there wouldn't be an AllowedIP for the container's source IP. So we
+ 	// don't need to warn in this case.
+-	//
+-	// cfg.SubnetRoutes contains all subnet routes for the node, including
+-	// the default route (0.0.0.0/0 or ::/0) if this node is an exit node.
+ 	if advertisingRoutes {
+ 		// Check for the presence of a Docker interface and warn if it's found
+ 		// on the system.
+@@ -909,6 +907,7 @@ func (r *linuxRouter) ReconcileSynologyNetfilter(ctx context.Context) error {
+ 	verified, err := r.reconcileSynologyNetfilterLocked(ctx)
+ 	if verified && r.synologyHealthErr != nil && r.synologyHealthErr.Resolve(ctx) {
+ 		r.synologyHealthErr = nil
++		r.updateStatefulFilteringWithDockerWarning(r.synologyNetfilterWant.advertisingRoutes)
+ 	}
+ 	return err
+ }
+diff --git a/wgengine/router/osrouter/router_synology_health_linux_test.go b/wgengine/router/osrouter/router_synology_health_linux_test.go
+index 604680fce0bb071dfe9410335053b22366d306b3..83eaa0c1bebbb298b54a3138d1e52caa73e99c50 100644
+--- a/wgengine/router/osrouter/router_synology_health_linux_test.go
++++ b/wgengine/router/osrouter/router_synology_health_linux_test.go
+@@ -6,6 +6,7 @@
+ import (
+ 	"context"
+ 	"errors"
++	"net"
+ 	"testing"
+ 
+ 	"tailscale.com/health"
+@@ -212,6 +213,110 @@ func TestSynologyNetfilterHealthLatePublicationPreservesNewerError(t *testing.T)
+ 	}
+ }
+ 
++func TestSynologyNetfilterHealthRecoversDockerWarning(t *testing.T) {
++	tstest.AssertNotParallel(t)
++	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
++		return []netmon.Interface{{
++			Interface: &net.Interface{Index: 1, Name: "docker0"},
++			AltAddrs:  []net.Addr{},
++		}}, nil
++	})
++	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
++
++	probeErr := errors.New("mock DSM table changed")
++	routes := mustCIDRs("0.0.0.0/0")
++	for _, tt := range []struct {
++		name              string
++		beforeAdvertising bool
++		afterAdvertising  bool
++		repair            string
++	}{
++		{name: "sets_on_recovered_advertisement", afterAdvertising: true, repair: "verified"},
++		{name: "clears_on_recovered_withdrawal", beforeAdvertising: true, repair: "verified"},
++		{name: "retains_on_failed_repair", beforeAdvertising: true, repair: "failed"},
++		{name: "retains_on_canceled_verification", beforeAdvertising: true, repair: "canceled"},
++		{name: "retains_on_skipped_repair", beforeAdvertising: true, repair: "skipped"},
++		{name: "retains_on_superseded_config", beforeAdvertising: true, repair: "superseded"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			r, fake, nfr := newSynologyHealthTestRouter(t)
++			cfg := &Config{NetfilterMode: netfilterOn, StatefulFiltering: true}
++			if tt.beforeAdvertising {
++				cfg.SubnetRoutes = routes
++			}
++			if err := r.Set(cfg); err != nil {
++				t.Fatal(err)
++			}
++			hasWarning := func() bool { return r.health.IsUnhealthy(dockerStatefulFilteringWarnable) }
++			if got := hasWarning(); got != tt.beforeAdvertising {
++				t.Fatalf("warning after successful Set = %t, want %t", got, tt.beforeAdvertising)
++			}
++
++			cfg.SubnetRoutes = nil
++			if tt.afterAdvertising {
++				cfg.SubnetRoutes = routes
++			}
++			nfr.hookProbeErr = probeErr
++			setErr := r.Set(cfg)
++			if !errors.Is(setErr, probeErr) {
++				t.Fatalf("Set error = %v, want %v", setErr, probeErr)
++			}
++			r.health.SetRouterHealth(setErr)
++			if got := hasWarning(); got != tt.beforeAdvertising {
++				t.Fatalf("warning after failed Set = %t, want %t", got, tt.beforeAdvertising)
++			}
++
++			ctx := t.Context()
++			var repairErr error
++			switch tt.repair {
++			case "verified":
++				// A repair must use the intent that was passed to Set.
++				cfg.SubnetRoutes = routes
++				if tt.afterAdvertising {
++					cfg.SubnetRoutes = nil
++				}
++			case "failed":
++				repairErr = probeErr
++			case "canceled":
++				var cancel context.CancelFunc
++				ctx, cancel = context.WithCancel(ctx)
++				defer cancel()
++				nfr.afterReconcile = cancel
++			case "skipped":
++				cfg.NetfilterMode = netfilterOff
++				setErr = r.Set(cfg)
++				if !errors.Is(setErr, probeErr) {
++					t.Fatalf("off Set error = %v, want %v", setErr, probeErr)
++				}
++				r.health.SetRouterHealth(setErr)
++			case "superseded":
++				fake.routeErr = errors.New("mock distinct routing error")
++				cfg.Routes = mustCIDRs("192.0.2.0/24")
++				setErr = r.Set(cfg)
++				if !errors.Is(setErr, fake.routeErr) || !errors.Is(setErr, probeErr) {
++					t.Fatalf("superseding Set error = %v, want route and firewall failures", setErr)
++				}
++				r.health.SetRouterHealth(setErr)
++			}
++			nfr.hookProbeErr = repairErr
++			if err := r.ReconcileSynologyNetfilter(ctx); !errors.Is(err, repairErr) {
++				t.Fatalf("periodic repair = %v, want %v", err, repairErr)
++			}
++			wantWarning := tt.beforeAdvertising
++			if tt.repair == "verified" {
++				wantWarning = tt.afterAdvertising
++				setErr = nil
++			}
++			if got := r.health.RouterHealth(); got != setErr {
++				t.Fatalf("router health after repair = %v, want %v", got, setErr)
++			}
++			if got := hasWarning(); got != wantWarning {
++				t.Fatalf("Docker warning after repair = %t, want %t", got, wantWarning)
++			}
++		})
++	}
++}
++
+ type synologyHealthTestOS struct {
+ 	*fakeOS
+ 	routeErr error
