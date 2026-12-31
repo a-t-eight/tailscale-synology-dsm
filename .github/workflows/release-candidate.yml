@@ -89,10 +89,42 @@ jobs:
             fi
           done
 
+          # Verify the two historical r3 companion qualifications.
+          companion_3=tests/releases/v1.106.7-r3-companion-1.1.0-3
+          companion_4=tests/releases/v1.106.7-r3-companion-1.1.0-4
+          for tree in "$companion_3" "$companion_4"; do
+            python3 - "$tree" "${tree##*-companion-}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          expected_files = {root / "qualification.json", root / "SHA256SUMS"}
+          if (
+              root.is_symlink()
+              or not root.is_dir()
+              or set(root.iterdir()) != expected_files
+              or any(path.is_symlink() or not path.is_file() for path in expected_files)
+          ):
+              raise SystemExit(f"FAIL: {root} must contain only regular qualification.json and SHA256SUMS files.")
+
+          try:
+              qualification = json.loads((root / "qualification.json").read_text(encoding="utf-8"))
+              info = qualification["companion"]["info"]
+              identity = (qualification["status"], info["package"], info["version"])
+          except (KeyError, TypeError, ValueError) as error:
+              raise SystemExit(f"FAIL: {root} has invalid companion qualification: {error}") from None
+          if identity != ("unaccepted", "iptables-netfilter-extensions", sys.argv[2]):
+              raise SystemExit(f"FAIL: {root} companion qualification has an unexpected status, package or version.")
+          PY
+            release_validate_candidate_evidence "$tree"
+          done
+
           for tree in patches/v*-r* tests/releases/v*-r*; do
             case "$tree" in
               "$(release_manifest_get "$accepted" paths.patch_series)" | \
-              "$(release_manifest_get "$accepted" paths.evidence)") continue ;;
+              "$(release_manifest_get "$accepted" paths.evidence)" | \
+              "$companion_3" | "$companion_4") continue ;;
             esac
             identity="${tree##*/}"
             if [ ! -f "release/candidates/$identity.yaml" ]; then
