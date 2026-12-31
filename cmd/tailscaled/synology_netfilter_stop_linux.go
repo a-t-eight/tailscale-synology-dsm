@@ -8,5 +8,10 @@ package main
 import "tailscale.com/util/linuxfw"
 
 func init() {
-	verifySynologyNetfilterStopped = linuxfw.VerifySynologyNetfilterStopped
+	verifySynologyNetfilterStopped = func(settled bool) error {
+		if settled {
+			return linuxfw.VerifySynologyNetfilterSettled()
+		}
+		return linuxfw.VerifySynologyNetfilterStopped()
+	}
 }

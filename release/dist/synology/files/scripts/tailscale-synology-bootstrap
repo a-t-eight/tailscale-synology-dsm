@@ -743,8 +743,11 @@ verify_package_processes_stopped() {
     done
 }
 
-verify_stopped_netfilter() (
+run_stopped_netfilter_verifier() (
     set -o pipefail
+    local verify_flag="$1"
+    local watchdog="$2"
+    local verdict="$3"
 
     bootstrap_is_current || return 1
     verify_package_processes_stopped 2>/dev/null || return 1
@@ -752,36 +755,32 @@ verify_stopped_netfilter() (
     # Compare the complete byte stream and require the command's zero exit
     # status. Any stderr is marked separately and makes the comparison fail.
     PATH=/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-        /usr/bin/timeout -k 2 15 "${PACKAGE_TARGET}/bin/tailscaled" \
-        --verify-synology-netfilter-stopped \
+        /usr/bin/timeout -k 2 "${watchdog}" "${PACKAGE_TARGET}/bin/tailscaled" \
+        "${verify_flag}" \
         2> >(sed 's/^/stderr: /') | \
-        cmp -s - <(printf 'synology-netfilter-stopped: clean\n') || return 1
+        cmp -s - <(printf 'synology-netfilter-stopped: %s\n' "${verdict}") || return 1
 
+    if [ "${verdict}" = settled ]; then
+        bootstrap_is_current || return 1
+    fi
     verify_package_processes_stopped 2>/dev/null
 )
 
 verify_settled_stopped_netfilter() {
-    verify_stopped_netfilter || {
-        log_message ERROR "synology-netfilter-stopped: incomplete (first sample)" >&2
-        return 1
-    }
     # DSM interface handlers can update the firewall after synopkg returns.
-    sleep 6 || {
-        log_message ERROR "synology-netfilter-stopped: incomplete (settling delay interrupted)" >&2
+    if ! run_stopped_netfilter_verifier --verify-synology-netfilter-settled 35 settled; then
+        log_message ERROR "synology-netfilter-stopped: incomplete" >&2
         return 1
-    }
-    verify_stopped_netfilter || {
-        log_message ERROR "synology-netfilter-stopped: incomplete (second sample)" >&2
-        return 1
-    }
-    log_message INFO "synology-netfilter-stopped: clean (two samples)"
+    fi
+    log_message INFO "synology-netfilter-stopped: clean (settled)"
 }
 
 verify_stopped_netfilter_action() {
     require_root
     require_outer_mutation_entrypoint
     validate_dsm
-    verify_stopped_netfilter || die "synology-netfilter-stopped: incomplete"
+    run_stopped_netfilter_verifier --verify-synology-netfilter-stopped 15 clean ||
+        die "synology-netfilter-stopped: incomplete"
     printf 'synology-netfilter-stopped: clean\n'
 }
 

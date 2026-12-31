@@ -219,24 +219,37 @@ setup_fixture() {
   cat >"${TARGET_REAL}/bin/tailscaled" <<'TAILSCALED'
 #!/bin/sh
 set -eu
-[ "$#" = 1 ] && [ "$1" = --verify-synology-netfilter-stopped ] || exit 99
-printf 'verify\n' >>"${MOCK_VERIFY_TRACE}"
-result="${MOCK_VERIFY_RESULT}"
-if [ -f "${MOCK_VERIFY_SETTLED}" ]; then
-    result="${MOCK_VERIFY_SECOND_RESULT:-${result}}"
-fi
-case "${result}" in
-clean) printf 'synology-netfilter-stopped: clean\n' ;;
-nonzero) printf 'synology-netfilter-stopped: clean\n'; exit 1 ;;
-extra-line) printf 'synology-netfilter-stopped: clean\n\n' ;;
-partial) printf 'synology-netfilter-stopped: clean' ;;
-nul) printf 'synology-netfilter-stopped: clean\000\n' ;;
-stderr) printf 'synology-netfilter-stopped: clean\n' >&2 ;;
+[ "$#" = 1 ] || exit 99
+case "$1" in
+--verify-synology-netfilter-stopped) verdict=clean ;;
+--verify-synology-netfilter-settled) verdict=settled ;;
+*) exit 99 ;;
+esac
+printf '%s\n' "${verdict}" >>"${MOCK_VERIFY_TRACE}"
+case "${MOCK_VERIFY_RESULT}" in
+clean) printf 'synology-netfilter-stopped: %s\n' "${verdict}" ;;
+fast-verdict) printf 'synology-netfilter-stopped: clean\n' ;;
+nonzero) printf 'synology-netfilter-stopped: %s\n' "${verdict}"; exit 1 ;;
+extra-line) printf 'synology-netfilter-stopped: %s\n\n' "${verdict}" ;;
+partial) printf 'synology-netfilter-stopped: %s' "${verdict}" ;;
+nul) printf 'synology-netfilter-stopped: %s\000\n' "${verdict}" ;;
+stderr) printf 'synology-netfilter-stopped: %s\n' "${verdict}" >&2 ;;
 extra-stderr)
-    printf 'synology-netfilter-stopped: clean\n'
+    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
     printf 'synthetic sensitive detail\n' >&2
     ;;
-timeout) exec sleep 30 ;;
+revoke-approval)
+    mv -- "${MOCK_PACKAGE_ROOT}/conf/root-control/root-bootstrap.state" "${MOCK_VERIFY_TRACE}.approval"
+    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
+    ;;
+new-process)
+    worker="${MOCK_PROC_ROOT}/9876"
+    mkdir -- "${worker}"
+    printf '9876 (tailscale-netfi) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+    printf 'bash\000%s\000' "${MOCK_PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" >"${worker}/cmdline"
+    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
+    ;;
+timeout) exec sleep 60 ;;
 *) printf 'synthetic sensitive detail\n'; exit 1 ;;
 esac
 TAILSCALED
@@ -382,9 +395,7 @@ SYNOPKG
   export MOCK_STOP_HANG
   export MOCK_PID
   export MOCK_VERIFY_TRACE="${CASE_ROOT}/verify-trace"
-  export MOCK_VERIFY_SETTLED="${CASE_ROOT}/verify-settled"
   export MOCK_VERIFY_RESULT=clean
-  export MOCK_VERIFY_SECOND_RESULT=""
   export MOCK_STOP_LINGER=0
   export TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PACKAGE_ROOT}"
   export TAILSCALE_SYNOLOGY_SYNOPKG="${MOCK_SYNOPKG}"
@@ -425,18 +436,6 @@ install_command_mocks() {
     fi
 
     command stat "$@"
-  }
-
-  sleep() {
-    if [ "$*" = "6" ]; then
-      printf 'delay 6\n' >>"${MOCK_VERIFY_TRACE}"
-      : >"${MOCK_VERIFY_SETTLED}"
-      if [ "${MOCK_REVOKE_APPROVAL_AFTER_DELAY:-0}" = "1" ]; then
-        mv -- "${STATE_FILE}" "${CASE_ROOT}/withheld-approval"
-      fi
-      return 0
-    fi
-    command sleep "$@"
   }
 
   # Invoked by the sourced bootstrap implementation.
@@ -919,8 +918,8 @@ test_promotion_failures_roll_back_each_stage() {
     assert_file_absent "${TRANSACTION_ROOT}"
     case "${checkpoint}" in
     before-legacy-cleanup|before-transaction-cleanup)
-      [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
-        fail "rollback after startup did not verify netfilter twice"
+      [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+        fail "rollback after startup skipped the settled verifier"
       ;;
     *)
       assert_file_absent "${MOCK_VERIFY_TRACE}"
@@ -1245,11 +1244,11 @@ test_start_attempt_with_incomplete_netfilter_retains_transaction() {
   setup_fixture
   load_bootstrap
   export MOCK_DAEMON_UID=1024
-  export MOCK_VERIFY_SECOND_RESULT=dirty
+  export MOCK_VERIFY_RESULT=dirty
 
   capture_main install
   assert_nonzero_status "${CAPTURED_STATUS}"
-  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete (second sample)"
+  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete"
   assert_contains "${CAPTURED_OUTPUT}" "automatic rollback failed; retained"
   assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
   [ -f "${STATE_FILE}" ] || fail "rollback removed the approval after incomplete netfilter"
@@ -1263,20 +1262,18 @@ test_start_attempt_with_incomplete_netfilter_retains_transaction() {
 test_approved_reinstallation_requires_clean_stop() {
   perform_successful_install
   : >"${CHOWN_LOG}"
-  export MOCK_VERIFY_SECOND_RESULT=dirty
+  export MOCK_VERIFY_RESULT=dirty
   capture_main install
   assert_removal_blocked
-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
   [ -f "${STATE_FILE}" ] || fail "reinstallation lost the original approval"
 
-  export MOCK_VERIFY_SECOND_RESULT=clean
-  rm -f -- "${MOCK_VERIFY_SETTLED}"
+  export MOCK_VERIFY_RESULT=clean
   : >"${MOCK_VERIFY_TRACE}"
   capture_main install
   assert_status 0 "${CAPTURED_STATUS}"
   assert_file_absent "${TRANSACTION_ROOT}"
-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
-    fail "reinstallation did not take two fresh samples"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+    fail "reinstallation skipped the settled verifier"
 }
 
 test_hung_package_start_times_out_and_rolls_back() {
@@ -1352,51 +1349,56 @@ assert_removal_blocked() {
 
 test_remove_requires_clean_verifier_output() {
   local outcome
+  local started_at
 
   perform_successful_install
   : >"${CHOWN_LOG}"
 
-  for outcome in nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
+  for outcome in fast-verdict nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
     export MOCK_VERIFY_RESULT="${outcome}"
     : >"${MOCK_VERIFY_TRACE}"
+    started_at="${SECONDS}"
     capture_main remove
     assert_removal_blocked
-    assert_contains "${CAPTURED_OUTPUT}" "(first sample)"
-    [ "$(cat "${MOCK_VERIFY_TRACE}")" = "verify" ] ||
-      fail "the first failure should stop verification for ${outcome}"
+    if [ "${outcome}" = timeout ] && [ "$((SECONDS - started_at))" -gt 45 ]; then
+      fail "hung verifier exceeded the bootstrap watchdog"
+    fi
+    [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+      fail "remove skipped settled verification for ${outcome}"
     [ -f "${STATE_FILE}" ] || fail "approval was removed after ${outcome}"
   done
 }
 
-test_remove_reverifies_after_delay() {
+test_remove_reverifies_already_stopped_package() {
   perform_successful_install
   : >"${CHOWN_LOG}"
-  export MOCK_VERIFY_SECOND_RESULT=dirty
+  export MOCK_VERIFY_RESULT=dirty
   capture_main remove
   assert_removal_blocked
-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
-    fail "remove did not take two separated samples"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+    fail "remove skipped the settled verifier"
 
-  # The package was already stopped. Repeating removal must sample again.
-  rm -f -- "${MOCK_VERIFY_SETTLED}"
+  # The package was already stopped. Repeating removal still needs fresh evidence.
   : >"${MOCK_VERIFY_TRACE}"
-  export MOCK_VERIFY_SECOND_RESULT=clean
+  export MOCK_VERIFY_RESULT=clean
   capture_main remove
   assert_status 0 "${CAPTURED_STATUS}"
-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
     fail "repeat removal reused earlier evidence"
 }
 
-test_remove_refreshes_approval_after_delay() {
-  perform_successful_install
-  : >"${CHOWN_LOG}"
-  MOCK_REVOKE_APPROVAL_AFTER_DELAY=1
-  capture_main remove
-  assert_removal_blocked
-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\n')" ] ||
-    fail "the verifier ran after its matching approval was withdrawn"
+test_remove_rechecks_approval_and_processes_after_verification() {
+  local outcome
+
+  for outcome in revoke-approval new-process; do
+    perform_successful_install
+    : >"${CHOWN_LOG}"
+    export MOCK_VERIFY_RESULT="${outcome}"
+    capture_main remove
+    assert_removal_blocked
+    [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+      fail "remove skipped the settled verifier"
+  done
 }
 
 test_remove_checks_for_processes_without_pid_files() {
@@ -1431,6 +1433,14 @@ test_verify_stopped_rejects_untrusted_payload() {
   capture_main verify-stopped-netfilter
   assert_nonzero_status "${CAPTURED_STATUS}"
   assert_file_absent "${MOCK_VERIFY_TRACE}"
+
+  stop_package
+  capture_main verify-stopped-netfilter
+  assert_status 0 "${CAPTURED_STATUS}"
+  [ "${CAPTURED_OUTPUT}" = "synology-netfilter-stopped: clean" ] ||
+    fail "the fast verifier returned an unexpected verdict"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = clean ] ||
+    fail "ordinary stop did not use the fast verifier"
 
   capture_main remove
   assert_status 0 "${CAPTURED_STATUS}"
@@ -1661,12 +1671,12 @@ run_case \
   test_remove_requires_clean_verifier_output
 
 run_case \
-  "remove takes two fresh samples around the settling delay" \
-  test_remove_reverifies_after_delay
+  "remove requires fresh settled verification for an already stopped package" \
+  test_remove_reverifies_already_stopped_package
 
 run_case \
-  "remove refreshes approval before the second sample" \
-  test_remove_refreshes_approval_after_delay
+  "remove rechecks approval and package processes after settled verification" \
+  test_remove_rechecks_approval_and_processes_after_verification
 
 run_case \
   "remove detects running processes without PID files" \

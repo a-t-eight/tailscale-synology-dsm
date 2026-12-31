@@ -18,7 +18,9 @@ import (
 
 func TestSynologyNetfilterStopCommand(t *testing.T) {
 	const flag = "--verify-synology-netfilter-stopped"
+	const settleFlag = "--verify-synology-netfilter-settled"
 	const clean = "synology-netfilter-stopped: clean\n"
+	const settled = "synology-netfilter-stopped: settled\n"
 	const incomplete = "synology-netfilter-stopped: incomplete\n"
 	secretErr := errors.New("synthetic firewall details")
 
@@ -33,6 +35,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 		wantCode    int
 		wantPermit  int
 		wantVerify  int
+		wantSettled bool
 		wantStdout  string
 		wantStderr  string
 	}{
@@ -43,6 +46,34 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 		{
 			name: "clean", argv: []string{flag},
 			wantHandled: true, wantPermit: 1, wantVerify: 1, wantStdout: clean,
+		},
+		{
+			name: "settled", argv: []string{settleFlag},
+			wantHandled: true, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStdout: settled,
+		},
+		{
+			name: "unsettled", argv: []string{settleFlag}, verifyErr: secretErr,
+			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStderr: incomplete,
+		},
+		{
+			name: "settled without authorization", argv: []string{settleFlag}, denied: true,
+			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
+		},
+		{
+			name: "settled without verifier", argv: []string{settleFlag}, unavailable: true,
+			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+		},
+		{
+			name: "settled with inline value", argv: []string{settleFlag + "=1"},
+			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+		},
+		{
+			name: "settled with single dash", argv: []string{"-verify-synology-netfilter-settled"},
+			wantHandled: true, wantCode: 1, wantStderr: incomplete,
+		},
+		{
+			name: "both verification flags", argv: []string{flag, settleFlag},
+			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
 			name: "incomplete", argv: []string{flag}, verifyErr: secretErr,
@@ -93,7 +124,10 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 				permitCalls++
 				return !tt.denied
 			}
-			verify := func() error {
+			verify := func(settled bool) error {
+				if settled != tt.wantSettled {
+					t.Errorf("verifier called with settled=%v, want %v", settled, tt.wantSettled)
+				}
 				verifyCalls++
 				return tt.verifyErr
 			}
@@ -152,7 +186,7 @@ func TestSynologyNetfilterStopCommandPreservesCLIArguments(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("TS_BE_CLI", tt.forceCLI)
-			want := []string{"ssh", "synthetic-host", "--", "--verify-synology-netfilter-stopped"}
+			want := []string{"ssh", "synthetic-host", "--", "--verify-synology-netfilter-stopped", "--verify-synology-netfilter-settled"}
 			tstest.Replace(t, &os.Args, append([]string{tt.binary}, want...))
 			var got []string
 			tstest.Replace(t, &beCLI, func() { got = os.Args[1:] })
