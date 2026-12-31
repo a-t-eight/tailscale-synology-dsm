@@ -40,7 +40,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 		wantStderr  string
 	}{
 		{
-			name: "ordinary daemon flags",
+			name: "ordinary_daemon_flags",
 			argv: []string{"--cleanup"},
 		},
 		{
@@ -56,23 +56,23 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStderr: incomplete,
 		},
 		{
-			name: "settled without authorization", argv: []string{settleFlag}, denied: true,
+			name: "settled_without_authorization", argv: []string{settleFlag}, denied: true,
 			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
 		},
 		{
-			name: "settled without verifier", argv: []string{settleFlag}, unavailable: true,
+			name: "settled_without_verifier", argv: []string{settleFlag}, unavailable: true,
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "settled with inline value", argv: []string{settleFlag + "=1"},
+			name: "settled_with_inline_value", argv: []string{settleFlag + "=1"},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "settled with single dash", argv: []string{"-verify-synology-netfilter-settled"},
+			name: "settled_with_single_dash", argv: []string{"-verify-synology-netfilter-settled"},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "both verification flags", argv: []string{flag, settleFlag},
+			name: "both_verification_flags", argv: []string{flag, settleFlag},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
@@ -80,7 +80,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantStderr: incomplete,
 		},
 		{
-			name: "non-DSM or non-root", argv: []string{flag}, denied: true,
+			name: "non_DSM_or_non_root", argv: []string{flag}, denied: true,
 			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
 		},
 		{
@@ -88,27 +88,27 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "following cleanup flag", argv: []string{"--cleanup", flag},
+			name: "following_cleanup_flag", argv: []string{"--cleanup", flag},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "preceding cleanup flag", argv: []string{flag, "--cleanup"},
+			name: "preceding_cleanup_flag", argv: []string{flag, "--cleanup"},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "inline argument", argv: []string{"--cleanup", flag + "=synthetic"},
+			name: "inline_argument", argv: []string{"--cleanup", flag + "=synthetic"},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "single dash", argv: []string{"-verify-synology-netfilter-stopped"},
+			name: "single_dash", argv: []string{"-verify-synology-netfilter-stopped"},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "following separator", argv: []string{"--cleanup", "--", flag},
+			name: "following_separator", argv: []string{"--cleanup", "--", flag},
 			wantHandled: true, wantCode: 1, wantStderr: incomplete,
 		},
 		{
-			name: "can't write status", argv: []string{flag}, stdoutErr: true,
+			name: "cannot_write_status", argv: []string{flag}, stdoutErr: true,
 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantStderr: incomplete,
 		},
 	} {
@@ -181,8 +181,8 @@ func TestSynologyNetfilterStopCommandPreservesCLIArguments(t *testing.T) {
 		binary   string
 		forceCLI string
 	}{
-		{name: "CLI basename", binary: "tailscale"},
-		{name: "forced CLI", binary: "tailscaled", forceCLI: "true"},
+		{name: "CLI_basename", binary: "tailscale"},
+		{name: "forced_CLI", binary: "tailscaled", forceCLI: "true"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("TS_BE_CLI", tt.forceCLI)

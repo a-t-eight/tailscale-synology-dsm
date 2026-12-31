@@ -26,41 +26,41 @@ func TestSynologyNetfilterSettled(t *testing.T) {
 		wantErr         string
 	}{
 		{
-			name: "counter and timestamp changes", wantCalls: 11, wantDuration: 10 * time.Second,
+			name: "counter_and_timestamp_changes", wantCalls: 11, wantDuration: 10 * time.Second,
 		},
 		{
-			name: "late IPv6 policy change", change: "policy", firstChange: 8,
+			name: "late_IPv6_policy_change", change: "policy", firstChange: 8,
 			wantCalls: 18, wantDuration: 17 * time.Second,
 		},
 		{
-			name: "temporary change between the old two samples", change: "order", firstChange: 4, lastChange: 4,
+			name: "temporary_change_between_the_old_two_samples", change: "order", firstChange: 4, lastChange: 4,
 			wantCalls: 15, wantDuration: 14 * time.Second,
 		},
 		{
-			name: "foreign chain declaration", change: "declaration", firstChange: 4,
+			name: "foreign_chain_declaration", change: "declaration", firstChange: 4,
 			wantCalls: 14, wantDuration: 13 * time.Second,
 		},
 		{
-			name: "active table inventory change", change: "table", firstChange: 4,
+			name: "active_table_inventory_change", change: "table", firstChange: 4,
 			wantCalls: 14, wantDuration: 13 * time.Second,
 		},
 		{
-			name: "cadence interruption", longObservation: 10, wantCalls: 20, wantDuration: 23 * time.Second,
+			name: "cadence_interruption", longObservation: 10, wantCalls: 20, wantDuration: 23 * time.Second,
 		},
 		{
-			name: "clean churn until deadline", change: "churn", wantCalls: 30, wantDuration: 30 * time.Second,
+			name: "clean_churn_until_deadline", change: "churn", wantCalls: 30, wantDuration: 30 * time.Second,
 			wantErr: "did not settle",
 		},
 		{
-			name: "residue after old settling delay", change: "residue", firstChange: 8,
+			name: "residue_after_old_settling_delay", change: "residue", firstChange: 8,
 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "Tailscale chain declaration remains",
 		},
 		{
-			name: "invalid observation", change: "malformed", firstChange: 8,
+			name: "invalid_observation", change: "malformed", firstChange: 8,
 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "malformed or incomplete",
 		},
 		{
-			name: "provider diagnostic", change: "provider", firstChange: 8,
+			name: "provider_diagnostic", change: "provider", firstChange: 8,
 			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "cannot read synthetic provider",
 		},
 	} {
