@@ -1,3 +1,135 @@
 #!/bin/sh
 
+dsm_major="${SYNOPKG_DSM_VERSION_MAJOR:-}"
+[ "${dsm_major}" != 6 ] || exit 0
+
+PATH=/usr/syno/bin:/usr/bin:/bin
+export PATH
+
+package_root=/var/packages/Tailscale
+root_uid=0
+old_version="${SYNOPKG_OLD_PKGVER:-}"
+conf="${package_root}/conf"
+root_control="${conf}/root-control"
+package_template="${conf}/privilege.bootstrap-package"
+active_privilege="${conf}/privilege"
+
+block_upgrade() {
+    printf 'Tailscale upgrade blocked: %s\n' "$1" >&2
+    printf '%s\n' "Verify the installed release's root bootstrap removal and recovery procedure before retrying." >&2
+    exit 1
+}
+
+entry_exists() {
+    [ -L "$1" ] || [ -e "$1" ]
+}
+
+inspectable_directory() {
+    [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]
+}
+
+readable_regular_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ] &&
+        [ "$(stat -c %h "$1")" = 1 ]
+}
+
+# The new hook runs while the old package is still installed.
+for directory in "${package_root}" "${conf}" "${package_root}/scripts"; do
+    inspectable_directory "${directory}" ||
+        block_upgrade "cannot inspect installed package directory ${directory}"
+done
+
+# DSM normally links var to the package's persistent data directory.
+if entry_exists "${package_root}/var/root-bootstrap.state"; then
+    block_upgrade "legacy root bootstrap approval is still present"
+fi
+
+case "${old_version}" in
+    # r2–r6 reserved builds for this upstream version. r1 shares stock IDs.
+    1.106.7-7[02]010616[4-8])
+        ;;
+    *)
+        if ! entry_exists "${root_control}" &&
+            ! entry_exists "${package_template}" &&
+            ! entry_exists "${conf}/privilege.bootstrap-root" &&
+            ! entry_exists "${conf}/root-payload.manifest" &&
+            ! entry_exists "${package_root}/scripts/tailscale-synology-bootstrap"; then
+            exit 0
+        fi
+        ;;
+esac
+
+[ "${dsm_major}" = 7 ] || block_upgrade "cannot verify DSM 7 for the installed fork"
+
+inspectable_directory "${root_control}" ||
+    block_upgrade "cannot inspect the installed root control directory"
+
+if entry_exists "${root_control}/root-bootstrap.state"; then
+    block_upgrade "root bootstrap approval is still present"
+fi
+
+transactions="${root_control}/transactions"
+if entry_exists "${transactions}"; then
+    # r6 removes this parent after successful transaction cleanup.
+    case "${old_version}" in
+        1.106.7-7[02]0106168)
+            block_upgrade "the r6 root bootstrap transaction directory is still present"
+            ;;
+    esac
+
+    if [ -L "${transactions}" ] || [ ! -d "${transactions}" ]; then
+        block_upgrade "invalid root bootstrap transaction directory"
+    fi
+    if inspectable_directory "${transactions}"; then
+        transaction_entry="$(find "${transactions}" -mindepth 1 -maxdepth 1 -print -quit)" ||
+            block_upgrade "cannot inspect the root bootstrap transaction directory"
+        [ -z "${transaction_entry}" ] ||
+            block_upgrade "the root bootstrap transaction directory is not empty"
+    else
+        # Earlier removals left a root-owned 0700 parent. The mandatory
+        # privileged precheck must verify its contents for those releases.
+        [ "$(stat -c '%u:%a' "${transactions}")" = "${root_uid}:700" ] ||
+            block_upgrade "cannot inspect the root bootstrap transaction directory"
+        case "${old_version}" in
+            1.106.7-7[02]010616[4-7])
+                ;;
+            1.106.7-7[02]0106007)
+                # Stock shares the r1 build IDs. Require the old fork's
+                # installed outer files before using the legacy exception.
+                for marker in "${conf}/privilege.bootstrap-root" \
+                    "${conf}/root-payload.manifest" \
+                    "${package_root}/scripts/tailscale-synology-bootstrap"; do
+                    if ! readable_regular_file "${marker}" ||
+                        [ "$(stat -c %u "${marker}")" != "${root_uid}" ]; then
+                        block_upgrade "cannot verify the r1 root bootstrap layout"
+                    fi
+                done
+                ;;
+            *)
+                block_upgrade "cannot inspect the root bootstrap transaction directory"
+                ;;
+        esac
+    fi
+fi
+
+for privilege_file in "${active_privilege}" "${package_template}"; do
+    readable_regular_file "${privilege_file}" ||
+        block_upgrade "cannot read the installed privilege file ${privilege_file}"
+done
+
+# Exact bytes of the shipped DSM 7 sideload and Package Center templates.
+template_checksum="$(sha256sum "${package_template}")" ||
+    block_upgrade "cannot verify the installed package-user privilege template"
+case "${template_checksum%% *}" in
+    17bf8b3ef13924ccf835006faf6b7e26ade78a70945cb0bf0a165e703473ba50|\
+    f4aa7c383e826638fe128d2ac8d525c264918e53fe159125385a67bfd3eb69a8)
+        ;;
+    *)
+        block_upgrade "unrecognized installed package-user privilege template"
+        ;;
+esac
+
+cmp -s "${active_privilege}" "${package_template}" ||
+    block_upgrade "active privilege differs from the installed package-user template"
+
 exit 0
