@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "release_commit": "337bd431393e425f8ca544c27142d104829cff33",
+  "release_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "source_base": {
+    "candidate": "v1.106.7-r5",
+    "commit": "cd86a9c9897675ae1677bb0563e90adb0071da7d",
+    "tree": "63a251ee724dae8aab3fa931c4193c125c907966"
+  },
+  "upstream": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.106.7",
+    "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+  },
+  "upstream_verification": "PASS",
+  "downstream_commit_count": 34,
+  "valid_signature_count": 34,
+  "matching_single_signoff_count": 34,
+  "new_signed_commits": [
+    "0f81027f5a7ad7f494e646abf8771fa93ec0efa0",
+    "54c5b4664e02954ef37762490fa365cca548e9cd",
+    "a4357f82ae459eeb227b4e4dc5860b070561ce25",
+    "50a8e3f88e357f262d0d5836df1fff9757f82de4",
+    "1cef28ab407410f7787ee8bc4de19d9bd2b1f258",
+    "bd1012663391ba5e47e5caa497cec70001deb9e7",
+    "189b97d6d1a704cc011814dcf5a96731397476e7",
+    "98002ff4a51aa57e3a5574e3030de51b5c0c9277",
+    "337bd431393e425f8ca544c27142d104829cff33"
+  ],
+  "patch_format": "mail",
+  "patch_count": 34,
+  "patch_checksum": "PASS",
+  "patch_round_trip_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "patch_round_trip": "PASS",
+  "patch_intermediate_tree_match": "PASS",
+  "pinned_go_version": "go1.27.4 linux/amd64",
+  "declared_go_patterns": [
+    "./release/dist",
+    "./release/dist/synology",
+    "./cmd/tailscale/cli",
+    "./cmd/tailscaled",
+    "./ipn/ipnlocal",
+    "./ipn/localapi",
+    "./util/linuxfw",
+    "./wgengine/router/..."
+  ],
+  "go_passed_packages": [
+    "tailscale.com/cmd/tailscale/cli",
+    "tailscale.com/cmd/tailscaled",
+    "tailscale.com/ipn/ipnlocal",
+    "tailscale.com/ipn/localapi",
+    "tailscale.com/release/dist",
+    "tailscale.com/release/dist/synology",
+    "tailscale.com/util/linuxfw",
+    "tailscale.com/wgengine/router",
+    "tailscale.com/wgengine/router/osrouter"
+  ],
+  "go_tests": "PASS",
+  "supplemental_isolated_tests": {
+    "exit_code": 0,
+    "loopback_only": true,
+    "packages": {
+      "tailscale.com/release/dist": {
+        "top_level_pass": 3,
+        "subtest_pass": 5,
+        "package": "pass"
+      },
+      "tailscale.com/release/dist/synology": {
+        "top_level_pass": 17,
+        "subtest_pass": 25,
+        "package": "pass"
+      },
+      "tailscale.com/cmd/tailscale/cli": {
+        "top_level_pass": 82,
+        "subtest_pass": 545,
+        "package": "pass"
+      },
+      "tailscale.com/ipn/ipnlocal": {
+        "subtest_pass": 974,
+        "top_level_pass": 259,
+        "subtest_skip": 1,
+        "top_level_skip": 1,
+        "package": "pass"
+      },
+      "tailscale.com/cmd/tailscaled": {
+        "top_level_pass": 32,
+        "subtest_pass": 32,
+        "package": "pass"
+      },
+      "tailscale.com/ipn/localapi": {
+        "subtest_pass": 96,
+        "top_level_pass": 19,
+        "package": "pass"
+      },
+      "tailscale.com/util/linuxfw": {
+        "subtest_pass": 261,
+        "top_level_pass": 69,
+        "top_level_skip": 12,
+        "subtest_skip": 2,
+        "package": "pass"
+      },
+      "tailscale.com/wgengine/router": {
+        "subtest_pass": 5,
+        "top_level_pass": 2,
+        "package": "pass"
+      },
+      "tailscale.com/wgengine/router/osrouter": {
+        "subtest_pass": 146,
+        "top_level_pass": 37,
+        "top_level_skip": 3,
+        "package": "pass"
+      }
+    },
+    "counts": {
+      "top_level_pass": 520,
+      "subtest_pass": 2089,
+      "subtest_skip": 3,
+      "top_level_skip": 16
+    },
+    "failures": []
+  },
+  "synology_package_tests": {
+    "top_level_pass": 17,
+    "subtest_pass": 25,
+    "package": "pass"
+  },
+  "shell_syntax": "PASS",
+  "shell_test_suites": 10,
+  "offline_control_test_counts": {
+    "check-synology-reboot": 19,
+    "compare-synology-rollback": 21,
+    "validate-synology-runtime": 54,
+    "check-synology-companion": 25
+  },
+  "shell_timing": {
+    "initial_full_run": "43 of 44 bootstrap cases passed. The mock hung-start rollback took 6 seconds against a 5-second limit during concurrent compilation.",
+    "focused_unchanged_case_passes": 3,
+    "complete_unmodified_repeat": "PASS",
+    "qualification": "Timing sensitivity remains possible. Concurrency was observed, causality was not established."
+  },
+  "harness_notes": [
+    "The first local diff check included generated mail context lines. The repository exclusion for generated patches was applied and the source checked separately."
+  ],
+  "external_receipt_sha256": {
+    "verification/check-synology-reboot.log": "f56565e452a24499f357876a8123bd86d1e562ff77e71017c57195456096525d",
+    "verification/compare-synology-rollback.log": "bab596102e507ecf9167c674ad7a56250269a368a8fab19263083f886857bb1f",
+    "verification/validate-synology-runtime.log": "ab4edd6f42850dfcc5af30e222caedcdc3e4cdbf20b88cddc9a618156ec0f8eb",
+    "verification/check-synology-companion.log": "5a9425b48247e81868b10914ed77332b2cbef18e1376429fccbf7813c5777eff",
+    "verification/upstream-tag.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
+    "verification/inspect-sideload.log": "e369928d0000edfb703b5d4a368b07fc4d2a6417ef458c9fe239d65726691b9c",
+    "verification/inspect-package-center-reference.log": "f68131e1d8752e18079184a3adabc2d1c2fa0ff2dbecd8e1adb747423ba609b9",
+    "verification/intermediate-replay.log": "80a2f30ebb1406355ebca5b8e03cd4b0d2273c6ea334854ec4a00799bf05819d",
+    "verification/collection.log": "386a81d79518f0024b0d70ef49394718ad926893c99c25c06c1156be185818d8",
+    "verification/product-shell-validation.log": "99f8797ea470b8372151d2245b95a852542c410e88cd2f04b335f980de4a8d48",
+    "verification/focused-hung-start.log": "584a494533e4d8f846d938c4b19f80767676a5c52d7b9b65c2c50f756c7b9a26",
+    "verification/product-shell-repeat.log": "5f5222d9e37b402f2df1bfae3b23c8ef82124559814d6a12c728f6e706da9471",
+    "verification/patch-checksums.log": "bc52f24f986fe33aeaa05de57c7503c295de35aecbc75c571a1fdc4c88788f22",
+    "verification/signed-source-bundle-restore.log": "1bb5cc9a2154335e32a49644d4896baae9e025fdf1cabd21f51db5585c58e0dc",
+    "verification/signed-series.txt": "3b73ec6359cd9c462bf9901fe8617b15d1d653750b49423d3d2b0a5d24533a47",
+    "verification/isolated-go/outcome.json": "0ad751066a79e11a988ac6cdb79c64933dd257482df3f8795f009e224fc6e48d",
+    "verification/isolated-go/go-test.jsonl": "1439d9d3d63b6501a74e65ed259921a6679633e6fd7d64d34837f322570f80ae",
+    "verification/package-action.json": "014eb71063977a59783dfe7db1b8d0645e575ce76007cb2f7f73ffd3754cf049",
+    "intake-receipts/build-deps-mod-verify.log": "b4537ed75f533f993f371954de47e42a793b8e5b0587577de7e27fb3e50696bd",
+    "rebuild-receipts/dry-run.log": "d3639d431d9ebe48f2209f80458333974aeefbf193d60075db3ee165a15ad5cb"
+  }
+}

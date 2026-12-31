@@ -1,11 +1,11 @@
 # Synology v1.106.7-r6 shutdown qualification
 
-**Unaccepted source work.** The [candidate input](../../../release/candidates/v1.106.7-r6.yaml)
-pins upstream v1.106.7 and the sealed r5 predecessor. The target DSM 7
+**Unaccepted local build.** The [candidate input](../../../release/candidates/v1.106.7-r6.yaml)
+pins upstream v1.106.7 and the sealed r5 predecessor. The DSM 7
 sideload version is `1.106.7-700106168`. The Package Center reference
 uses `1.106.7-720106168`. Keep the verified companion at `1.1.0-4`.
-These identifiers describe planned packages. No package or hardware
-result is implied.
+Use only the sideload for future attended testing. Both packages require
+DSM 7.3-86009 or newer. Hardware acceptance is outstanding.
 
 See the [5R-G through 5R-L correction record](CORRECTIONS.md) for the
 current source checkpoint. The [vendor analysis](RESEARCH.md) documents
@@ -168,6 +168,54 @@ passed 21 cases. Independent review repeated the failed-start case and
 checked the correction for interrupted transactions and writer selection.
 These results describe the previous source checkpoint. See the
 [correction record](CORRECTIONS.md) for the current tests and replay.
+
+## Local build and verification on Docker-01 (5S-A through 5S-C)
+
+The [result](../../../tests/releases/v1.106.7-r6/release-identity.yaml)
+pins signed source `337bd431393e425f8ca544c27142d104829cff33` and tree
+`c34fc48d479a44f337b989eadc4080c86f8184e8`. All 34 signatures and
+sign-offs verified. Replaying the mail series reproduced every tree.
+An isolated restore of the signed source bundle required the exact upstream
+commit in the result. The bundle preserves the original commit signatures.
+
+The [build record](../../../tests/releases/v1.106.7-r6/reproducible-build/manifest.json)
+covers a direct wrapper build and a candidate rebuild on the same host
+using Go 1.27.4 and the same verified modules. The rebuild used an empty
+compilation cache. Each complete SPK matched its first build byte for byte.
+Both packages contain the same inner archive. The outer privilege files
+differ. Select by [role and SHA-256](../../../tests/releases/v1.106.7-r6/release-assets.tsv).
+Keep both roles in separate directories. The SPKs and bundle are retained
+outside Git under `tailscale-synology-dsm-v1.106.7-r6-artifacts-337bd4313/`
+beside the product checkout.
+
+The [test summary](../../../tests/releases/v1.106.7-r6/source-validation/summary.json)
+records nine passing Go packages, skips, 119 offline control cases and ten
+passing shell suites on repeat. During concurrent compilation the mock
+hung-start rollback took six seconds against its five-second limit. It
+passed three isolated repeats and the full rerun with unchanged limits.
+Scheduling sensitivity remains possible. The packaged CLI reached a mock
+LocalAPI for each role in isolation. These checks do not establish DSM
+startup, shutdown or routing behavior.
+
+Verify the seven records against the [checksum list](../../../tests/releases/v1.106.7-r6/SHA256SUMS)
+with SHA-256 `446e8803d789a4f756a3dfb23f1bc87680af80fe02682f7a4a9b97560d609deb`.
+Keep r4 stopped and preserve the existing recovery material. This local
+result grants no permission to install, bootstrap, reboot or publish.
+
+### Next iteration only
+
+The general builder still offers an unflagged DSM 7.2 x86_64 sideload.
+It shares the Package Center filename and version with different active
+privileges. The release wrapper already excludes it. Reserve that x86_64
+track for Package Center during both enumeration and direct builds.
+Keep the DSM 7 x86_64 sideload and all other architectures unchanged.
+
+The external draft `next-iteration/exclude-generic-dsm7-2-x86_64.diff`
+under the artifact directory has SHA-256
+`5032350dc1e9c1ce49f40ae63b3d0d2f091110130f45e496ccaa3cdde5881526`.
+It passed 11 focused tests on disposable copies. It remains outside the
+r6 source and patch series. Review and rerun the package suite when
+applying it to the next signed source stack.
 
 ## Remaining lab gates
 

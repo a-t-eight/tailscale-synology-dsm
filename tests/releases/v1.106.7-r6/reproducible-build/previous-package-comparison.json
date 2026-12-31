@@ -1,0 +1,76 @@
+{
+  "package-center-reference": {
+    "filename": "tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
+    "info_changed": [
+      "create_time",
+      "extractsize",
+      "version"
+    ],
+    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "inner_changed": [
+      "bin/tailscale",
+      "bin/tailscale-synology-bootstrap",
+      "bin/tailscaled"
+    ],
+    "outer_changed": [
+      "INFO",
+      "conf/root-payload.manifest",
+      "package.tgz",
+      "scripts/preupgrade",
+      "scripts/start-stop-status",
+      "scripts/tailscale-synology-bootstrap"
+    ],
+    "ownership_and_modes": "unchanged",
+    "previous_filename": "tailscale-x86_64-1.106.7-720106167-dsm7-2.spk",
+    "previous_inner_archive_sha256": "7ab46dbc4047c284b57bfb0864ff38c6f6370e6426d7d30edf139f87c8e6f355",
+    "previous_sha256": "82f05ef9b1ae0319a110891091b5dbad6a81c773d3418642794066a42e2d6e2f",
+    "root_records_changed": [
+      "scripts/preupgrade",
+      "scripts/start-stop-status",
+      "scripts/tailscale-synology-bootstrap",
+      "target/bin/tailscale",
+      "target/bin/tailscale-synology-bootstrap",
+      "target/bin/tailscaled"
+    ],
+    "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7",
+    "source_lifecycle_byte_comparison": "PASS",
+    "verdict": "PASS"
+  },
+  "sideload": {
+    "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
+    "info_changed": [
+      "create_time",
+      "extractsize",
+      "version"
+    ],
+    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "inner_changed": [
+      "bin/tailscale",
+      "bin/tailscale-synology-bootstrap",
+      "bin/tailscaled"
+    ],
+    "outer_changed": [
+      "INFO",
+      "conf/root-payload.manifest",
+      "package.tgz",
+      "scripts/preupgrade",
+      "scripts/start-stop-status",
+      "scripts/tailscale-synology-bootstrap"
+    ],
+    "ownership_and_modes": "unchanged",
+    "previous_filename": "tailscale-x86_64-1.106.7-700106167-dsm7.spk",
+    "previous_inner_archive_sha256": "7ab46dbc4047c284b57bfb0864ff38c6f6370e6426d7d30edf139f87c8e6f355",
+    "previous_sha256": "2d039efbece20b17d13418085b0d0375cf172cd8a145cefd511522174d803c51",
+    "root_records_changed": [
+      "scripts/preupgrade",
+      "scripts/start-stop-status",
+      "scripts/tailscale-synology-bootstrap",
+      "target/bin/tailscale",
+      "target/bin/tailscale-synology-bootstrap",
+      "target/bin/tailscaled"
+    ],
+    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
+    "source_lifecycle_byte_comparison": "PASS",
+    "verdict": "PASS"
+  }
+}

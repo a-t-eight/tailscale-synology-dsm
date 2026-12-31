@@ -1,0 +1,119 @@
+{
+  "artifact_set": "build-a",
+  "artifacts": {
+    "package-center-reference": {
+      "active_privilege": "package-capabilities",
+      "binaries": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscale",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "elf_version_stamps_verified": true,
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-34-t337bd4313",
+          "mode": "0755",
+          "sha256": "0603c4e1a5f4e7550adfa0f761706e6efdb44eeeb085cea20a99c64e7066b67f",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "337bd431393e425f8ca544c27142d104829cff33"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscaled",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "elf_version_stamps_verified": true,
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-34-t337bd4313",
+          "mode": "0755",
+          "sha256": "0d609953e7925e06b391dd193d79131e71b1201384dcd45cbe1293697f98bc96",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "337bd431393e425f8ca544c27142d104829cff33"
+        }
+      },
+      "bytes": 42160640,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "dependency_dsm_minimum": "7.3-86009",
+      "filename": "tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
+      "full_version": "1.106.7-720106168",
+      "independent_archive_and_source_checks": "PASS",
+      "info_install_dependencies": [],
+      "inner_members": 11,
+      "inner_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+      "lifecycle_shell_scripts": 5,
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "root_payload_records": 16,
+      "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7"
+    },
+    "sideload": {
+      "active_privilege": "package-only",
+      "binaries": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscale",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "elf_version_stamps_verified": true,
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-34-t337bd4313",
+          "mode": "0755",
+          "sha256": "0603c4e1a5f4e7550adfa0f761706e6efdb44eeeb085cea20a99c64e7066b67f",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "337bd431393e425f8ca544c27142d104829cff33"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscaled",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "elf_version_stamps_verified": true,
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-34-t337bd4313",
+          "mode": "0755",
+          "sha256": "0d609953e7925e06b391dd193d79131e71b1201384dcd45cbe1293697f98bc96",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "337bd431393e425f8ca544c27142d104829cff33"
+        }
+      },
+      "bytes": 42160640,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "dependency_dsm_minimum": "7.3-86009",
+      "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
+      "full_version": "1.106.7-700106168",
+      "independent_archive_and_source_checks": "PASS",
+      "info_install_dependencies": [],
+      "inner_members": 11,
+      "inner_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+      "lifecycle_shell_scripts": 5,
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "root_payload_records": 16,
+      "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330"
+    }
+  },
+  "cross_role_differences": [
+    "INFO",
+    "conf/privilege",
+    "conf/privilege.bootstrap-package",
+    "conf/root-payload.manifest"
+  ],
+  "cross_role_inner_archive_identical": true,
+  "package_binaries_executed": false,
+  "pinned_go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "schema_version": 1,
+  "scope": "independent offline static SPK intake inspection",
+  "source_commit": "337bd431393e425f8ca544c27142d104829cff33",
+  "source_date_epoch": 1798687390,
+  "source_git_signature": "good",
+  "source_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "verdict": "PASS"
+}

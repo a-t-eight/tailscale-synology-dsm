@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "release_commit": "337bd431393e425f8ca544c27142d104829cff33",
+  "release_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "source_base": {
+    "candidate": "v1.106.7-r5",
+    "commit": "cd86a9c9897675ae1677bb0563e90adb0071da7d",
+    "tree": "63a251ee724dae8aab3fa931c4193c125c907966"
+  },
+  "build_count": 2,
+  "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
+  "scope": "Same Docker-01 Linux amd64 host, pinned Go and verified module cache. The second build used a fresh compilation cache. Both complete SPKs compared byte for byte.",
+  "recipe": {
+    "launcher": [
+      "env",
+      "-i"
+    ],
+    "source_worktree": "Clean signed r6 candidate on Docker-01",
+    "shared_environment": {
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "TZ": "UTC",
+      "GOENV": "off",
+      "GOTOOLCHAIN": "local",
+      "GOMAXPROCS": "4",
+      "GOFLAGS": "-p=4",
+      "GOPROXY": "off",
+      "GOSUMDB": "off",
+      "SOURCE_DATE_EPOCH": "1798687390",
+      "GIT_OPTIONAL_LOCKS": "0",
+      "GIT_NO_LAZY_FETCH": "1",
+      "GIT_ALLOW_PROTOCOL": "file"
+    },
+    "build_a": {
+      "argv": [
+        "bash",
+        "tool/build-synology-root-bootstrap.sh",
+        "$ARTIFACT_ROOT/intake"
+      ],
+      "GOCACHE": "shared pinned-toolchain cache",
+      "command_sha256": "ab8b0b33c4b1952e06859fe2b534517603597dc9776669d674a0a1eb70f9d863"
+    },
+    "build_b": {
+      "argv": [
+        "bash",
+        "$CONTROL/scripts/release/build-candidate.sh",
+        "--control-worktree",
+        "$CONTROL",
+        "--source-worktree",
+        "$SOURCE",
+        "--manifest",
+        "$UNACCEPTED_RESULT",
+        "--role",
+        "candidate",
+        "--output-root",
+        "$ARTIFACT_ROOT/reproduction",
+        "--confirm-build"
+      ],
+      "GOCACHE": "fresh isolated compilation cache",
+      "control_commit": "ee600d5e5d58131970ef1301859fc195255ea01a",
+      "TS_DEBUG_DISABLE_SRC_VALID_MARK": "true",
+      "command_sha256": "591aba096e3e5a2e089f790df210e74925d101535a5357adc48ddb6231e576d1"
+    }
+  },
+  "source_date_epoch_method": "Signed source commit timestamp",
+  "go_version": "go1.27.4 linux/amd64",
+  "go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "sideload": {
+    "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
+    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
+    "bytes": 42160640,
+    "full_version": "1.106.7-700106168",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "e369928d0000edfb703b5d4a368b07fc4d2a6417ef458c9fe239d65726691b9c"
+  },
+  "package_center_reference": {
+    "filename": "tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
+    "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7",
+    "bytes": 42160640,
+    "full_version": "1.106.7-720106168",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "f68131e1d8752e18079184a3adabc2d1c2fa0ff2dbecd8e1adb747423ba609b9"
+  },
+  "binary_long_version": "1.106.7-34-t337bd4313",
+  "build_a_receipt_sha256": "d91657a79d9dbd616d5c7c2fc69b5f70c972581ae36cda0f9d43d4cc105395d8",
+  "build_b_receipt_sha256": "edf98f6e0261099d714b39f30d55b91399bd754d14a913e41b1317fa479528d3",
+  "build_b_metadata_sha256": "00176611fca172c4fae19e768404e2db6007fe2160432193cf9ea60da4ce9bb5",
+  "packaged_debug_action_evidence": "reproducible-build/package-action.json",
+  "minimum_dsm": "7.3-86009",
+  "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+  "qualification_companion": "1.1.0-4",
+  "companion_sha256": "73e53edc36ebd30af803c34d985df8c3501c8b227b8bb4033ee2cd245b0641f9",
+  "previous_package_comparison_sha256": "5bdbe1a6322c9f5db1b9f2e5fae74a0101a922fa3daf2facb2941c243c33d98f",
+  "independent_inspection_sha256": "63ab29fd5aa55b05ae06244e31b186c5316560da67244fbdc87a1dd31bca8861",
+  "signed_source_bundle": {
+    "filename": "tailscale-synology-v1.106.7-r6-337bd4313-signed-source.bundle",
+    "sha256": "ff2838db163e5f2b4dc57b0a746ea9af1b854575b865f1890d219ed64c15b62b",
+    "bytes": 213721,
+    "prerequisite_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "source_ref": "refs/heads/work/v1.106.7-r6-synology",
+    "release_commit": "337bd431393e425f8ca544c27142d104829cff33",
+    "release_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+    "restore_scope": "Standalone repository, exact shallow upstream prerequisite, no product object alternates",
+    "restored_signature_count": 34,
+    "restore": "PASS",
+    "git_fsck": "PASS",
+    "restore_receipt_sha256": "1bb5cc9a2154335e32a49644d4896baae9e025fdf1cabd21f51db5585c58e0dc"
+  },
+  "verdict": "PASS"
+}

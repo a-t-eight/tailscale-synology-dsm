@@ -1,0 +1,32 @@
+[
+  {
+    "compiled_daemon_elf_action_string": "PASS",
+    "compiled_daemon_stop_flags": "PASS",
+    "connect_syscalls": "one private mock AF_UNIX socket only",
+    "daemon_executed": false,
+    "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
+    "mock_localapi_method": "POST",
+    "mock_localapi_response": 200,
+    "mock_localapi_uri": "/localapi/v0/debug?action=reconcile-synology-netfilter",
+    "network": "isolated, no host network or services",
+    "packaged_cli_debug_action": "reconcile-synology-netfilter",
+    "packaged_cli_exit_status": 0,
+    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
+    "source_commit": "337bd431393e425f8ca544c27142d104829cff33"
+  },
+  {
+    "compiled_daemon_elf_action_string": "PASS",
+    "compiled_daemon_stop_flags": "PASS",
+    "connect_syscalls": "one private mock AF_UNIX socket only",
+    "daemon_executed": false,
+    "filename": "tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
+    "mock_localapi_method": "POST",
+    "mock_localapi_response": 200,
+    "mock_localapi_uri": "/localapi/v0/debug?action=reconcile-synology-netfilter",
+    "network": "isolated, no host network or services",
+    "packaged_cli_debug_action": "reconcile-synology-netfilter",
+    "packaged_cli_exit_status": 0,
+    "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7",
+    "source_commit": "337bd431393e425f8ca544c27142d104829cff33"
+  }
+]
