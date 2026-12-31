@@ -404,7 +404,14 @@ func (r *linuxRouter) Up() error {
 	return nil
 }
 
-func (r *linuxRouter) Close() error {
+func (r *linuxRouter) Close() (closeErr error) {
+	defer func() {
+		if closeErr != nil && getDistroFunc() == distro.Synology {
+			// Write directly to stderr so DSM can capture this after the daemon log cap.
+			io.WriteString(os.Stderr, "synology-router-close: incomplete\n")
+		}
+	}()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed.Store(true)

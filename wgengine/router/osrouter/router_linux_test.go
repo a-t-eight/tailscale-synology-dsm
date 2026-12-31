@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -1022,8 +1023,12 @@ func TestSynologyNetfilterReadFailureKeepsRoutingCleanup(t *testing.T) {
 		wantDeletes = append(wantDeletes, strings.Join(fields, " "))
 	}
 	fake.ruleDeletes = nil
-	if err := r.Close(); !errors.Is(err, probeErr) {
-		t.Fatalf("Close error = %v, want %v", err, probeErr)
+	closeErr, stderr := closeRouterWithStderr(t, r)
+	if !errors.Is(closeErr, probeErr) {
+		t.Fatalf("Close error = %v, want %v", closeErr, probeErr)
+	}
+	if want := "synology-router-close: incomplete\n"; stderr != want {
+		t.Errorf("Close stderr = %q, want %q", stderr, want)
 	}
 	if got := fmt.Sprint(nfr.ipt4, nfr.ipt6); got != firewallBefore {
 		t.Fatal("an unreadable DSM table allowed firewall changes in Close")
@@ -1057,12 +1062,40 @@ func TestSynologyCloseOffAllowsVerifiedConnmarkRemoval(t *testing.T) {
 	nfr.connmarkPlacementErr = errors.New("mock unresolved DSM connmark placement")
 	foreign := "-p tcp -j ACCEPT"
 	nfr.ipt4["mangle/PREROUTING"] = []string{foreign, fakeConnmarkRestore}
-	if err := r.Close(); err != nil {
-		t.Fatalf("close while off: %v", err)
+	closeErr, stderr := closeRouterWithStderr(t, r)
+	if closeErr != nil {
+		t.Fatalf("close while off: %v", closeErr)
+	}
+	if stderr != "" {
+		t.Errorf("successful Close wrote to stderr: %q", stderr)
 	}
 	if got := nfr.ipt4["mangle/PREROUTING"]; !slices.Equal(got, []string{foreign}) {
 		t.Fatalf("close removed the wrong mangle rules: %q", got)
 	}
+}
+
+func closeRouterWithStderr(t *testing.T, r *linuxRouter) (error, string) {
+	t.Helper()
+	tstest.AssertNotParallel(t)
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+
+	stderr := os.Stderr
+	defer func() { os.Stderr = stderr }()
+	os.Stderr = write
+	closeErr := r.Close()
+	if err := write.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := io.ReadAll(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return closeErr, string(output)
 }
 
 func TestSynologyNetfilterRetriesFailedInitialSet(t *testing.T) {

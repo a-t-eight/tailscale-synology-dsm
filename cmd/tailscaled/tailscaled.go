@@ -203,6 +203,10 @@ func main() {
 		beCLI()
 		return
 	}
+	if handled, exitCode := verifySynologyNetfilterStopCommand(os.Args[1:], os.Stdout, os.Stderr, isSynologyRoot, verifySynologyNetfilterStopped); handled {
+		os.Exit(exitCode)
+	}
+
 	envknob.ApplyDiskConfig()
 	applyIntegrationTestEnvKnob()
 
