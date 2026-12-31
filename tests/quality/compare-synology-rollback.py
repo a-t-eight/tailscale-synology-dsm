@@ -17,6 +17,8 @@ SYSCTLS = """net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 0
 net.ipv4.conf.all.src_valid_mark = 0
 """
+MANAGED_SYSCTLS = SYSCTLS.replace(" = 0", " = 1")
+MANAGED_PROFILE = ("--profile", "stopped-managed")
 RAW = """*raw
 :PREROUTING ACCEPT [1:2]
 :OUTPUT ACCEPT [1:2]
@@ -89,7 +91,7 @@ class RollbackCompareTest(unittest.TestCase):
         self.paths[f"{side}-{capture}"].write_text(contents)
 
     def run_compare(self, status, expected=None, extra=()):
-        argv = [sys.executable, str(COMPARE)]
+        argv = [sys.executable, "-IB", str(COMPARE)]
         for name, path in self.paths.items():
             argv.extend([f"--{name}", str(path)])
         result = subprocess.run(
@@ -281,6 +283,144 @@ class RollbackCompareTest(unittest.TestCase):
         after.symlink_to(self.paths["before-ipv6"])
         self.run_compare(1, "cannot read capture")
         self.run_compare(2, "invalid arguments", extra=(PRIVATE,))
+
+    def use_managed_captures(self):
+        self.ipv6 += marked(MANGLE, "ip6tables-save")
+        for side in ("before", "after"):
+            self.write(side, "ipv6", self.ipv6)
+            self.write(side, "sysctl", MANAGED_SYSCTLS)
+
+    def test_stopped_managed_requires_opt_in_and_keeps_counter_normalization(self):
+        self.use_managed_captures()
+        self.write("after", "ipv4", self.ipv4.replace(STAMP, OTHER_STAMP).replace("[1:2]", "[5:23]", 1))
+        output = self.run_compare(0, "the early stopped managed capture", extra=MANAGED_PROFILE)
+        self.assertEqual(output.count("PASS:"), 3)
+        self.run_compare(1, "sysctl does not match the stopped r3 baseline")
+
+    def test_stopped_managed_rejects_wrong_sysctl_at_either_read(self):
+        self.use_managed_captures()
+        for side in ("before", "after"):
+            for setting in MANAGED_SYSCTLS.splitlines():
+                with self.subTest(side=side, setting=setting):
+                    wrong = MANAGED_SYSCTLS.replace(setting, setting.replace(" = 1", " = 0"))
+                    self.write(side, "sysctl", wrong)
+                    self.run_compare(
+                        1, f"FAIL: sysctl {side}: sysctl does not match the stopped managed profile",
+                        extra=MANAGED_PROFILE,
+                    )
+            self.write(side, "sysctl", MANAGED_SYSCTLS)
+
+    def test_stopped_managed_requires_exact_table_inventory(self):
+        self.use_managed_captures()
+        ipv4_extra = FILTER.split(":DEFAULT_INPUT", 1)[0].replace("*filter", "*security") + "COMMIT\n"
+        ipv6_extra = NAT.split(":DOCKER", 1)[0] + "COMMIT\n"
+        for capture, original, absent, extra in (
+            ("ipv4", self.ipv4, marked(NAT, "iptables-save"), marked(ipv4_extra, "iptables-save")),
+            ("ipv6", self.ipv6, marked(MANGLE, "ip6tables-save"), marked(ipv6_extra, "ip6tables-save")),
+        ):
+            for altered, reason in (
+                (original.replace(absent, ""), "missing or incomplete firewall table"),
+                (original + extra, "unexpected firewall table"),
+            ):
+                with self.subTest(capture=capture, reason=reason):
+                    for side in ("before", "after"):
+                        self.write(side, capture, altered)
+                    self.run_compare(1, reason, extra=MANAGED_PROFILE)
+            for side in ("before", "after"):
+                self.write(side, capture, original)
+
+    def test_stopped_managed_requires_positive_legacy_metadata(self):
+        self.use_managed_captures()
+        for capture, program in (("ipv4", "iptables-save"), ("ipv6", "ip6tables-save")):
+            explicit = getattr(self, capture)
+            multi = explicit.replace(program, "xtables-legacy-multi").replace(" (legacy)", "")
+            for side in ("before", "after"):
+                self.write(side, capture, multi)
+            self.run_compare(0, extra=MANAGED_PROFILE)
+            for ambiguous in (
+                explicit.replace(" (legacy)", ""),
+                multi.replace("xtables-legacy-multi", "xtables-multi"),
+                explicit.replace("(legacy)", "(nf_tables)"),
+                "".join(line for line in explicit.splitlines(keepends=True) if not line.startswith("#")),
+            ):
+                with self.subTest(capture=capture):
+                    for side in ("before", "after"):
+                        self.write(side, capture, ambiguous)
+                    self.run_compare(1, "legacy firewall provider metadata required", extra=MANAGED_PROFILE)
+            for side in ("before", "after"):
+                self.write(side, capture, explicit)
+
+    def test_stopped_managed_accepts_legacy_version_line_with_plain_save_headers(self):
+        self.use_managed_captures()
+        for capture, original, program in (
+            ("ipv4", self.ipv4, "iptables-save"),
+            ("ipv6", self.ipv6, "ip6tables-save"),
+        ):
+            capture_text = f"{program} v1.8.3 (legacy)\n" + original.replace(" (legacy)", "")
+            self.write("before", capture, capture_text)
+            self.write("after", capture, capture_text.replace(STAMP, OTHER_STAMP).replace("[1:2]", "[5:23]", 1))
+        self.assertEqual(self.run_compare(0, extra=MANAGED_PROFILE).count("PASS:"), 3)
+        self.run_compare(1, "malformed firewall export")
+
+    def test_stopped_managed_version_line_must_match_every_save_header(self):
+        self.use_managed_captures()
+        version = "iptables-save v1.8.3 (legacy)\n"
+        plain = self.ipv4.replace(" (legacy)", "")
+        self.write("before", "ipv4", version + plain)
+        first_header, remaining = plain.split("\n", 1)
+        wrong_later_header = first_header + "\n" + remaining.replace("v1.8.3", "v1.8.4", 1)
+        unmarked = "".join(line for line in plain.splitlines(keepends=True) if not line.startswith("#"))
+        changes = (
+            ("missing version", plain, "legacy firewall provider metadata required"),
+            ("missing backend", version.replace(" (legacy)", "") + plain, "malformed firewall export"),
+            ("nonlegacy version", version.replace("legacy", "nf_tables") + plain,
+             "legacy firewall provider metadata required"),
+            ("wrong family", version.replace("iptables", "ip6tables") + plain, "wrong address family"),
+            ("wrong provider", version + plain.replace("iptables-save", "xtables-legacy-multi"),
+             "does not match version evidence"),
+            ("late wrong version", version + wrong_later_header, "does not match version evidence"),
+            ("contradicting backend", version + self.ipv4.replace("(legacy)", "(nf_tables)"),
+             "conflicting firewall backend metadata"),
+            ("duplicate version", version + version + plain, "malformed firewall export"),
+            ("missing headers", version + unmarked, "legacy firewall provider metadata required"),
+        )
+        for label, contents, reason in changes:
+            with self.subTest(label=label):
+                self.write("after", "ipv4", contents)
+                output = self.run_compare(1, reason, extra=MANAGED_PROFILE)
+                self.assertIn("FAIL: IPv4 firewall after:", output)
+                self.assertNotIn("FAIL: IPv4 firewall before:", output)
+
+    def test_stopped_managed_rejects_order_drift_and_late_or_stable_residue(self):
+        self.use_managed_captures()
+        reordered = self.ipv4.replace(f"{ALLOW}\n{DROP}", f"{DROP}\n{ALLOW}")
+        self.write("after", "ipv4", reordered)
+        self.run_compare(1, "IPv4 firewall differs", extra=MANAGED_PROFILE)
+        residue = self.ipv4.replace(
+            ":DOCKER - [0:0]\n", ":DOCKER - [0:0]\n:ts-postrouting - [0:0]\n",
+        ).replace(
+            "-j MASQUERADE\nCOMMIT",
+            "-j MASQUERADE\n-A POSTROUTING -j ts-postrouting\n"
+            "-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE\nCOMMIT",
+        )
+        self.write("after", "ipv4", residue)
+        output = self.run_compare(1, "FAIL: IPv4 firewall after: Tailscale", extra=MANAGED_PROFILE)
+        self.assertNotIn("FAIL: IPv4 firewall before:", output)
+        self.write("before", "ipv4", residue)
+        self.run_compare(1, "FAIL: IPv4 firewall before: Tailscale", extra=MANAGED_PROFILE)
+
+    def test_stopped_managed_remains_bound_to_distinct_inputs(self):
+        self.use_managed_captures()
+        before = self.paths["before-sysctl"]
+        after = self.paths["after-sysctl"]
+        after.unlink()
+        os.link(before, after)
+        self.run_compare(1, "capture file already used", extra=MANAGED_PROFILE)
+
+    def test_duplicate_or_invalid_profile_cannot_replace_selection(self):
+        self.run_compare(2, "invalid arguments", extra=(*MANAGED_PROFILE, "--profile=stopped-r3"))
+        self.run_compare(2, "invalid arguments", extra=(*MANAGED_PROFILE, *MANAGED_PROFILE))
+        self.run_compare(2, "invalid arguments", extra=("--profile", PRIVATE))
 
 
 if __name__ == "__main__":

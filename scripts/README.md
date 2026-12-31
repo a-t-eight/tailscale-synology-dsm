@@ -16,6 +16,11 @@ Planned script groups:
 
 ## NAS tools
 
+- `nas/compare-synology-rollback.py` compares private firewall and sysctl
+  captures offline. The default checks the original r3 baseline. Use
+  `--profile stopped-managed` only for the
+  [r6 managed stop procedure](../docs/releases/v1.106.7-r6/README.md#offline-comparison-for-the-reviewed-managed-host).
+  Run `python3 -IB tests/quality/compare-synology-rollback.py -v` on Linux.
 - `nas/check-synology-reboot.py` checks captured daemon and worker health,
   managed IPv4 jump order and the native IPv6 default after reboot. Follow the
   [r5 offline reboot procedure](../docs/releases/v1.106.7-r5/README.md#offline-reboot-check).
