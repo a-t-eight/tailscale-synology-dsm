@@ -502,6 +502,8 @@ env \
         bootstrap_current=0
         localapi_ready=1
         reconciler_start_result=0
+        routing_result=0
+        routing_policy_result=0
         actions=""
 
         daemon_pid() {
@@ -525,11 +527,17 @@ env \
         }
 
         apply_routing_sysctls() {
-            return 0
+            actions+=" routing"
+            return "$routing_result"
         }
 
         check_netfilter_prerequisites() {
-            return 0
+            actions+=" netfilter"
+        }
+
+        check_routing_policy_before_daemon() {
+            actions+=" routing-policy"
+            return "$routing_policy_result"
         }
 
         start_daemon() {
@@ -607,7 +615,13 @@ env \
         bootstrap_current=1
 
         daemon_running=0
-        check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
+        routing_result=1
+        check_start 1 " tun routing" "$2/start-result"
+        routing_result=0
+        routing_policy_result=1
+        check_start 1 " tun routing netfilter routing-policy" "$2/start-result"
+        routing_policy_result=0
+        check_start 1 " tun routing netfilter routing-policy start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
 
         printf "repeat-start-checks-pass\n"
 
