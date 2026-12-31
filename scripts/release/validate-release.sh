@@ -38,12 +38,32 @@ Usage:
 USAGE
 }
 
+remove_round_trip_scratch() {
+  local path="$1" error
+
+  if error="$(LC_ALL=C rm -rf -- "$path" 2>&1)"; then
+    return 0
+  fi
+
+  # A late directory entry can make a recursive removal fail on the last rmdir.
+  if [[ "$error" == *": Directory not empty" && "$error" != *$'\n'* &&
+    -d "$path" && ! -L "$path" ]]; then
+    if sleep 0.1 && rm -rf -- "$path"; then
+      release_notice "round-trip scratch removed on retry."
+      return 0
+    fi
+  fi
+
+  printf '%s\n' "$error" >&2
+  return 1
+}
+
 cleanup() {
   local status=$?
 
-  if [ -n "$TEMP_ROOT" ] && ! rm -rf -- "$TEMP_ROOT"; then
+  if [ -n "$TEMP_ROOT" ] && ! remove_round_trip_scratch "$TEMP_ROOT"; then
     release_fail "round-trip scratch could not be removed"
-    status=1
+    [ "$status" -ne 0 ] || status=1
   fi
 
   if [ -n "$TEMP_ALLOWED_SIGNERS" ] &&
@@ -51,7 +71,7 @@ cleanup() {
     rm \
       -f \
       -- \
-      "$TEMP_ALLOWED_SIGNERS" || status=1
+      "$TEMP_ALLOWED_SIGNERS" || { [ "$status" -ne 0 ] || status=1; }
   fi
 
   exit "$status"
@@ -710,7 +730,11 @@ if [ "$ROUND_TRIP" -eq 1 ]; then
     TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/tailscale-release-round-trip.XXXXXX")" || exit 1
     TEMP_WORKTREE="$TEMP_ROOT/source"
 
-    if ! release_replay_git clone --quiet --shared --no-checkout --template= -- "$SOURCE_WORKTREE" "$TEMP_WORKTREE" ||
+    # Keep automatic maintenance from racing cleanup of this short-lived clone.
+    if ! release_replay_git clone --quiet --shared --no-checkout --template= \
+      --config maintenance.auto=false \
+      --config gc.auto=0 \
+      -- "$SOURCE_WORKTREE" "$TEMP_WORKTREE" ||
       ! release_replay_git -C "$TEMP_WORKTREE" switch --quiet --detach "$UPSTREAM_COMMIT"; then
       release_fail "round-trip checkout at the upstream pin failed"
       FAILURES=$((FAILURES + 1))
