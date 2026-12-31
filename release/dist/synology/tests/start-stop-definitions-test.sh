@@ -610,6 +610,42 @@ env \
         check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
 
         printf "repeat-start-checks-pass\n"
+
+        daemon_status() {
+            [ "$daemon_running" -eq 1 ]
+        }
+
+        stop_reconciler() {
+            actions+=" stop-reconciler"
+            [ "$reconciler_running" -eq 1 ] || return 0
+            reconciler_running=0
+        }
+
+        cleanup_reconciler_runtime_dir() {
+            actions+=" runtime-cleanup"
+        }
+
+        run_stopped_netfilter_check() {
+            actions+=" verify"
+            printf "raw synthetic verifier output\n" >&2
+            [ "$verify_result" -eq 0 ]
+        }
+
+        daemon_running=1
+        reconciler_running=1
+        verify_result=0
+        actions=""
+        stop_service >"$2/stop-result" 2>&1 || exit 68
+        [ "$actions" = " stop-reconciler stop-daemon runtime-cleanup verify" ] || exit 69
+        [ "$(cat "$2/stop-result")" = "synology-netfilter-stopped: clean" ] || exit 70
+
+        daemon_running=0
+        verify_result=1
+        actions=""
+        stop_service >"$2/stop-result" 2>&1 || exit 71
+        [ "$actions" = " stop-reconciler runtime-cleanup verify" ] || exit 72
+        [ "$(cat "$2/stop-result")" = "synology-netfilter-stopped: incomplete" ] || exit 73
+        printf "stopped-netfilter-report-checks-pass\n"
     ' bash "${DEFINITIONS}" \
     "${TEST_ROOT}" \
     >"${STDOUT_FILE}" \
@@ -659,6 +695,7 @@ printf '%s\n' \
     runtime-contract-check-pass \
     degraded-status-check-pass \
     repeat-start-checks-pass \
+    stopped-netfilter-report-checks-pass \
     >"${EXPECTED}"
 
 if ! cmp -s \
@@ -673,6 +710,41 @@ then
     printf 'Actual:\n' >&2
     sed -n '1,20p' "${STDOUT_FILE}" >&2
 
+    exit 1
+fi
+
+
+DAEMON_OUTPUT_MOCK="${TEST_ROOT}/synthetic-daemon-output"
+cat >"${DAEMON_OUTPUT_MOCK}" <<'MOCK'
+#!/bin/bash
+for ((line=1; line<=200; line++)); do
+    printf 'synthetic daemon line %s\n' "${line}"
+done
+printf 'synology-router-close: incomplete\n' >&2
+printf 'synology-router-close: incomplete extra detail\n' >&2
+printf 'other synthetic daemon output\n'
+printf 'synology-router-close: incomplete\n' >&2
+MOCK
+chmod 0700 "${DAEMON_OUTPUT_MOCK}"
+
+SYNOPKG_DSM_VERSION_MAJOR=7 \
+    SYNOPKG_PKGVAR="${TEST_ROOT}/pkgvar" \
+    SYNOPKG_PKGDEST="${TEST_ROOT}/pkgdest" \
+    bash -c '
+        source "$1"
+        SERVICE_COMMAND="$2"
+        start_daemon
+        wait
+    ' bash "${DEFINITIONS}" "${DAEMON_OUTPUT_MOCK}"
+
+LIFECYCLE_LOG="${TEST_ROOT}/pkgvar/tailscaled.stdout.log"
+if [ "$(wc -l <"${LIFECYCLE_LOG}")" -ne 204 ] ||
+    [ "$(tail -n 3 "${LIFECYCLE_LOG}")" != "$(printf '%s\n' \
+        '[further tailscaled logs suppressed]' \
+        'synology-router-close: incomplete' \
+        'synology-router-close: incomplete')" ]; then
+    printf 'ERROR: the capped log did not retain only the fixed router Close diagnostic\n' >&2
+    tail -n 10 "${LIFECYCLE_LOG}" >&2
     exit 1
 fi
 

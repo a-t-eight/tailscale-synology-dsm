@@ -31,13 +31,15 @@ SYNOPKG_TIMEOUT_SECONDS="${TAILSCALE_SYNOLOGY_SYNOPKG_TIMEOUT_SECONDS:-60}"
 TARGET_ANCESTOR_STOP="${TAILSCALE_SYNOLOGY_TARGET_ANCESTOR_STOP:-/}"
 PROC_ROOT="/proc"
 
-if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
+if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ] &&
+    [ "${BASH_SOURCE[0]}" != "$0" ]; then
     PROC_ROOT="${TAILSCALE_SYNOLOGY_PROC_ROOT:-/proc}"
 fi
 
 STATE_SCHEMA="2"
 MANIFEST_SCHEMA="tailscale-synology-root-payload-v1"
 ROLLBACK_ARMED=0
+START_ATTEMPTED=0
 TRANSACTION_DIR=""
 STAGED_TEMP=""
 PREVIOUS_MODE="package"
@@ -568,7 +570,7 @@ inventory_target_payload() {
 }
 
 verify_promoted_target_payload() {
-    require_root_identity "${RESOLVED_TARGET}"
+    require_trusted_safe_directory "${RESOLVED_TARGET}"
     inventory_target_payload root
 }
 
@@ -674,6 +676,113 @@ stop_package() {
         sleep 1
     done
     die "tailscaled did not stop"
+}
+
+verify_package_processes_stopped() {
+    local process
+    local stat_line
+    local fields
+    local field
+    local state
+    local flags
+    local process_name
+    local arg
+    local has_argv
+
+    # A missing PID file does not prove that either package process exited.
+    [ -r "${PROC_ROOT}/self/stat" ] || return 1
+    for process in "${PROC_ROOT}"/[0-9]*; do
+        [ -d "${process}" ] || continue
+        if ! IFS= read -r stat_line <"${process}/stat"; then
+            [ ! -d "${process}" ] && continue
+            return 1
+        fi
+
+        # /proc/PID/stat's command name can contain spaces and parentheses.
+        # The fields after its closing parenthesis begin with state and flags
+        # is the seventh field in that remainder. PF_KTHREAD is 0x00200000.
+        fields="${stat_line##*) }"
+        state="${fields%% *}"
+        for ((field = 1; field < 7; field++)); do
+            fields="${fields#* }"
+        done
+        flags="${fields%% *}"
+        [[ "${state}" = [A-Za-z] && "${flags}" =~ ^[0-9]+$ ]] || return 1
+        if [ "${state}" = "Z" ] || (( (10#${flags} & 0x00200000) != 0 )); then
+            continue
+        fi
+
+        process_name="${stat_line%") "*}"
+        [ "${process_name#*(}" != "tailscaled" ] || return 1
+
+        # The reconciler is a script and its executable is the interpreter.
+        # Check the launch arguments as well as the kernel's process name.
+        has_argv=0
+        if ! {
+            while IFS= read -r -d '' arg; do
+                has_argv=1
+                case "${arg}" in
+                "${PACKAGE_TARGET}/bin/tailscaled"|"${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler")
+                    return 1
+                    ;;
+                esac
+            done
+        } <"${process}/cmdline"; then
+            [ ! -d "${process}" ] && continue
+            return 1
+        fi
+        if [ "${has_argv}" -eq 0 ] && [ -d "${process}" ]; then
+            # It may have exited since reading stat. A live user process
+            # without readable launch arguments leaves the result unknown.
+            if IFS= read -r stat_line <"${process}/stat" &&
+                [[ "${stat_line##*) }" = "Z "* ]]; then
+                continue
+            fi
+            [ ! -d "${process}" ] || return 1
+        fi
+    done
+}
+
+verify_stopped_netfilter() (
+    set -o pipefail
+
+    bootstrap_is_current || return 1
+    verify_package_processes_stopped 2>/dev/null || return 1
+
+    # Compare the complete byte stream and require the command's zero exit
+    # status. Any stderr is marked separately and makes the comparison fail.
+    PATH=/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+        /usr/bin/timeout -k 2 15 "${PACKAGE_TARGET}/bin/tailscaled" \
+        --verify-synology-netfilter-stopped \
+        2> >(sed 's/^/stderr: /') | \
+        cmp -s - <(printf 'synology-netfilter-stopped: clean\n') || return 1
+
+    verify_package_processes_stopped 2>/dev/null
+)
+
+verify_settled_stopped_netfilter() {
+    verify_stopped_netfilter || {
+        log_message ERROR "synology-netfilter-stopped: incomplete (first sample)" >&2
+        return 1
+    }
+    # DSM interface handlers can update the firewall after synopkg returns.
+    sleep 6 || {
+        log_message ERROR "synology-netfilter-stopped: incomplete (settling delay interrupted)" >&2
+        return 1
+    }
+    verify_stopped_netfilter || {
+        log_message ERROR "synology-netfilter-stopped: incomplete (second sample)" >&2
+        return 1
+    }
+    log_message INFO "synology-netfilter-stopped: clean (two samples)"
+}
+
+verify_stopped_netfilter_action() {
+    require_root
+    require_outer_mutation_entrypoint
+    validate_dsm
+    verify_stopped_netfilter || die "synology-netfilter-stopped: incomplete"
+    printf 'synology-netfilter-stopped: clean\n'
 }
 
 transaction_root_is_clear() {
@@ -889,6 +998,13 @@ cleanup_transaction() {
     TRANSACTION_DIR=""
 }
 
+finish_transaction() {
+    cleanup_transaction || return 1
+    ROLLBACK_ARMED=0
+    trap - EXIT
+    rmdir -- "${TRANSACTION_ROOT}"
+}
+
 restore_transaction() {
     local state_present
     local previous_mode
@@ -897,6 +1013,9 @@ restore_transaction() {
     bootstrap_test_checkpoint before-rollback-restore \
         "${TRANSACTION_DIR}" || return 1
     run_synopkg_with_timeout stop "${PACKAGE_NAME}" >/dev/null || return 1
+    if [ "${START_ATTEMPTED}" = "1" ]; then
+        verify_settled_stopped_netfilter || return 1
+    fi
     require_trusted_regular_file "${TRANSACTION_DIR}/privilege" 600
     install_privilege "${TRANSACTION_DIR}/privilege" || return 1
 
@@ -934,8 +1053,7 @@ restore_transaction() {
         rm -f -- "${STAGED_TEMP}" || return 1
         STAGED_TEMP=""
     fi
-    cleanup_transaction || return 1
-    ROLLBACK_ARMED=0
+    finish_transaction
 }
 
 rollback_on_exit() {
@@ -945,13 +1063,15 @@ rollback_on_exit() {
     if [ "${ROLLBACK_ARMED}" = "1" ]; then
         log_message ERROR "bootstrap failed; restoring the private transaction"
         if ! restore_transaction; then
-            log_message ERROR "automatic rollback failed; retained ${TRANSACTION_DIR}"
+            log_message ERROR "automatic rollback failed; retained ${TRANSACTION_DIR:-${TRANSACTION_ROOT}}"
         fi
     fi
     exit "${status}"
 }
 
 install_action() {
+    local replacing_approved_root=0
+
     require_root
     require_outer_mutation_entrypoint
     validate_dsm
@@ -960,8 +1080,16 @@ install_action() {
     parse_root_payload_manifest
     verify_outer_payload
     inventory_target_payload any
+    if cmp -s "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"; then
+        bootstrap_is_current || die "matching trusted root approval is required before reinstallation"
+        replacing_approved_root=1
+    fi
     stop_package
+    if [ "${replacing_approved_root}" = "1" ]; then
+        verify_settled_stopped_netfilter || exit 1
+    fi
 
+    transaction_root_is_clear
     parse_root_payload_manifest
     verify_outer_payload
     inventory_target_payload any
@@ -984,6 +1112,7 @@ install_action() {
         die "privilege checkpoint failed"
     install_privilege "${ROOT_TEMPLATE}" || die "cannot install root privilege manifest"
     bootstrap_is_current || die "bootstrap state validation failed"
+    START_ATTEMPTED=1
     start_and_verify || die "root package startup validation failed"
 
     bootstrap_test_checkpoint before-legacy-cleanup ||
@@ -991,9 +1120,7 @@ install_action() {
     remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
     bootstrap_test_checkpoint before-transaction-cleanup ||
         die "transaction cleanup checkpoint failed"
-    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
-    ROLLBACK_ARMED=0
-    trap - EXIT
+    finish_transaction || die "cannot remove the completed bootstrap transaction"
     log_message INFO "root runtime bootstrap completed"
 }
 
@@ -1003,10 +1130,11 @@ remove_action() {
     validate_dsm
     validate_trusted_layout
     transaction_root_is_clear
-    parse_root_payload_manifest
-    verify_outer_payload
-    inventory_target_payload root
+    bootstrap_is_current || die "matching trusted root approval is required before removal"
     stop_package
+
+    verify_settled_stopped_netfilter || exit 1
+    transaction_root_is_clear
     create_transaction
     ROLLBACK_ARMED=1
     trap rollback_on_exit EXIT
@@ -1015,9 +1143,7 @@ remove_action() {
     set_target_owner tailscale tailscale || die "cannot restore package target ownership"
     rm -f -- "${STATE_FILE}" || die "cannot remove bootstrap state"
     remove_exact_legacy_state || die "cannot remove the exact legacy bootstrap state"
-    cleanup_transaction || die "cannot remove the completed bootstrap transaction"
-    ROLLBACK_ARMED=0
-    trap - EXIT
+    finish_transaction || die "cannot remove the completed bootstrap transaction"
     log_message INFO "root runtime permission removed"
     log_message INFO "the package remains stopped"
 }
@@ -1060,6 +1186,7 @@ Usage:
 Commands:
   install  Enable and validate the root runtime using the root-owned script
   status   Show privilege, approval and runtime state
+  verify-stopped-netfilter  Verify stopped netfilter with the approved root payload
   remove   Restore the safe package-user manifest using the root-owned script
 EOF
 }
@@ -1081,6 +1208,9 @@ main() {
         ;;
     verify-current)
         bootstrap_is_current
+        ;;
+    verify-stopped-netfilter)
+        verify_stopped_netfilter_action
         ;;
     *)
         usage >&2

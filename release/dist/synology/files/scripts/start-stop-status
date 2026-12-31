@@ -145,7 +145,14 @@ start_daemon() {
 
     ts="$(date --iso-8601=second)"
     echo "${ts} Starting ${SERVICE_NAME} with: ${SERVICE_COMMAND}" >"${LOG_FILE}"
-    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '1,200p;201s,.*,[further tailscaled logs suppressed],p;d' >>"${LOG_FILE}" &
+    # Preserve the single fixed router Close diagnostic after the log cap.
+    STATE_DIRECTORY=${PKGVAR} ${SERVICE_COMMAND} 2>&1 | sed -u '
+        1,200 { p; d; }
+        201i\
+[further tailscaled logs suppressed]
+        /^synology-router-close: incomplete$/p
+        d
+    ' >>"${LOG_FILE}" &
     # We pipe tailscaled's output to sed, so "$!" retrieves the PID of sed not tailscaled.
     # Use jobs -p to retrieve the PID of the most recent process group leader.
     jobs -p >"${PID_FILE}"
@@ -170,6 +177,7 @@ stop_daemon() {
 
         if [ "${current_pid}" = "${pid}" ]; then
             kill -KILL -- "${pid}" >>"${LOG_FILE}" 2>&1 || true
+            wait_for_status 1 || return 1
         fi
     fi
 
@@ -388,6 +396,36 @@ bootstrap_is_current() {
         return 1
 
     return 0
+}
+
+run_stopped_netfilter_check() {
+    local path
+    local -x PATH="/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+    [ "${PKG_ROOT}" = "/var/packages/Tailscale" ] || return 1
+    for path in /var /var/packages "${PKG_ROOT}" "${PKG_ROOT}/scripts"; do
+        [ -d "${path}" ] && secure_root_path "${path}" || return 1
+    done
+    secure_root_regular_file "${BOOTSTRAP_SCRIPT}" 755 || return 1
+
+    TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PKG_ROOT}" \
+        "${BOOTSTRAP_SCRIPT}" verify-stopped-netfilter
+}
+
+report_stopped_netfilter() {
+    [ "${SYNOPKG_DSM_VERSION_MAJOR}" = "7" ] || return 0
+
+    if run_stopped_netfilter_check >/dev/null 2>&1; then
+        printf 'synology-netfilter-stopped: clean\n' >&2
+    else
+        printf 'synology-netfilter-stopped: incomplete\n' >&2
+    fi
+}
+
+stop_failed_start() {
+    stop_daemon
+    report_stopped_netfilter
 }
 
 log_bootstrap_required() {
@@ -1606,21 +1644,44 @@ start_service() {
     if ! wait_for_status 0; then
         log_message ERROR \
             "tailscaled did not remain running after startup"
-        stop_daemon
+        stop_failed_start
         return 1
     fi
 
     if ! wait_for_localapi; then
-        stop_daemon
+        stop_failed_start
         return 1
     fi
 
     if ! start_reconciler; then
-        stop_daemon
+        stop_failed_start
         return 1
     fi
 
     return 0
+}
+
+
+stop_service() {
+    local stop_status=0
+
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        stop_reconciler ||
+            stop_status=1
+    fi
+
+    if daemon_status; then
+        stop_daemon ||
+            stop_status=1
+    fi
+
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        cleanup_reconciler_runtime_dir ||
+            stop_status=1
+    fi
+
+    report_stopped_netfilter
+    return "${stop_status}"
 }
 
 
@@ -1630,24 +1691,8 @@ start)
     exit $?
     ;;
 stop)
-    STOP_STATUS=0
-
-    if [ "$(id -u 2>/dev/null)" = "0" ]; then
-        stop_reconciler ||
-            STOP_STATUS=1
-    fi
-
-    if daemon_status; then
-        stop_daemon ||
-            STOP_STATUS=1
-    fi
-
-    if [ "$(id -u 2>/dev/null)" = "0" ]; then
-        cleanup_reconciler_runtime_dir ||
-            STOP_STATUS=1
-    fi
-
-    exit "${STOP_STATUS}"
+    stop_service
+    exit $?
     ;;
 status)
     service_status

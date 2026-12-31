@@ -112,16 +112,6 @@ assert_files_equal() {
     fail "files differ: ${first} and ${second}"
 }
 
-assert_directory_empty() {
-  local path="$1"
-
-  [ -d "${path}" ] || fail "expected directory to exist: ${path}"
-
-  if find "${path}" -mindepth 1 -print -quit | grep -q .; then
-    fail "expected directory to be empty: ${path}"
-  fi
-}
-
 manifest_record() {
   local mode="$1"
   local relative="$2"
@@ -181,8 +171,10 @@ setup_fixture() {
     "${TARGET_REAL}/bin" \
     "${TARGET_REAL}/conf" \
     "${TARGET_REAL}/ui" \
-    "${FAKE_PROC_ROOT}" \
+    "${FAKE_PROC_ROOT}/self" \
     "${MOCK_BIN}"
+
+  : >"${FAKE_PROC_ROOT}/self/stat"
 
   chmod 0700 "${CASE_ROOT}"
   chmod 0755 \
@@ -226,7 +218,27 @@ setup_fixture() {
 
   cat >"${TARGET_REAL}/bin/tailscaled" <<'TAILSCALED'
 #!/bin/sh
-exit 0
+set -eu
+[ "$#" = 1 ] && [ "$1" = --verify-synology-netfilter-stopped ] || exit 99
+printf 'verify\n' >>"${MOCK_VERIFY_TRACE}"
+result="${MOCK_VERIFY_RESULT}"
+if [ -f "${MOCK_VERIFY_SETTLED}" ]; then
+    result="${MOCK_VERIFY_SECOND_RESULT:-${result}}"
+fi
+case "${result}" in
+clean) printf 'synology-netfilter-stopped: clean\n' ;;
+nonzero) printf 'synology-netfilter-stopped: clean\n'; exit 1 ;;
+extra-line) printf 'synology-netfilter-stopped: clean\n\n' ;;
+partial) printf 'synology-netfilter-stopped: clean' ;;
+nul) printf 'synology-netfilter-stopped: clean\000\n' ;;
+stderr) printf 'synology-netfilter-stopped: clean\n' >&2 ;;
+extra-stderr)
+    printf 'synology-netfilter-stopped: clean\n'
+    printf 'synthetic sensitive detail\n' >&2
+    ;;
+timeout) exec sleep 30 ;;
+*) printf 'synthetic sensitive detail\n'; exit 1 ;;
+esac
 TAILSCALED
 
   cat >"${TARGET_REAL}/bin/tailscale" <<'TAILSCALE'
@@ -292,8 +304,9 @@ stop)
     rm -f -- \
         "${MOCK_PACKAGE_ROOT}/var/tailscaled.pid"
 
-    rm -rf -- \
-        "${MOCK_PROC_ROOT}/${MOCK_PID}"
+    if [ "${MOCK_STOP_LINGER:-0}" != "1" ]; then
+        rm -rf -- "${MOCK_PROC_ROOT}/${MOCK_PID}"
+    fi
 
     exit 0
     ;;
@@ -312,6 +325,11 @@ start)
     ln -sfn \
         "${MOCK_TAILSCALED}" \
         "${MOCK_PROC_ROOT}/${MOCK_PID}/exe"
+
+    printf '%s (tailscaled) S 1 1 1 0 -1 0\n' "${MOCK_PID}" \
+        >"${MOCK_PROC_ROOT}/${MOCK_PID}/stat"
+    printf '%s\000' "${MOCK_TAILSCALED}" \
+        >"${MOCK_PROC_ROOT}/${MOCK_PID}/cmdline"
 
     printf '%s\n' \
         "${MOCK_PID}" \
@@ -363,6 +381,11 @@ SYNOPKG
   export MOCK_STOP_FAIL
   export MOCK_STOP_HANG
   export MOCK_PID
+  export MOCK_VERIFY_TRACE="${CASE_ROOT}/verify-trace"
+  export MOCK_VERIFY_SETTLED="${CASE_ROOT}/verify-settled"
+  export MOCK_VERIFY_RESULT=clean
+  export MOCK_VERIFY_SECOND_RESULT=""
+  export MOCK_STOP_LINGER=0
   export TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PACKAGE_ROOT}"
   export TAILSCALE_SYNOLOGY_SYNOPKG="${MOCK_SYNOPKG}"
   export TAILSCALE_SYNOLOGY_TEST_MODE=1
@@ -402,6 +425,18 @@ install_command_mocks() {
     fi
 
     command stat "$@"
+  }
+
+  sleep() {
+    if [ "$*" = "6" ]; then
+      printf 'delay 6\n' >>"${MOCK_VERIFY_TRACE}"
+      : >"${MOCK_VERIFY_SETTLED}"
+      if [ "${MOCK_REVOKE_APPROVAL_AFTER_DELAY:-0}" = "1" ]; then
+        mv -- "${STATE_FILE}" "${CASE_ROOT}/withheld-approval"
+      fi
+      return 0
+    fi
+    command sleep "$@"
   }
 
   # Invoked by the sourced bootstrap implementation.
@@ -881,8 +916,16 @@ test_promotion_failures_roll_back_each_stage() {
       "${PACKAGE_ROOT}/conf/privilege.bootstrap-package"
     assert_file_absent \
       "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
-    assert_directory_empty \
-      "${PACKAGE_ROOT}/conf/root-control/transactions"
+    assert_file_absent "${TRANSACTION_ROOT}"
+    case "${checkpoint}" in
+    before-legacy-cleanup|before-transaction-cleanup)
+      [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+        fail "rollback after startup did not verify netfilter twice"
+      ;;
+    *)
+      assert_file_absent "${MOCK_VERIFY_TRACE}"
+      ;;
+    esac
   done
 }
 
@@ -968,8 +1011,28 @@ test_privilege_is_installed_after_final_target_verification() {
 test_success_removes_private_transaction() {
   perform_successful_install
 
-  assert_directory_empty \
+  assert_file_absent \
     "${PACKAGE_ROOT}/conf/root-control/transactions"
+}
+
+test_transaction_parent_cleanup_retains_foreign_content() {
+  setup_fixture
+  load_bootstrap
+
+  # Simulate a foreign entry appearing after this transaction began.
+  # shellcheck disable=SC2329
+  tailscale_synology_bootstrap_test_checkpoint() {
+    if [ "$1" = before-transaction-cleanup ]; then
+      : >"${TRANSACTION_ROOT}/foreign"
+    fi
+  }
+
+  capture_main install
+  assert_nonzero_status "${CAPTURED_STATUS}"
+  assert_contains "${CAPTURED_OUTPUT}" "cannot remove the completed bootstrap transaction"
+  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
+  [ -f "${STATE_FILE}" ] || fail "finalized approval was rolled back"
+  [ -f "${TRANSACTION_ROOT}/foreign" ] || fail "foreign transaction entry was removed"
 }
 
 test_legacy_state_is_not_trusted() {
@@ -1178,6 +1241,44 @@ test_failed_start_rolls_back() {
     "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
 }
 
+test_start_attempt_with_incomplete_netfilter_retains_transaction() {
+  setup_fixture
+  load_bootstrap
+  export MOCK_DAEMON_UID=1024
+  export MOCK_VERIFY_SECOND_RESULT=dirty
+
+  capture_main install
+  assert_nonzero_status "${CAPTURED_STATUS}"
+  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete (second sample)"
+  assert_contains "${CAPTURED_OUTPUT}" "automatic rollback failed; retained"
+  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
+  [ -f "${STATE_FILE}" ] || fail "rollback removed the approval after incomplete netfilter"
+  [ "$(find "${TRANSACTION_ROOT}" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ] ||
+    fail "rollback did not retain the pending transaction"
+  if grep -q '^tailscale:tailscale ' "${CHOWN_LOG}"; then
+    fail "rollback released ownership after incomplete netfilter"
+  fi
+}
+
+test_approved_reinstallation_requires_clean_stop() {
+  perform_successful_install
+  : >"${CHOWN_LOG}"
+  export MOCK_VERIFY_SECOND_RESULT=dirty
+  capture_main install
+  assert_removal_blocked
+  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+  [ -f "${STATE_FILE}" ] || fail "reinstallation lost the original approval"
+
+  export MOCK_VERIFY_SECOND_RESULT=clean
+  rm -f -- "${MOCK_VERIFY_SETTLED}"
+  : >"${MOCK_VERIFY_TRACE}"
+  capture_main install
+  assert_status 0 "${CAPTURED_STATUS}"
+  assert_file_absent "${TRANSACTION_ROOT}"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+    fail "reinstallation did not take two fresh samples"
+}
+
 test_hung_package_start_times_out_and_rolls_back() {
   local started_at
   local elapsed
@@ -1239,6 +1340,106 @@ test_hung_package_stop_aborts_before_mutation() {
     "${PACKAGE_ROOT}/conf/root-control/root-bootstrap.state"
 }
 
+assert_removal_blocked() {
+  assert_nonzero_status "${CAPTURED_STATUS}"
+  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete"
+  [[ "${CAPTURED_OUTPUT}" != *"synthetic sensitive detail"* ]] ||
+    fail "raw verifier output escaped the sanitized verdict"
+  assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
+  assert_file_absent "${TRANSACTION_ROOT}"
+  [ ! -s "${CHOWN_LOG}" ] || fail "a failed gate requested ownership changes"
+}
+
+test_remove_requires_clean_verifier_output() {
+  local outcome
+
+  perform_successful_install
+  : >"${CHOWN_LOG}"
+
+  for outcome in nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
+    export MOCK_VERIFY_RESULT="${outcome}"
+    : >"${MOCK_VERIFY_TRACE}"
+    capture_main remove
+    assert_removal_blocked
+    assert_contains "${CAPTURED_OUTPUT}" "(first sample)"
+    [ "$(cat "${MOCK_VERIFY_TRACE}")" = "verify" ] ||
+      fail "the first failure should stop verification for ${outcome}"
+    [ -f "${STATE_FILE}" ] || fail "approval was removed after ${outcome}"
+  done
+}
+
+test_remove_reverifies_after_delay() {
+  perform_successful_install
+  : >"${CHOWN_LOG}"
+  export MOCK_VERIFY_SECOND_RESULT=dirty
+  capture_main remove
+  assert_removal_blocked
+  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+    fail "remove did not take two separated samples"
+
+  # The package was already stopped. Repeating removal must sample again.
+  rm -f -- "${MOCK_VERIFY_SETTLED}"
+  : >"${MOCK_VERIFY_TRACE}"
+  export MOCK_VERIFY_SECOND_RESULT=clean
+  capture_main remove
+  assert_status 0 "${CAPTURED_STATUS}"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+    fail "repeat removal reused earlier evidence"
+}
+
+test_remove_refreshes_approval_after_delay() {
+  perform_successful_install
+  : >"${CHOWN_LOG}"
+  MOCK_REVOKE_APPROVAL_AFTER_DELAY=1
+  capture_main remove
+  assert_removal_blocked
+  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\n')" ] ||
+    fail "the verifier ran after its matching approval was withdrawn"
+}
+
+test_remove_checks_for_processes_without_pid_files() {
+  local worker
+
+  perform_successful_install
+  worker="${FAKE_PROC_ROOT}/9876"
+  : >"${CHOWN_LOG}"
+  export MOCK_STOP_LINGER=1
+  capture_main remove
+  assert_removal_blocked
+  assert_file_absent "${MOCK_VERIFY_TRACE}"
+
+  export MOCK_STOP_LINGER=0
+  mkdir "${worker}"
+  printf '9876 (tailscale-netfi) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+  printf 'bash\000%s\000' "${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" \
+    >"${worker}/cmdline"
+  capture_main remove
+  assert_removal_blocked
+  assert_file_absent "${MOCK_VERIFY_TRACE}"
+
+  # An occupied process slot without a readable identity is inconclusive.
+  rm -f -- "${worker}/cmdline"
+  capture_main remove
+  assert_removal_blocked
+  assert_file_absent "${MOCK_VERIFY_TRACE}"
+}
+
+test_verify_stopped_rejects_untrusted_payload() {
+  perform_successful_install
+  capture_main verify-stopped-netfilter
+  assert_nonzero_status "${CAPTURED_STATUS}"
+  assert_file_absent "${MOCK_VERIFY_TRACE}"
+
+  capture_main remove
+  assert_status 0 "${CAPTURED_STATUS}"
+  : >"${MOCK_VERIFY_TRACE}"
+  capture_main verify-stopped-netfilter
+  assert_nonzero_status "${CAPTURED_STATUS}"
+  [ ! -s "${MOCK_VERIFY_TRACE}" ] || fail "the verifier ran without root approval"
+}
+
 test_remove_restores_safe_state() {
   perform_successful_install
 
@@ -1259,6 +1460,7 @@ test_remove_restores_safe_state() {
 
   assert_file_absent \
     "${PACKAGE_ROOT}/var/tailscaled.pid"
+  assert_file_absent "${TRANSACTION_ROOT}"
 
   grep -F -- \
     "tailscale:tailscale ${TARGET_REAL}" \
@@ -1391,6 +1593,10 @@ run_case \
   test_success_removes_private_transaction
 
 run_case \
+  "transaction parent cleanup holds without rolling back finalized approval" \
+  test_transaction_parent_cleanup_retains_foreign_content
+
+run_case \
   "legacy r2 state is not trusted" \
   test_legacy_state_is_not_trusted
 
@@ -1435,12 +1641,40 @@ run_case \
   test_failed_start_rolls_back
 
 run_case \
+  "failed startup with incomplete netfilter retains approval and transaction" \
+  test_start_attempt_with_incomplete_netfilter_retains_transaction
+
+run_case \
+  "reinstallation requires a fresh clean stop of the approved instance" \
+  test_approved_reinstallation_requires_clean_stop
+
+run_case \
   "hung package start times out and rolls back" \
   test_hung_package_start_times_out_and_rolls_back
 
 run_case \
   "hung package stop aborts before mutation" \
   test_hung_package_stop_aborts_before_mutation
+
+run_case \
+  "remove requires a clean verifier exit and exact output" \
+  test_remove_requires_clean_verifier_output
+
+run_case \
+  "remove takes two fresh samples around the settling delay" \
+  test_remove_reverifies_after_delay
+
+run_case \
+  "remove refreshes approval before the second sample" \
+  test_remove_refreshes_approval_after_delay
+
+run_case \
+  "remove detects running processes without PID files" \
+  test_remove_checks_for_processes_without_pid_files
+
+run_case \
+  "the stopped verifier refuses a running daemon or absent approval" \
+  test_verify_stopped_rejects_untrusted_payload
 
 run_case \
   "remove restores safe package state" \
