@@ -6,7 +6,7 @@
       "extractsize",
       "version"
     ],
-    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "inner_archive_sha256": "a80aabf869314deac0f47c4ceb20f355d758a6b54b23a63f01375891cab8851b",
     "inner_changed": [
       "bin/tailscale",
       "bin/tailscale-synology-bootstrap",
@@ -32,7 +32,7 @@
       "target/bin/tailscale-synology-bootstrap",
       "target/bin/tailscaled"
     ],
-    "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7",
+    "sha256": "5ed8681d24e4ce5b8d0078ca7165b13dcad3d9a442cc894e1291c860ec85a009",
     "source_lifecycle_byte_comparison": "PASS",
     "verdict": "PASS"
   },
@@ -43,7 +43,7 @@
       "extractsize",
       "version"
     ],
-    "inner_archive_sha256": "3e00c86a9405e010da1fd8d4ad8f15093697e3f14684ae65faca695c58c16d85",
+    "inner_archive_sha256": "a80aabf869314deac0f47c4ceb20f355d758a6b54b23a63f01375891cab8851b",
     "inner_changed": [
       "bin/tailscale",
       "bin/tailscale-synology-bootstrap",
@@ -69,7 +69,7 @@
       "target/bin/tailscale-synology-bootstrap",
       "target/bin/tailscaled"
     ],
-    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
+    "sha256": "976e2ae107330f0104f1a6b484e2c6c597391f98a827dfdd3bb3e47749dda348",
     "source_lifecycle_byte_comparison": "PASS",
     "verdict": "PASS"
   }

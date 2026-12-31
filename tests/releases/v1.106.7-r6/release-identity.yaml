@@ -21,8 +21,8 @@
   },
   "downstream": {
     "revision": "r6",
-    "release_commit": "337bd431393e425f8ca544c27142d104829cff33",
-    "release_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8"
+    "release_commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
+    "release_tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf"
   },
   "package": {
     "identifier": "Tailscale",
@@ -31,17 +31,17 @@
     "build_number": "700106168",
     "full_version": "1.106.7-700106168",
     "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
-    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
+    "sha256": "976e2ae107330f0104f1a6b484e2c6c597391f98a827dfdd3bb3e47749dda348",
     "artifacts": {
       "sideload": {
         "filename": "tailscale-x86_64-1.106.7-700106168-dsm7.spk",
-        "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330"
+        "sha256": "976e2ae107330f0104f1a6b484e2c6c597391f98a827dfdd3bb3e47749dda348"
       },
       "package_center_reference": {
         "build_number": "720106168",
         "full_version": "1.106.7-720106168",
         "filename": "tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
-        "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7"
+        "sha256": "5ed8681d24e4ce5b8d0078ca7165b13dcad3d9a442cc894e1291c860ec85a009"
       }
     }
   },
@@ -70,7 +70,7 @@
     "patch_series": "patches/v1.106.7-r6",
     "evidence": "tests/releases/v1.106.7-r6",
     "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
-    "build_output": "tailscale-synology-dsm-v1.106.7-r6-artifacts-337bd4313",
+    "build_output": "tailscale-synology-dsm-v1.106.7-r6-artifacts-5d7ffb45c",
     "release_record": "docs/releases/v1.106.7-r6/README.md",
     "spk_inspector": "scripts/release/inspect-spk.sh"
   },
@@ -143,7 +143,9 @@
       "0031-ci-include-r6-Synology-package-fixtures.patch",
       "0032-linuxfw-preserve-unmanaged-Synology-netfilter-state-.patch",
       "0033-synology-check-routing-dependencies-before-stop-clea.patch",
-      "0034-synology-wait-for-netfilter-to-settle-during-teardow.patch"
+      "0034-synology-wait-for-netfilter-to-settle-during-teardow.patch",
+      "0035-synology-use-shell-safe-netfilter-subtest-names.patch",
+      "0036-ci-lint-pull-requests-against-the-verified-local-dif.patch"
     ],
     "patch_reference_files": [],
     "accepted_legacy_no_signoff_commits": []

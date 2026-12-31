@@ -11,8 +11,8 @@
     "network": "isolated, no host network or services",
     "packaged_cli_debug_action": "reconcile-synology-netfilter",
     "packaged_cli_exit_status": 0,
-    "sha256": "f29138b62b060bcfe31805b65ef9ac2f6ca3a81cff082c97e5ac202684760330",
-    "source_commit": "337bd431393e425f8ca544c27142d104829cff33"
+    "sha256": "976e2ae107330f0104f1a6b484e2c6c597391f98a827dfdd3bb3e47749dda348",
+    "source_commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278"
   },
   {
     "compiled_daemon_elf_action_string": "PASS",
@@ -26,7 +26,7 @@
     "network": "isolated, no host network or services",
     "packaged_cli_debug_action": "reconcile-synology-netfilter",
     "packaged_cli_exit_status": 0,
-    "sha256": "f7c2213eb385088645399451a0a045bf4862eb3b24db591fe6b0fce38925bea7",
-    "source_commit": "337bd431393e425f8ca544c27142d104829cff33"
+    "sha256": "5ed8681d24e4ce5b8d0078ca7165b13dcad3d9a442cc894e1291c860ec85a009",
+    "source_commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278"
   }
 ]

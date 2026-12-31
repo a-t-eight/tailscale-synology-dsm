@@ -8,7 +8,7 @@ Use only the sideload for future attended testing. Both packages require
 DSM 7.3-86009 or newer. Hardware acceptance is outstanding.
 
 See the [5R-G through 5R-L correction record](CORRECTIONS.md) for the
-current source checkpoint. The [vendor analysis](RESEARCH.md) documents
+34-commit checkpoint. The [vendor analysis](RESEARCH.md) documents
 why the previous 31-commit checkpoint required changes. Its patch digests
 and line numbers refer to that earlier checkpoint.
 
@@ -167,13 +167,22 @@ preupgrade fixtures passed 44 cases each. The offline comparison suite
 passed 21 cases. Independent review repeated the failed-start case and
 checked the correction for interrupted transactions and writer selection.
 These results describe the previous source checkpoint. See the
-[correction record](CORRECTIONS.md) for the current tests and replay.
+[correction record](CORRECTIONS.md) for the subsequent tests and replay.
 
-## Local build and verification on Docker-01 (5S-A through 5S-C)
+## Local build and verification on Docker-01
+
+Two signed commits follow the 5S build. They rename 25 subtests for
+Tailscale vet and limit pull request linting to a local Git diff. CI checks
+both parents of the test merge before comparing it with the event base.
+The control validator disables automatic maintenance in temporary replay
+clones and retries a nonempty directory once. Persistent errors still fail.
+
+The updated source stamp changes both package hashes. The DSM version
+numbers are unchanged. Use the new hashes below to distinguish the builds.
 
 The [result](../../../tests/releases/v1.106.7-r6/release-identity.yaml)
-pins signed source `337bd431393e425f8ca544c27142d104829cff33` and tree
-`c34fc48d479a44f337b989eadc4080c86f8184e8`. All 34 signatures and
+pins signed source `5d7ffb45c9d2de89d19eb1e3d65bfed586802278` and tree
+`9ffdff5e32381fd07513e67bf17ffa9e7195c2bf`. All 36 signatures and
 sign-offs verified. Replaying the mail series reproduced every tree.
 An isolated restore of the signed source bundle required the exact upstream
 commit in the result. The bundle preserves the original commit signatures.
@@ -185,20 +194,19 @@ compilation cache. Each complete SPK matched its first build byte for byte.
 Both packages contain the same inner archive. The outer privilege files
 differ. Select by [role and SHA-256](../../../tests/releases/v1.106.7-r6/release-assets.tsv).
 Keep both roles in separate directories. The SPKs and bundle are retained
-outside Git under `tailscale-synology-dsm-v1.106.7-r6-artifacts-337bd4313/`
+outside Git under `tailscale-synology-dsm-v1.106.7-r6-artifacts-5d7ffb45c/`
 beside the product checkout.
 
 The [test summary](../../../tests/releases/v1.106.7-r6/source-validation/summary.json)
 records nine passing Go packages, skips, 119 offline control cases and ten
-passing shell suites on repeat. During concurrent compilation the mock
-hung-start rollback took six seconds against its five-second limit. It
-passed three isolated repeats and the full rerun with unchanged limits.
-Scheduling sensitivity remains possible. The packaged CLI reached a mock
-LocalAPI for each role in isolation. These checks do not establish DSM
-startup, shutdown or routing behavior.
+passing shell suites. All 44 bootstrap and 64 routing cases passed.
+The mock hung-start rollback stayed within its original deadline on
+this revision. The earlier 5S timeout remains relevant under load.
+Each packaged CLI reached an isolated mock LocalAPI. DSM startup,
+shutdown and routing still require hardware qualification.
 
 Verify the seven records against the [checksum list](../../../tests/releases/v1.106.7-r6/SHA256SUMS)
-with SHA-256 `446e8803d789a4f756a3dfb23f1bc87680af80fe02682f7a4a9b97560d609deb`.
+with SHA-256 `5c0c65a6814f5875273ae379a85f38209d4794620364ed928328c6cc61f79f57`.
 Keep r4 stopped and preserve the existing recovery material. This local
 result grants no permission to install, bootstrap, reboot or publish.
 
@@ -211,7 +219,8 @@ track for Package Center during both enumeration and direct builds.
 Keep the DSM 7 x86_64 sideload and all other architectures unchanged.
 
 The external draft `next-iteration/exclude-generic-dsm7-2-x86_64.diff`
-under the artifact directory has SHA-256
+under the earlier `tailscale-synology-dsm-v1.106.7-r6-artifacts-337bd4313/`
+directory has SHA-256
 `5032350dc1e9c1ce49f40ae63b3d0d2f091110130f45e496ccaa3cdde5881526`.
 It passed 11 focused tests on disposable copies. It remains outside the
 r6 source and patch series. Review and rerun the package suite when

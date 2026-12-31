@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "status": "unaccepted",
-  "release_commit": "337bd431393e425f8ca544c27142d104829cff33",
-  "release_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "release_commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
+  "release_tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf",
   "source_base": {
     "candidate": "v1.106.7-r5",
     "commit": "cd86a9c9897675ae1677bb0563e90adb0071da7d",
@@ -15,9 +15,9 @@
     "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
   },
   "upstream_verification": "PASS",
-  "downstream_commit_count": 34,
-  "valid_signature_count": 34,
-  "matching_single_signoff_count": 34,
+  "downstream_commit_count": 36,
+  "valid_signature_count": 36,
+  "matching_single_signoff_count": 36,
   "new_signed_commits": [
     "0f81027f5a7ad7f494e646abf8771fa93ec0efa0",
     "54c5b4664e02954ef37762490fa365cca548e9cd",
@@ -27,12 +27,14 @@
     "bd1012663391ba5e47e5caa497cec70001deb9e7",
     "189b97d6d1a704cc011814dcf5a96731397476e7",
     "98002ff4a51aa57e3a5574e3030de51b5c0c9277",
-    "337bd431393e425f8ca544c27142d104829cff33"
+    "337bd431393e425f8ca544c27142d104829cff33",
+    "e7b55cefdf2c9cec4917710b210e4b9dc9424473",
+    "5d7ffb45c9d2de89d19eb1e3d65bfed586802278"
   ],
   "patch_format": "mail",
-  "patch_count": 34,
+  "patch_count": 36,
   "patch_checksum": "PASS",
-  "patch_round_trip_tree": "c34fc48d479a44f337b989eadc4080c86f8184e8",
+  "patch_round_trip_tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf",
   "patch_round_trip": "PASS",
   "patch_intermediate_tree_match": "PASS",
   "pinned_go_version": "go1.27.4 linux/amd64",
@@ -116,8 +118,8 @@
     "counts": {
       "top_level_pass": 520,
       "subtest_pass": 2089,
-      "subtest_skip": 3,
-      "top_level_skip": 16
+      "top_level_skip": 16,
+      "subtest_skip": 3
     },
     "failures": []
   },
@@ -134,35 +136,39 @@
     "validate-synology-runtime": 54,
     "check-synology-companion": 25
   },
-  "shell_timing": {
-    "initial_full_run": "43 of 44 bootstrap cases passed. The mock hung-start rollback took 6 seconds against a 5-second limit during concurrent compilation.",
-    "focused_unchanged_case_passes": 3,
-    "complete_unmodified_repeat": "PASS",
-    "qualification": "Timing sensitivity remains possible. Concurrency was observed, causality was not established."
-  },
-  "harness_notes": [
-    "The first local diff check included generated mail context lines. The repository exclusion for generated patches was applied and the source checked separately."
-  ],
   "external_receipt_sha256": {
-    "verification/check-synology-reboot.log": "f56565e452a24499f357876a8123bd86d1e562ff77e71017c57195456096525d",
-    "verification/compare-synology-rollback.log": "bab596102e507ecf9167c674ad7a56250269a368a8fab19263083f886857bb1f",
-    "verification/validate-synology-runtime.log": "ab4edd6f42850dfcc5af30e222caedcdc3e4cdbf20b88cddc9a618156ec0f8eb",
-    "verification/check-synology-companion.log": "5a9425b48247e81868b10914ed77332b2cbef18e1376429fccbf7813c5777eff",
+    "verification/check-synology-reboot.log": "f6a68e749856e45c89e27b737ed4d9be0239626b89f6ea7a1b79178f08c48a20",
+    "verification/compare-synology-rollback.log": "986a554da5a778d0f34c29a16d16c586968f5123581015458af413d20a69b495",
+    "verification/validate-synology-runtime.log": "51fc7e7cf5b4c17f6d8910b9f1d4c3e8924c3c348a1832c7b2351025696a132d",
+    "verification/check-synology-companion.log": "50a355866e9463f87103dbd7561a8e50f06590188a09dc44afac13f925ba5273",
     "verification/upstream-tag.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
-    "verification/inspect-sideload.log": "e369928d0000edfb703b5d4a368b07fc4d2a6417ef458c9fe239d65726691b9c",
-    "verification/inspect-package-center-reference.log": "f68131e1d8752e18079184a3adabc2d1c2fa0ff2dbecd8e1adb747423ba609b9",
-    "verification/intermediate-replay.log": "80a2f30ebb1406355ebca5b8e03cd4b0d2273c6ea334854ec4a00799bf05819d",
-    "verification/collection.log": "386a81d79518f0024b0d70ef49394718ad926893c99c25c06c1156be185818d8",
-    "verification/product-shell-validation.log": "99f8797ea470b8372151d2245b95a852542c410e88cd2f04b335f980de4a8d48",
-    "verification/focused-hung-start.log": "584a494533e4d8f846d938c4b19f80767676a5c52d7b9b65c2c50f756c7b9a26",
-    "verification/product-shell-repeat.log": "5f5222d9e37b402f2df1bfae3b23c8ef82124559814d6a12c728f6e706da9471",
-    "verification/patch-checksums.log": "bc52f24f986fe33aeaa05de57c7503c295de35aecbc75c571a1fdc4c88788f22",
-    "verification/signed-source-bundle-restore.log": "1bb5cc9a2154335e32a49644d4896baae9e025fdf1cabd21f51db5585c58e0dc",
-    "verification/signed-series.txt": "3b73ec6359cd9c462bf9901fe8617b15d1d653750b49423d3d2b0a5d24533a47",
-    "verification/isolated-go/outcome.json": "0ad751066a79e11a988ac6cdb79c64933dd257482df3f8795f009e224fc6e48d",
-    "verification/isolated-go/go-test.jsonl": "1439d9d3d63b6501a74e65ed259921a6679633e6fd7d64d34837f322570f80ae",
-    "verification/package-action.json": "014eb71063977a59783dfe7db1b8d0645e575ce76007cb2f7f73ffd3754cf049",
+    "verification/inspect-sideload.log": "14becb78c695949c7295fbab49b8eecad9903e77001108d558410cf90ff31a37",
+    "verification/inspect-package-center-reference.log": "5bcfa74b25f7891ecab889e2a3af03b034a922140d5db68d0a2aaa76db8578cd",
+    "verification/intermediate-replay.log": "941ec938c5432855bf7c0c4b81d6a8a9b9c16e384f16c1238e1f063345038e38",
+    "verification/collection.log": "616b3fe19ca8df82a0cd82421cd0287313bfb0823cf44580b871f8c47d480d64",
+    "verification/product-shell-validation.log": "3bfb6e83a2fd560f67954619b99f17bb297c33db5d8e7651540e1441a3968438",
+    "verification/patch-checksums.log": "b92b94e1deefab807dfab6977b4074d9a5b672936052abbe7d017d4b5e929936",
+    "verification/signed-source-bundle-restore.log": "da136666ae5231eb087fda4d9de0c64e6408d8cb25cbdcde4800152d056f2f42",
+    "verification/signed-series.txt": "8750e8bb9c91425095827de7527087df1bba5e18586716845468a023b7fac263",
+    "verification/isolated-go/outcome.json": "c76f67ff3cdbd2f9b61b1776026104ebe87b5190b04ae83252b56289362d4dc6",
+    "verification/isolated-go/go-test.jsonl": "73a0f9710928138859ee3d1fdb56ef36b5d897a7faf0da315a65380b339ad3e5",
+    "verification/package-action.json": "d84082a8ad561c6171c41b3f7808146b2b6e4fd6bc34d89bcc147b6bfb69a631",
     "intake-receipts/build-deps-mod-verify.log": "b4537ed75f533f993f371954de47e42a793b8e5b0587577de7e27fb3e50696bd",
-    "rebuild-receipts/dry-run.log": "d3639d431d9ebe48f2209f80458333974aeefbf193d60075db3ee165a15ad5cb"
+    "rebuild-receipts/dry-run.log": "8e38545ffc92372e6f82c6299f0c83ffa06d2e950d0954b1e5787151ce95cb45"
+  },
+  "local_ci_checks": {
+    "subtest_labels": 25,
+    "tailscale_vet_packages": [
+      "cmd/tailscaled",
+      "util/linuxfw"
+    ],
+    "pr_diff": "Local test merge against event base. Positive, empty and nine rejection fixtures passed.",
+    "scratch_cleanup": "Automatic maintenance disabled in replay clone. Single late write recovered. Persistent removal and permission errors failed as intended.",
+    "cleanup_commit": "ad5d8e751be147695afe9aa18443f0ece1e15146",
+    "receipt_directory": "tailscale-synology-dsm-v1.106.7-r6-hosted-5d7ffb45c",
+    "receipt_sha256": {
+      "product-tests.txt": "2cbaff74abf553944891233ae0c16ee6c09d5bfcdaef2a193c9e4568d5572738",
+      "cleanup-tests.txt": "41e631ffd741277e2ec68e43e89cad9abdb6492dc2aa223b742300d34af63971"
+    }
   }
 }
