@@ -89,7 +89,7 @@ func TestSynologyStandaloneOwnedCleanup(t *testing.T) {
 	f.write(t, "iptables", dsmManglePolicies+"-A PREROUTING "+dsmRestoreMark+"\n-A OUTPUT "+dsmSaveMark+"\n"+dsmForeignMangle)
 	f.write(t, "ip6tables", foreignMangle)
 	active := synologyActiveTables{filter: true, nat: true, mangle: true}
-	if err := clearSynologyRules(active, active); err != nil {
+	if err := clearSynologyRules(active, active, nil); err != nil {
 		t.Fatal(err)
 	}
 	writes := len(f.writes(t))
@@ -108,7 +108,7 @@ func TestSynologyStandaloneOwnedCleanup(t *testing.T) {
 			t.Errorf("%s changed beyond expected owned rows:\n%s", file, got)
 		}
 	}
-	if err := clearSynologyRules(active, active); err != nil || len(f.writes(t)) != writes {
+	if err := clearSynologyRules(active, active, nil); err != nil || len(f.writes(t)) != writes {
 		t.Fatalf("second cleanup: err=%v, writes=%q", err, f.writes(t)[writes:])
 	}
 }
@@ -132,7 +132,7 @@ func TestSynologyStandaloneRejectsUnknownChildrenBeforeDeleting(t *testing.T) {
 			f.writeFile(t, "iptables.nat", dsmCleanupNAT+dsmCleanupOwnedSNAT)
 			f.writeFile(t, "ip6tables.filter", dsmCleanupFilter+dsmCleanupOwnedInput6+tt.unknown)
 			f.write(t, "iptables", originalMangle)
-			err := clearSynologyRules(synologyActiveTables{mangle: true}, synologyActiveTables{filter: true})
+			err := clearSynologyRules(synologyActiveTables{filter: true, nat: true, mangle: true}, synologyActiveTables{filter: true}, nil)
 			if err == nil || !strings.Contains(err.Error(), "IPv6 filter/ts-input") {
 				t.Fatalf("cleanup accepted or misdiagnosed unknown IPv6 rules: %v", err)
 			}

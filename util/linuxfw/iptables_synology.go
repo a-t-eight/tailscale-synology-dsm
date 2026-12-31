@@ -14,6 +14,10 @@ import (
 	"github.com/kballard/go-shellquote"
 )
 
+type synologyActiveTables struct {
+	filter, nat, mangle bool
+}
+
 // synologyTableReader reads the whole table because DSM may reject a named
 // builtin listing or show a logical alias for the physical attachment.
 type synologyTableReader interface {
@@ -32,20 +36,27 @@ type synologyHook struct {
 }
 
 type synologyHookTable struct {
-	ipt     synologyTableReader
-	family  string
-	name    string
-	hooks   []synologyHook
-	listing synologyTableListing
-	attempt *synologyReconcileAttempt // nil outside netfilter-on reconciliation
+	ipt        synologyTableReader
+	family     string
+	name       string
+	hooks      []synologyHook
+	listing    synologyTableListing
+	attempt    *synologyReconcileAttempt // nil outside netfilter-on reconciliation
+	standalone bool
 }
 
 func (t *synologyHookTable) read() error {
 	out, err := t.ipt.listTable(t.name)
 	if err != nil {
+		if t.standalone {
+			return fmt.Errorf("cannot list DSM %s %s table", t.family, t.name)
+		}
 		return fmt.Errorf("listing DSM %s %s table: %w", t.family, t.name, err)
 	}
 	t.listing, err = decodeSynologyTable(t.name, out)
+	if err != nil && t.standalone {
+		return fmt.Errorf("malformed DSM %s %s table listing", t.family, t.name)
+	}
 	if err == nil {
 		t.hooks, err = t.listing.hooks(t.name)
 	}
@@ -89,6 +100,8 @@ func decodeSynologyTable(table, output string) (synologyTableListing, error) {
 		builtins = []string{"PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"}
 	case "mangle":
 		builtins = []string{"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"}
+	case "raw":
+		builtins = []string{"PREROUTING", "OUTPUT"}
 	}
 	if !strings.HasSuffix(output, "\n") {
 		return synologyTableListing{}, fmt.Errorf("missing complete table listing")
@@ -260,6 +273,14 @@ func scanSynologyJumps(rules [][]string, target string) (count int, reachable, t
 // readSynologyHooks reads and validates all enabled tables before the caller
 // can mutate any of them. Read each table once, even when it has two hooks.
 func (i *iptablesRunner) readSynologyHooks() ([]synologyHookTable, error) {
+	return i.readSynologyHookTables(
+		synologyActiveTables{filter: true, nat: true},
+		synologyActiveTables{filter: i.HasIPV6Filter(), nat: i.HasIPV6NAT()},
+		false,
+	)
+}
+
+func (i *iptablesRunner) readSynologyHookTables(active4, active6 synologyActiveTables, standalone bool) ([]synologyHookTable, error) {
 	if i.reconcileProbeErr != nil {
 		return nil, i.reconcileProbeErr
 	}
@@ -273,21 +294,27 @@ func (i *iptablesRunner) readSynologyHooks() ([]synologyHookTable, error) {
 		if ipt != i.ipt4 {
 			family = "IPv6"
 		}
-		t := synologyHookTable{ipt: provider, family: family, name: table}
+		t := synologyHookTable{ipt: provider, family: family, name: table, standalone: standalone}
 		if err := t.read(); err != nil {
 			return err
 		}
 		tables = append(tables, t)
 		return nil
 	}
-	for _, ipt := range i.getTables() {
-		if err := add(ipt, "filter"); err != nil {
-			return nil, err
-		}
-	}
-	for _, ipt := range i.getNATTables() {
-		if err := add(ipt, "nat"); err != nil {
-			return nil, err
+	for _, t := range [...]struct {
+		ipt   iptablesInterface
+		table string
+		on    bool
+	}{
+		{i.ipt4, "filter", active4.filter},
+		{i.ipt6, "filter", active6.filter},
+		{i.ipt4, "nat", active4.nat},
+		{i.ipt6, "nat", active6.nat},
+	} {
+		if t.on {
+			if err := add(t.ipt, t.table); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return tables, nil

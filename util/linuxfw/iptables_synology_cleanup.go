@@ -6,18 +6,89 @@
 package linuxfw
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
+	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
+	"time"
 
+	"github.com/coreos/go-iptables/iptables"
 	"tailscale.com/net/tsaddr"
 )
 
+// cleanup starts a new observation for an explicitly invoked standalone
+// cleanup. A mismatch in this invocation ends the plan, including after a
+// provider delete that triggered a concurrent DSM parent removal.
+func (src synologyStoppedSource) cleanup() error {
+	inventory, err := src.inventory()
+	if err != nil {
+		return err
+	}
+	baseline, err := src.snapshot(inventory)
+	if err != nil {
+		return err
+	}
+	if err := baseline.checkResidue(true); err != nil {
+		return err
+	}
+	review := synologyCleanupReview{src, inventory, baseline}
+	active := func(names map[string]bool) synologyActiveTables {
+		return synologyActiveTables{filter: names["filter"], nat: names["nat"], mangle: names["mangle"]}
+	}
+	return clearSynologyRules(active(inventory[0]), active(inventory[1]), &review)
+}
+
+type synologyCleanupReview struct {
+	source    synologyStoppedSource
+	inventory synologyLegacyInventory
+	baseline  synologyStoppedSnapshot
+}
+
+func newSynologyCleanupProvider(family int, protocol iptables.Protocol) (*iptablesProvider, error) {
+	spec := synologyLegacyFamilies[family]
+	name := strings.TrimSuffix(spec.saver, "-save")
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return nil, fmt.Errorf("cannot locate DSM %s legacy cleanup provider", spec.name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := checkSynologyLegacyProvider(ctx, family, path, name); err != nil {
+		return nil, err
+	}
+	ipt, err := iptables.New(iptables.IPFamily(protocol), iptables.Path(path), iptables.Timeout(synologyIPTablesWaitSeconds))
+	if err != nil {
+		return nil, fmt.Errorf("cannot initialize DSM %s legacy cleanup provider", spec.name)
+	}
+	return &iptablesProvider{IPTables: ipt, path: path}, nil
+}
+
+func clearSynologyRules(active4, active6 synologyActiveTables, review *synologyCleanupReview) error {
+	r := &iptablesRunner{synology: true}
+	if active4.filter || active4.nat || active4.mangle {
+		ipt4, err := newSynologyCleanupProvider(0, iptables.ProtocolIPv4)
+		if err != nil {
+			return err
+		}
+		r.ipt4 = ipt4
+	}
+	if active6.filter || active6.nat || active6.mangle {
+		ipt6, err := newSynologyCleanupProvider(1, iptables.ProtocolIPv6)
+		if err != nil {
+			return err
+		}
+		r.ipt6 = ipt6
+	}
+	return r.clearSynologyOwnedRules(active4, active6, review)
+}
+
 // clearSynologyOwnedRules proves ownership in every enabled table before
 // deleting any row. Standalone cleanup has no in-memory router state.
-func (r *iptablesRunner) clearSynologyOwnedRules(mangle4, mangle6 bool) error {
-	tables, err := r.readSynologyHooks()
+func (r *iptablesRunner) clearSynologyOwnedRules(active4, active6 synologyActiveTables, review *synologyCleanupReview) error {
+	tables, err := r.readSynologyHookTables(active4, active6, true)
 	if err != nil {
 		return err
 	}
@@ -32,9 +103,23 @@ func (r *iptablesRunner) clearSynologyOwnedRules(mangle4, mangle6 bool) error {
 			}
 		}
 	}
-	mangle, err := r.readSynologyMangle(mangle4, mangle6)
+	mangle, err := r.readSynologyMangleTables(active4.mangle, active6.mangle, true)
 	if err != nil {
 		return err
+	}
+	if review != nil {
+		// Compare the mutator's complete plan with the independent read,
+		// then recheck the independent baseline before the first write.
+		if err := review.baseline.checkSame(review.expected(tables, mangle)); err != nil {
+			return err
+		}
+		current, err := review.source.snapshot(review.inventory)
+		if err != nil {
+			return err
+		}
+		if err := review.baseline.checkSame(current); err != nil {
+			return err
+		}
 	}
 	for n := range tables {
 		t := &tables[n]
@@ -53,7 +138,47 @@ func (r *iptablesRunner) clearSynologyOwnedRules(mangle4, mangle6 bool) error {
 			return err
 		}
 	}
-	return checkSynologyMangleUnchanged(mangle)
+	if err := checkSynologyMangleUnchanged(mangle); err != nil {
+		return err
+	}
+	if review == nil {
+		return nil
+	}
+	final, err := review.source.stableSnapshot(review.inventory)
+	if err != nil {
+		return err
+	}
+	if err := review.expected(tables, mangle).checkSame(final); err != nil {
+		return err
+	}
+	return final.checkResidue(false)
+}
+
+func (r *synologyCleanupReview) expected(tables []synologyHookTable, mangle []synologyMangleProvider) synologyStoppedSnapshot {
+	var want synologyStoppedSnapshot
+	for family, known := range r.baseline {
+		if known != nil {
+			want[family] = make(map[string]synologyTableListing)
+		}
+		for _, name := range []string{"raw", "security"} {
+			if table, ok := known[name]; ok {
+				want[family][name] = table
+			}
+		}
+	}
+	familyIndex := func(family string) int {
+		if family == "IPv6" {
+			return 1
+		}
+		return 0
+	}
+	for _, t := range tables {
+		want[familyIndex(t.family)][t.name] = t.listing
+	}
+	for _, p := range mangle {
+		want[familyIndex(p.family)]["mangle"] = p.last.listing
+	}
+	return want
 }
 
 // isStandaloneSynologyChild accepts an ordered subset of the DSM package

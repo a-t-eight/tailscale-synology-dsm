@@ -404,7 +404,7 @@ func TestSynologyStandaloneCleanup(t *testing.T) {
 	t.Setenv("PATH", dir)
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then
-    echo 'iptables v1.8.10 (legacy)'
+    echo "${0##*/} v1.8.10 (legacy)"
     exit 0
 fi
 [ "$1" = -t ] || exit 1
@@ -438,7 +438,7 @@ esac
 		}
 	}
 	// Disabled IPv6 needs no provider. An active IPv6 table requires one.
-	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{}); err != nil {
+	if err := clearSynologyRules(synologyActiveTables{filter: true, nat: true}, synologyActiveTables{}, nil); err != nil {
 		t.Fatalf("IPv4-only cleanup: %v", err)
 	}
 	for name, data := range map[string]string{"iptables.filter": filter, "iptables.nat": nat} {
@@ -446,7 +446,7 @@ esac
 			t.Fatal(err)
 		}
 	}
-	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err == nil {
+	if err := clearSynologyRules(synologyActiveTables{filter: true, nat: true}, synologyActiveTables{nat: true}, nil); err == nil {
 		t.Fatal("cleanup accepted an enabled IPv6 table with no provider")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0755); err != nil {
@@ -454,7 +454,7 @@ esac
 	}
 	// The enabled IPv6 NAT table is missing. Standalone cleanup must not
 	// remove IPv4 rules based on an incomplete set of enabled table reads.
-	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err == nil {
+	if err := clearSynologyRules(synologyActiveTables{filter: true, nat: true}, synologyActiveTables{nat: true}, nil); err == nil {
 		t.Fatal("standalone cleanup succeeded despite the unreadable IPv6 NAT table")
 	}
 	v4Filter := filepath.Join(dir, "iptables.filter")
@@ -464,7 +464,7 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, "ip6tables.nat"), []byte(nat), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{nat: true}); err != nil {
+	if err := clearSynologyRules(synologyActiveTables{filter: true, nat: true}, synologyActiveTables{nat: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, file := range []string{v4Filter, filepath.Join(dir, "iptables.nat"), filepath.Join(dir, "ip6tables.nat")} {

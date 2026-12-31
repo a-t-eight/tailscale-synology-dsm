@@ -559,6 +559,16 @@ func (t *synologyHookTable) mutate(match func(synologyTableListing) bool, change
 		attempt.writeAttempted = true
 	}
 	if err := change(); err != nil {
+		if t.standalone {
+			// Provider errors may include the exact rule or stderr.
+			if status, ok := errors.AsType[interface {
+				error
+				ExitStatus() int
+			}](err); ok {
+				return fmt.Errorf("provider exit status %d", status.ExitStatus())
+			}
+			return errors.New("provider command failed")
+		}
 		return err
 	}
 	if err := t.read(); err != nil {

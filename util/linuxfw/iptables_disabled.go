@@ -18,3 +18,7 @@ func detectIptables() (int, error) {
 func newIPTablesRunner(logf logger.Logf) (*iptablesRunner, error) {
 	return nil, errors.New("iptables disabled in build")
 }
+
+func VerifySynologyNetfilterStopped() error {
+	return errors.New("DSM legacy table verification requires iptables support")
+}

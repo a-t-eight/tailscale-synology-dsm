@@ -29,7 +29,7 @@ const (
 const dsmMangleProviderScript = `#!/bin/sh
 set -eu
 if [ "$*" = "--version" ]; then
-    echo 'iptables v1.8.3 (legacy)'
+    echo "${0##*/} v1.8.3 (${DSM_MANGLE_FIXTURE_BACKEND:-legacy})"
     exit 0
 fi
 dir="$DSM_MANGLE_FIXTURE"
@@ -41,7 +41,10 @@ op="$3"
 file="$dir/$family.$table"
 modefile="$dir/$family.mode"
 mode=
-if [ "$table" = mangle ] && [ -f "$modefile" ]; then
+if [ "$table" != mangle ]; then
+    modefile="$file.mode"
+fi
+if [ -f "$modefile" ]; then
     mode=$(/bin/cat "$modefile")
 fi
 old=$(/bin/cat "$file")
@@ -156,8 +159,12 @@ END_TABLE
         printf '%s\n' '-A FORWARD -p tcp -j ACCEPT'
     fi
 } > "$file.new"
+if [ "$mode" = prune-default-input ] && [ "$op" = -D ] && [ "$chain" = DEFAULT_INPUT ]; then
+    /bin/sed -i '/^-N DEFAULT_INPUT$/d; /^-A INPUT -j DEFAULT_INPUT$/d' "$file.new"
+fi
 /bin/mv "$file.new" "$file"
 case "$mode" in
+    failed-after-change) echo synthetic-private-provider-text >&2; exit 1 ;;
     redirect-late-exit-failure) exit 1 ;;
     redirect-late-read-failure) printf '%s\n' read-failure > "$modefile" ;;
 esac
@@ -424,7 +431,7 @@ func TestDSMMangleStandaloneLoadedFamily(t *testing.T) {
 	f.writeFile(t, "iptables.filter", "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n")
 	f.writeFile(t, "iptables.nat", "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n")
 	f.write(t, "ip6tables", dsmManglePolicies+"-A OUTPUT "+dsmSaveMark+"\n")
-	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{mangle: true}); err != nil {
+	if err := clearSynologyRules(synologyActiveTables{}, synologyActiveTables{mangle: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.read(t, "ip6tables.mangle"); got != dsmManglePolicies {
@@ -451,7 +458,7 @@ func TestDSMMangleStandalonePrechecksAllLoadedFamilies(t *testing.T) {
 	f.write(t, "iptables", original)
 	f.writeFile(t, "iptables.filter", dsmCleanupFilter)
 	f.writeFile(t, "iptables.nat", dsmCleanupNAT)
-	if err := clearSynologyRules(active, active); err == nil || !strings.Contains(err.Error(), "IPv6 mangle") {
+	if err := clearSynologyRules(active, active, nil); err == nil || !strings.Contains(err.Error(), "IPv6 mangle") {
 		t.Fatalf("cleanup accepted or misdiagnosed unreadable active IPv6 mangle: %v", err)
 	}
 	if got := f.writes(t); len(got) != 0 {

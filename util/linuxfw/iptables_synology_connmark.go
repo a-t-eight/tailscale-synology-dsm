@@ -238,18 +238,25 @@ func synologyMarkTargetMask(target string, args []string) (uint32, bool) {
 type synologyManglePending [len(connmarkRules)]bool
 
 type synologyMangleProvider struct {
-	ipt     synologyTableReader
-	family  string
-	last    synologyMangleTable
-	pending *synologyManglePending
+	ipt        synologyTableReader
+	family     string
+	last       synologyMangleTable
+	pending    *synologyManglePending
+	standalone bool
 }
 
 func (p synologyMangleProvider) read() (synologyMangleTable, error) {
 	out, err := p.ipt.listTable("mangle")
 	if err != nil {
+		if p.standalone {
+			return synologyMangleTable{}, fmt.Errorf("cannot list DSM %s mangle table", p.family)
+		}
 		return synologyMangleTable{}, fmt.Errorf("listing DSM %s mangle table: %w", p.family, err)
 	}
 	listing, err := decodeSynologyTable("mangle", out)
+	if err != nil && p.standalone {
+		return synologyMangleTable{}, fmt.Errorf("malformed DSM %s mangle table listing", p.family)
+	}
 	t := synologyMangleTable{listing: listing}
 	if err == nil {
 		err = t.checkConnmarks()
@@ -261,6 +268,10 @@ func (p synologyMangleProvider) read() (synologyMangleTable, error) {
 }
 
 func (r *iptablesRunner) readSynologyMangle(v4, v6 bool) ([]synologyMangleProvider, error) {
+	return r.readSynologyMangleTables(v4, v6, false)
+}
+
+func (r *iptablesRunner) readSynologyMangleTables(v4, v6, standalone bool) ([]synologyMangleProvider, error) {
 	if r.reconcileProbeErr != nil {
 		return nil, r.reconcileProbeErr
 	}
@@ -280,7 +291,7 @@ func (r *iptablesRunner) readSynologyMangle(v4, v6 bool) ([]synologyMangleProvid
 		if !ok {
 			return nil, fmt.Errorf("no DSM %s mangle table reader", f.name)
 		}
-		p := synologyMangleProvider{ipt: ipt, family: f.name, pending: &r.synologyManglePending[family]}
+		p := synologyMangleProvider{ipt: ipt, family: f.name, pending: &r.synologyManglePending[family], standalone: standalone}
 		t, err := p.read()
 		if err != nil {
 			return nil, err

@@ -304,13 +304,7 @@ func init() {
 func ipTablesCleanUp(logf logger.Logf) {
 	switch distro.Get() {
 	case distro.Synology:
-		active4, v4Err := readSynologyActiveTables("/proc/net/ip_tables_names")
-		active6, v6Err := readSynologyActiveTables("/proc/net/ip6_tables_names")
-		err := errors.Join(v4Err, v6Err)
-		if err == nil {
-			err = clearSynologyRules(active4, active6)
-		}
-		if err != nil {
+		if err := synologyStoppedSystem.cleanup(); err != nil {
 			logf("linuxfw: clear DSM iptables: %v", err)
 		}
 		return
@@ -330,10 +324,6 @@ func ipTablesCleanUp(logf logger.Logf) {
 	}
 }
 
-type synologyActiveTables struct {
-	filter, nat, mangle bool
-}
-
 // readSynologyActiveTables reads loaded legacy xtables tables without
 // autoloading a module or probing routing support.
 func readSynologyActiveTables(path string) (synologyActiveTables, error) {
@@ -351,22 +341,6 @@ func readSynologyActiveTables(path string) (synologyActiveTables, error) {
 		active.mangle = active.mangle || table == "mangle"
 	}
 	return active, nil
-}
-
-func clearSynologyRules(active4, active6 synologyActiveTables) error {
-	ipt4, err := newIPTablesForDistro(iptables.ProtocolIPv4, distro.Synology)
-	if err != nil {
-		return err
-	}
-	r := &iptablesRunner{ipt4: ipt4, synology: true, v6FilterAvailable: active6.filter, v6NATAvailable: active6.nat}
-	if active6.filter || active6.nat || active6.mangle {
-		ipt6, err := newIPTablesForDistro(iptables.ProtocolIPv6, distro.Synology)
-		if err != nil {
-			return err
-		}
-		r.ipt6 = ipt6
-	}
-	return r.clearSynologyOwnedRules(active4.mangle, active6.mangle)
 }
 
 // clearRules clears all the iptables rules created by Tailscale for the given
