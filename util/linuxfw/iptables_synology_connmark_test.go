@@ -60,6 +60,14 @@ if [ "$op" = -S ]; then
     fi
     exit 0
 fi
+interrupt=
+if [ -n "${DSM_MANGLE_FIXTURE_INTERRUPT:-}" ]; then
+    writes=$(/bin/grep -Ec '^[^ ]+ -t [^ ]+ -[ADFINX] ' "$dir/calls")
+    interrupt="-$writes"
+    if [ "$DSM_MANGLE_FIXTURE_INTERRUPT" = "before$interrupt" ]; then
+        exit 1
+    fi
+fi
 chain="$4"
 shift 4
 if [ "$op" = -I ]; then
@@ -159,12 +167,26 @@ END_TABLE
         printf '%s\n' '-A FORWARD -p tcp -j ACCEPT'
     fi
 } > "$file.new"
-if [ "$mode" = prune-default-input ] && [ "$op" = -D ] && [ "$chain" = DEFAULT_INPUT ]; then
-    /bin/sed -i '/^-N DEFAULT_INPUT$/d; /^-A INPUT -j DEFAULT_INPUT$/d' "$file.new"
+case "$mode:$op:$chain" in
+    prune-empty-default*:-D:DEFAULT_INPUT|prune-empty-default*:-D:DEFAULT_FORWARD|prune-empty-default*:-D:DEFAULT_POSTROUTING|prune-empty-default*:-D:DEFAULT_PREROUTING|prune-empty-default*:-D:DEFAULT_OUTPUT)
+        builtin=${chain#DEFAULT_}
+        if ! /bin/grep -q -- "^-A $chain " "$file.new" &&
+                [ "$(/bin/grep -Ec -- "^-A .+ (-(j|g)|--jump|--goto) $chain( |$)" "$file.new")" -eq 1 ] &&
+                /bin/grep -Fxq -- "-A $builtin -j $chain" "$file.new"; then
+            /bin/sed -i "/^-N $chain$/d; /^-A $builtin -j $chain$/d" "$file.new"
+            printf '%s %s %s\n' "$family" "$table" "$chain" >> "$dir/prunes"
+        fi
+        ;;
+esac
+if [ "$mode" = prune-empty-default-and-drift ]; then
+    printf '%s\n' '-A OUTPUT -p tcp -j ACCEPT' >> "$file.new"
 fi
 /bin/mv "$file.new" "$file"
+if [ -n "$interrupt" ] && [ "$DSM_MANGLE_FIXTURE_INTERRUPT" = "after$interrupt" ]; then
+    exit 1
+fi
 case "$mode" in
-    failed-after-change) echo synthetic-private-provider-text >&2; exit 1 ;;
+    failed-after-change|prune-empty-default-and-fail) echo synthetic-private-provider-text >&2; exit 1 ;;
     redirect-late-exit-failure) exit 1 ;;
     redirect-late-read-failure) printf '%s\n' read-failure > "$modefile" ;;
 esac

@@ -351,7 +351,8 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
 	}
 	// Removal needs the verified physical parent even when an earlier
 	// builtin insertion created a delegate at a position we cannot adopt.
-	if _, err := i.readSynologyMangle(true, i.HasIPV6Filter()); err != nil {
+	mangle, err := i.readSynologyMangle(true, i.HasIPV6Filter())
+	if err != nil {
 		return err
 	}
 	for n := range tables {
@@ -363,13 +364,16 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
 			}
 		}
 	}
-	if err := i.DelConnmarkSaveRule(); err != nil {
+	if err := changeSynologyMangle(mangle, false); err != nil {
 		return err
 	}
 	for _, t := range tables {
 		if err := t.checkUnchanged(); err != nil {
 			return err
 		}
+	}
+	if err := checkSynologyMangleUnchanged(mangle); err != nil {
+		return err
 	}
 	i.synologyRuleState.attachments = nil
 	if removeChains {
@@ -381,11 +385,10 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
 func (t *synologyHookTable) removeChild(hook synologyHook, removeChain bool) error {
 	if hook.parent != "" {
 		args := []string{"-j", hook.child}
-		rows := slices.Clone(t.listing.rules[hook.parent])
-		n := slices.IndexFunc(rows, func(row []string) bool { return slices.Equal(row, args) })
-		want := t.listing.clone()
-		want.replaceRules(hook.parent, slices.Delete(rows, n, n+1))
-		if err := t.mutate(want.equal, func() error {
+		before := t.listing
+		if err := t.mutate(func(actual synologyTableListing) bool {
+			return before.matchesRuleRemoval(hook.parent, args, actual)
+		}, func() error {
 			return t.ipt.Delete(t.name, hook.parent, args...)
 		}); err != nil {
 			return err

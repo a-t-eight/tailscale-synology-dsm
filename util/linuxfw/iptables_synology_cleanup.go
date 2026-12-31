@@ -20,8 +20,8 @@ import (
 )
 
 // cleanup starts a new observation for an explicitly invoked standalone
-// cleanup. A mismatch in this invocation ends the plan, including after a
-// provider delete that triggered a concurrent DSM parent removal.
+// cleanup. An unexpected change ends the current plan. A provider delete
+// may also prune an empty delegate when the verified table proves it safe.
 func (src synologyStoppedSource) cleanup() error {
 	inventory, err := src.inventory()
 	if err != nil {

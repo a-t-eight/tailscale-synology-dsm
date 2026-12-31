@@ -93,6 +93,40 @@ func (s synologyTableListing) clone() synologyTableListing {
 	return synologyTableListing{maps.Clone(s.chains), maps.Clone(s.rules)}
 }
 
+// matchesRuleRemoval checks the complete table after deletion of an owned
+// row. DSM's legacy provider can also prune the now-empty DEFAULT_* chain
+// and its only incoming jump, as part of the same deletion. Callers prove
+// ownership before issuing the command and pass the listing from before it.
+func (s synologyTableListing) matchesRuleRemoval(chain string, args []string, actual synologyTableListing) bool {
+	rows := s.rules[chain]
+	matches := func(row []string) bool { return slices.Equal(row, args) }
+	pos := slices.IndexFunc(rows, matches)
+	if pos < 0 || slices.ContainsFunc(rows[pos+1:], matches) {
+		return false
+	}
+	want := s.clone()
+	want.replaceRules(chain, slices.Delete(slices.Clone(rows), pos, pos+1))
+	if want.equal(actual) {
+		return true
+	}
+	builtin, delegated := strings.CutPrefix(chain, "DEFAULT_")
+	policy := s.chains[builtin]
+	if !delegated || s.chains[chain] != "-N" || (policy != "ACCEPT" && policy != "DROP") ||
+		len(rows) != 1 || countSynologyReferences(s.rules, chain) != 1 {
+		return false
+	}
+	incoming := s.rules[builtin]
+	jump := slices.IndexFunc(incoming, func(row []string) bool {
+		return slices.Equal(row, []string{"-j", chain})
+	})
+	if jump < 0 {
+		return false
+	}
+	delete(want.chains, chain)
+	want.replaceRules(builtin, slices.Delete(slices.Clone(incoming), jump, jump+1))
+	return want.equal(actual)
+}
+
 func decodeSynologyTable(table, output string) (synologyTableListing, error) {
 	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
 	switch table {

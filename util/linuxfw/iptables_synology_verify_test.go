@@ -132,19 +132,19 @@ func TestSynologyStoppedResidualFiltersAndSharedNAT(t *testing.T) {
 	}
 }
 
-func TestSynologyStoppedPrunedDefaultInputRequiresFreshRecovery(t *testing.T) {
+func TestSynologyStoppedFailedDeleteAfterPruneRequiresFreshRecovery(t *testing.T) {
 	f, cfg := newDSMOwnedRulesFixture(t)
 	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.writeFile(t, "iptables.filter.mode", "prune-default-input\n")
+	f.writeFile(t, "iptables.filter.mode", "prune-empty-default-and-fail\n")
 	err := f.runner.RemoveSynologyRules(true, true, nil)
-	if err == nil || !strings.Contains(err.Error(), "did not produce the expected table") {
-		t.Fatalf("daemon removal accepted pruned delegate: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("daemon removal accepted a provider failure after pruning: %v", err)
 	}
 	writes := f.writes(t)
 	if len(writes) != 1 || !strings.Contains(writes[0], " -D DEFAULT_INPUT -j ts-input ") {
-		t.Fatalf("removal continued after detecting unexpected parent deletion: %q", writes)
+		t.Fatalf("removal continued after an unsuccessful provider command: %q", writes)
 	}
 	got := f.read(t, "iptables.filter")
 	if strings.Contains(got, "DEFAULT_INPUT") || !strings.Contains(got, ownedV4PortRule) {
@@ -158,6 +158,7 @@ func TestSynologyStoppedPrunedDefaultInputRequiresFreshRecovery(t *testing.T) {
 	if err := verifySyntheticStop(src, active); err == nil {
 		t.Fatal("daemon stop error left residue but independent verification passed")
 	}
+	f.writeFile(t, "iptables.filter.mode", "prune-empty-default\n")
 	if err := src.cleanup(); err != nil {
 		t.Fatalf("new standalone plan could not remove proven residue: %v", err)
 	}

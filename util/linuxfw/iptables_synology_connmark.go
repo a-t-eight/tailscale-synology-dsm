@@ -356,18 +356,13 @@ func removeFirstMangleRow(rules map[string][][]string, chain string) {
 	}
 }
 
-// checkMangleProgress ensures the provider changed exactly one owned row.
-// During a builtin insertion DSM may introduce a newly declared delegate;
-// its sole incoming jump and sole inserted rule are checked by the parser.
+// checkMangleProgress validates the owned row's change throughout the table.
+// DSM may create a delegate during insertion or prune an empty one during
+// deletion. Both outcomes must preserve the rest of the table.
 func checkMangleProgress(before, after synologyMangleTable, index int, add bool) bool {
 	want, got := before.connmarks[index], after.connmarks[index]
 	if !add {
-		if got.args != nil {
-			return false
-		}
-		before.listing = before.listing.clone()
-		removeFirstMangleRow(before.listing.rules, want.parent)
-		return before.listing.equal(after.listing)
+		return got.args == nil && before.listing.matchesRuleRemoval(want.parent, want.args, after.listing)
 	}
 	if got.args == nil {
 		return false
