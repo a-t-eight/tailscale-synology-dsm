@@ -1,7 +1,7 @@
 From 3cc7fcefb769f69e1b3d3028ab5b8df84e03451e Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 15:37:05 +1100
-Subject: [PATCH 14/31] synology: reserve DSM 7 package numbers for r4
+Subject: [PATCH 14/34] synology: reserve DSM 7 package numbers for r4
 
 Keep Tailscale at 1.106.7 and update both DSM tracks, package metadata tests and the two-output wrapper together.
 

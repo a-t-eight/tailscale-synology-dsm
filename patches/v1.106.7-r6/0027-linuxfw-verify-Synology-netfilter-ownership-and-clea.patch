@@ -1,7 +1,7 @@
 From 54c5b4664e02954ef37762490fa365cca548e9cd Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Thu, 31 Dec 2026 13:37:33 +1100
-Subject: [PATCH 27/31] linuxfw: verify Synology netfilter ownership and
+Subject: [PATCH 27/34] linuxfw: verify Synology netfilter ownership and
  cleanup
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>

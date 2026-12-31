@@ -29,3 +29,6 @@
 0029-synology-make-stop-and-root-bootstrap-verify-cleanup.patch
 0030-synology-preserve-the-r5-rollback-baseline-at-preupg.patch
 0031-ci-include-r6-Synology-package-fixtures.patch
+0032-linuxfw-preserve-unmanaged-Synology-netfilter-state-.patch
+0033-synology-check-routing-dependencies-before-stop-clea.patch
+0034-synology-wait-for-netfilter-to-settle-during-teardow.patch

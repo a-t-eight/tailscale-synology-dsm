@@ -1,0 +1,756 @@
+From 337bd431393e425f8ca544c27142d104829cff33 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 14:23:10 +1100
+Subject: [PATCH 34/34] synology: wait for netfilter to settle during teardown
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ cmd/tailscaled/synology_netfilter_stop.go     |  23 ++-
+ .../synology_netfilter_stop_linux.go          |   7 +-
+ .../synology_netfilter_stop_test.go           |  38 ++++-
+ .../scripts/tailscale-synology-bootstrap      |  33 ++--
+ .../synology/tests/root-bootstrap-test.sh     | 140 +++++++++--------
+ util/linuxfw/iptables_synology_settle.go      | 121 ++++++++++++++
+ util/linuxfw/iptables_synology_settle_test.go | 148 ++++++++++++++++++
+ 7 files changed, 418 insertions(+), 92 deletions(-)
+ create mode 100644 util/linuxfw/iptables_synology_settle.go
+ create mode 100644 util/linuxfw/iptables_synology_settle_test.go
+
+diff --git a/cmd/tailscaled/synology_netfilter_stop.go b/cmd/tailscaled/synology_netfilter_stop.go
+index 99b6dddf067b219360af09f7ddc33b431aa435cf..a5b5b1c7336e5c33cccf38dd19e004da9cc675c5 100644
+--- a/cmd/tailscaled/synology_netfilter_stop.go
++++ b/cmd/tailscaled/synology_netfilter_stop.go
+@@ -11,10 +11,13 @@
+ 	"tailscale.com/version/distro"
+ )
+ 
+-const synologyNetfilterStopFlag = "--verify-synology-netfilter-stopped"
++const (
++	synologyNetfilterStopFlag   = "--verify-synology-netfilter-stopped"
++	synologyNetfilterSettleFlag = "--verify-synology-netfilter-settled"
++)
+ 
+ // Set only in builds with the Synology iptables verifier.
+-var verifySynologyNetfilterStopped func() error
++var verifySynologyNetfilterStopped func(settled bool) error
+ 
+ func isSynologyRoot() bool {
+ 	return os.Geteuid() == 0 && distro.Get() == distro.Synology
+@@ -22,18 +25,24 @@ func isSynologyRoot() bool {
+ 
+ // verifySynologyNetfilterStopCommand handles the private DSM package stop
+ // probe before normal daemon options or cleanup are processed.
+-func verifySynologyNetfilterStopCommand(argv []string, stdout, stderr io.Writer, permitted func() bool, verify func() error) (handled bool, exitCode int) {
++func verifySynologyNetfilterStopCommand(argv []string, stdout, stderr io.Writer, permitted func() bool, verify func(settled bool) error) (handled bool, exitCode int) {
+ 	for _, arg := range argv {
+ 		name, _, _ := strings.Cut(arg, "=")
+-		if name != synologyNetfilterStopFlag && name != strings.TrimPrefix(synologyNetfilterStopFlag, "-") {
++		var expectedArg, verdict string
++		switch name {
++		case synologyNetfilterStopFlag, strings.TrimPrefix(synologyNetfilterStopFlag, "-"):
++			expectedArg, verdict = synologyNetfilterStopFlag, "clean"
++		case synologyNetfilterSettleFlag, strings.TrimPrefix(synologyNetfilterSettleFlag, "-"):
++			expectedArg, verdict = synologyNetfilterSettleFlag, "settled"
++		default:
+ 			continue
+ 		}
+ 
+ 		// Reserve the option even when mixed with other arguments or
+ 		// unavailable. Only the exact standalone invocation may verify.
+-		if len(argv) == 1 && arg == synologyNetfilterStopFlag && verify != nil && permitted() && verify() == nil {
+-			const clean = "synology-netfilter-stopped: clean\n"
+-			if n, err := io.WriteString(stdout, clean); err == nil && n == len(clean) {
++		if len(argv) == 1 && arg == expectedArg && verify != nil && permitted() && verify(expectedArg == synologyNetfilterSettleFlag) == nil {
++			output := "synology-netfilter-stopped: " + verdict + "\n"
++			if n, err := io.WriteString(stdout, output); err == nil && n == len(output) {
+ 				return true, 0
+ 			}
+ 		}
+diff --git a/cmd/tailscaled/synology_netfilter_stop_linux.go b/cmd/tailscaled/synology_netfilter_stop_linux.go
+index 8c7f7ee163d85de1adafce4b927e31b731ddb119..134530d7d78aa065857a42dcd228057c5c8891fc 100644
+--- a/cmd/tailscaled/synology_netfilter_stop_linux.go
++++ b/cmd/tailscaled/synology_netfilter_stop_linux.go
+@@ -8,5 +8,10 @@
+ import "tailscale.com/util/linuxfw"
+ 
+ func init() {
+-	verifySynologyNetfilterStopped = linuxfw.VerifySynologyNetfilterStopped
++	verifySynologyNetfilterStopped = func(settled bool) error {
++		if settled {
++			return linuxfw.VerifySynologyNetfilterSettled()
++		}
++		return linuxfw.VerifySynologyNetfilterStopped()
++	}
+ }
+diff --git a/cmd/tailscaled/synology_netfilter_stop_test.go b/cmd/tailscaled/synology_netfilter_stop_test.go
+index 5c1f5ecae1b9b6ab92d5a382073b697f1653ff66..0dfaa35a80f1f46012ea075f63783a9666aa5ec7 100644
+--- a/cmd/tailscaled/synology_netfilter_stop_test.go
++++ b/cmd/tailscaled/synology_netfilter_stop_test.go
+@@ -18,7 +18,9 @@
+ 
+ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 	const flag = "--verify-synology-netfilter-stopped"
++	const settleFlag = "--verify-synology-netfilter-settled"
+ 	const clean = "synology-netfilter-stopped: clean\n"
++	const settled = "synology-netfilter-stopped: settled\n"
+ 	const incomplete = "synology-netfilter-stopped: incomplete\n"
+ 	secretErr := errors.New("synthetic firewall details")
+ 
+@@ -33,6 +35,7 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 		wantCode    int
+ 		wantPermit  int
+ 		wantVerify  int
++		wantSettled bool
+ 		wantStdout  string
+ 		wantStderr  string
+ 	}{
+@@ -44,6 +47,34 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 			name: "clean", argv: []string{flag},
+ 			wantHandled: true, wantPermit: 1, wantVerify: 1, wantStdout: clean,
+ 		},
++		{
++			name: "settled", argv: []string{settleFlag},
++			wantHandled: true, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStdout: settled,
++		},
++		{
++			name: "unsettled", argv: []string{settleFlag}, verifyErr: secretErr,
++			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantSettled: true, wantStderr: incomplete,
++		},
++		{
++			name: "settled without authorization", argv: []string{settleFlag}, denied: true,
++			wantHandled: true, wantCode: 1, wantPermit: 1, wantStderr: incomplete,
++		},
++		{
++			name: "settled without verifier", argv: []string{settleFlag}, unavailable: true,
++			wantHandled: true, wantCode: 1, wantStderr: incomplete,
++		},
++		{
++			name: "settled with inline value", argv: []string{settleFlag + "=1"},
++			wantHandled: true, wantCode: 1, wantStderr: incomplete,
++		},
++		{
++			name: "settled with single dash", argv: []string{"-verify-synology-netfilter-settled"},
++			wantHandled: true, wantCode: 1, wantStderr: incomplete,
++		},
++		{
++			name: "both verification flags", argv: []string{flag, settleFlag},
++			wantHandled: true, wantCode: 1, wantStderr: incomplete,
++		},
+ 		{
+ 			name: "incomplete", argv: []string{flag}, verifyErr: secretErr,
+ 			wantHandled: true, wantCode: 1, wantPermit: 1, wantVerify: 1, wantStderr: incomplete,
+@@ -93,7 +124,10 @@ func TestSynologyNetfilterStopCommand(t *testing.T) {
+ 				permitCalls++
+ 				return !tt.denied
+ 			}
+-			verify := func() error {
++			verify := func(settled bool) error {
++				if settled != tt.wantSettled {
++					t.Errorf("verifier called with settled=%v, want %v", settled, tt.wantSettled)
++				}
+ 				verifyCalls++
+ 				return tt.verifyErr
+ 			}
+@@ -152,7 +186,7 @@ func TestSynologyNetfilterStopCommandPreservesCLIArguments(t *testing.T) {
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			t.Setenv("TS_BE_CLI", tt.forceCLI)
+-			want := []string{"ssh", "synthetic-host", "--", "--verify-synology-netfilter-stopped"}
++			want := []string{"ssh", "synthetic-host", "--", "--verify-synology-netfilter-stopped", "--verify-synology-netfilter-settled"}
+ 			tstest.Replace(t, &os.Args, append([]string{tt.binary}, want...))
+ 			var got []string
+ 			tstest.Replace(t, &beCLI, func() { got = os.Args[1:] })
+diff --git a/release/dist/synology/files/scripts/tailscale-synology-bootstrap b/release/dist/synology/files/scripts/tailscale-synology-bootstrap
+index 6033d93653377b6209a020ba788b060e73037cf5..20ccf78b5aa8265d7fb7ca33c589a2fcf215f8a6 100755
+--- a/release/dist/synology/files/scripts/tailscale-synology-bootstrap
++++ b/release/dist/synology/files/scripts/tailscale-synology-bootstrap
+@@ -743,8 +743,11 @@ verify_package_processes_stopped() {
+     done
+ }
+ 
+-verify_stopped_netfilter() (
++run_stopped_netfilter_verifier() (
+     set -o pipefail
++    local verify_flag="$1"
++    local watchdog="$2"
++    local verdict="$3"
+ 
+     bootstrap_is_current || return 1
+     verify_package_processes_stopped 2>/dev/null || return 1
+@@ -752,36 +755,32 @@ verify_stopped_netfilter() (
+     # Compare the complete byte stream and require the command's zero exit
+     # status. Any stderr is marked separately and makes the comparison fail.
+     PATH=/usr/syno/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+-        /usr/bin/timeout -k 2 15 "${PACKAGE_TARGET}/bin/tailscaled" \
+-        --verify-synology-netfilter-stopped \
++        /usr/bin/timeout -k 2 "${watchdog}" "${PACKAGE_TARGET}/bin/tailscaled" \
++        "${verify_flag}" \
+         2> >(sed 's/^/stderr: /') | \
+-        cmp -s - <(printf 'synology-netfilter-stopped: clean\n') || return 1
++        cmp -s - <(printf 'synology-netfilter-stopped: %s\n' "${verdict}") || return 1
+ 
++    if [ "${verdict}" = settled ]; then
++        bootstrap_is_current || return 1
++    fi
+     verify_package_processes_stopped 2>/dev/null
+ )
+ 
+ verify_settled_stopped_netfilter() {
+-    verify_stopped_netfilter || {
+-        log_message ERROR "synology-netfilter-stopped: incomplete (first sample)" >&2
+-        return 1
+-    }
+     # DSM interface handlers can update the firewall after synopkg returns.
+-    sleep 6 || {
+-        log_message ERROR "synology-netfilter-stopped: incomplete (settling delay interrupted)" >&2
++    if ! run_stopped_netfilter_verifier --verify-synology-netfilter-settled 35 settled; then
++        log_message ERROR "synology-netfilter-stopped: incomplete" >&2
+         return 1
+-    }
+-    verify_stopped_netfilter || {
+-        log_message ERROR "synology-netfilter-stopped: incomplete (second sample)" >&2
+-        return 1
+-    }
+-    log_message INFO "synology-netfilter-stopped: clean (two samples)"
++    fi
++    log_message INFO "synology-netfilter-stopped: clean (settled)"
+ }
+ 
+ verify_stopped_netfilter_action() {
+     require_root
+     require_outer_mutation_entrypoint
+     validate_dsm
+-    verify_stopped_netfilter || die "synology-netfilter-stopped: incomplete"
++    run_stopped_netfilter_verifier --verify-synology-netfilter-stopped 15 clean ||
++        die "synology-netfilter-stopped: incomplete"
+     printf 'synology-netfilter-stopped: clean\n'
+ }
+ 
+diff --git a/release/dist/synology/tests/root-bootstrap-test.sh b/release/dist/synology/tests/root-bootstrap-test.sh
+index b8954326fafb2d7052c2ff0b8cafcd47ae1805e8..86bce2f015379f155f3ce5fff14e00b216b8cd15 100755
+--- a/release/dist/synology/tests/root-bootstrap-test.sh
++++ b/release/dist/synology/tests/root-bootstrap-test.sh
+@@ -219,24 +219,37 @@ setup_fixture() {
+   cat >"${TARGET_REAL}/bin/tailscaled" <<'TAILSCALED'
+ #!/bin/sh
+ set -eu
+-[ "$#" = 1 ] && [ "$1" = --verify-synology-netfilter-stopped ] || exit 99
+-printf 'verify\n' >>"${MOCK_VERIFY_TRACE}"
+-result="${MOCK_VERIFY_RESULT}"
+-if [ -f "${MOCK_VERIFY_SETTLED}" ]; then
+-    result="${MOCK_VERIFY_SECOND_RESULT:-${result}}"
+-fi
+-case "${result}" in
+-clean) printf 'synology-netfilter-stopped: clean\n' ;;
+-nonzero) printf 'synology-netfilter-stopped: clean\n'; exit 1 ;;
+-extra-line) printf 'synology-netfilter-stopped: clean\n\n' ;;
+-partial) printf 'synology-netfilter-stopped: clean' ;;
+-nul) printf 'synology-netfilter-stopped: clean\000\n' ;;
+-stderr) printf 'synology-netfilter-stopped: clean\n' >&2 ;;
++[ "$#" = 1 ] || exit 99
++case "$1" in
++--verify-synology-netfilter-stopped) verdict=clean ;;
++--verify-synology-netfilter-settled) verdict=settled ;;
++*) exit 99 ;;
++esac
++printf '%s\n' "${verdict}" >>"${MOCK_VERIFY_TRACE}"
++case "${MOCK_VERIFY_RESULT}" in
++clean) printf 'synology-netfilter-stopped: %s\n' "${verdict}" ;;
++fast-verdict) printf 'synology-netfilter-stopped: clean\n' ;;
++nonzero) printf 'synology-netfilter-stopped: %s\n' "${verdict}"; exit 1 ;;
++extra-line) printf 'synology-netfilter-stopped: %s\n\n' "${verdict}" ;;
++partial) printf 'synology-netfilter-stopped: %s' "${verdict}" ;;
++nul) printf 'synology-netfilter-stopped: %s\000\n' "${verdict}" ;;
++stderr) printf 'synology-netfilter-stopped: %s\n' "${verdict}" >&2 ;;
+ extra-stderr)
+-    printf 'synology-netfilter-stopped: clean\n'
++    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
+     printf 'synthetic sensitive detail\n' >&2
+     ;;
+-timeout) exec sleep 30 ;;
++revoke-approval)
++    mv -- "${MOCK_PACKAGE_ROOT}/conf/root-control/root-bootstrap.state" "${MOCK_VERIFY_TRACE}.approval"
++    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
++    ;;
++new-process)
++    worker="${MOCK_PROC_ROOT}/9876"
++    mkdir -- "${worker}"
++    printf '9876 (tailscale-netfi) S 1 1 1 0 -1 0\n' >"${worker}/stat"
++    printf 'bash\000%s\000' "${MOCK_PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" >"${worker}/cmdline"
++    printf 'synology-netfilter-stopped: %s\n' "${verdict}"
++    ;;
++timeout) exec sleep 60 ;;
+ *) printf 'synthetic sensitive detail\n'; exit 1 ;;
+ esac
+ TAILSCALED
+@@ -382,9 +395,7 @@ SYNOPKG
+   export MOCK_STOP_HANG
+   export MOCK_PID
+   export MOCK_VERIFY_TRACE="${CASE_ROOT}/verify-trace"
+-  export MOCK_VERIFY_SETTLED="${CASE_ROOT}/verify-settled"
+   export MOCK_VERIFY_RESULT=clean
+-  export MOCK_VERIFY_SECOND_RESULT=""
+   export MOCK_STOP_LINGER=0
+   export TAILSCALE_SYNOLOGY_PACKAGE_ROOT="${PACKAGE_ROOT}"
+   export TAILSCALE_SYNOLOGY_SYNOPKG="${MOCK_SYNOPKG}"
+@@ -427,18 +438,6 @@ install_command_mocks() {
+     command stat "$@"
+   }
+ 
+-  sleep() {
+-    if [ "$*" = "6" ]; then
+-      printf 'delay 6\n' >>"${MOCK_VERIFY_TRACE}"
+-      : >"${MOCK_VERIFY_SETTLED}"
+-      if [ "${MOCK_REVOKE_APPROVAL_AFTER_DELAY:-0}" = "1" ]; then
+-        mv -- "${STATE_FILE}" "${CASE_ROOT}/withheld-approval"
+-      fi
+-      return 0
+-    fi
+-    command sleep "$@"
+-  }
+-
+   # Invoked by the sourced bootstrap implementation.
+   # shellcheck disable=SC2329
+   chown() {
+@@ -919,8 +918,8 @@ test_promotion_failures_roll_back_each_stage() {
+     assert_file_absent "${TRANSACTION_ROOT}"
+     case "${checkpoint}" in
+     before-legacy-cleanup|before-transaction-cleanup)
+-      [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+-        fail "rollback after startup did not verify netfilter twice"
++      [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
++        fail "rollback after startup skipped the settled verifier"
+       ;;
+     *)
+       assert_file_absent "${MOCK_VERIFY_TRACE}"
+@@ -1245,11 +1244,11 @@ test_start_attempt_with_incomplete_netfilter_retains_transaction() {
+   setup_fixture
+   load_bootstrap
+   export MOCK_DAEMON_UID=1024
+-  export MOCK_VERIFY_SECOND_RESULT=dirty
++  export MOCK_VERIFY_RESULT=dirty
+ 
+   capture_main install
+   assert_nonzero_status "${CAPTURED_STATUS}"
+-  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete (second sample)"
++  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete"
+   assert_contains "${CAPTURED_OUTPUT}" "automatic rollback failed; retained"
+   assert_files_equal "${ACTIVE_PRIVILEGE}" "${ROOT_TEMPLATE}"
+   [ -f "${STATE_FILE}" ] || fail "rollback removed the approval after incomplete netfilter"
+@@ -1263,20 +1262,18 @@ test_start_attempt_with_incomplete_netfilter_retains_transaction() {
+ test_approved_reinstallation_requires_clean_stop() {
+   perform_successful_install
+   : >"${CHOWN_LOG}"
+-  export MOCK_VERIFY_SECOND_RESULT=dirty
++  export MOCK_VERIFY_RESULT=dirty
+   capture_main install
+   assert_removal_blocked
+-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+   [ -f "${STATE_FILE}" ] || fail "reinstallation lost the original approval"
+ 
+-  export MOCK_VERIFY_SECOND_RESULT=clean
+-  rm -f -- "${MOCK_VERIFY_SETTLED}"
++  export MOCK_VERIFY_RESULT=clean
+   : >"${MOCK_VERIFY_TRACE}"
+   capture_main install
+   assert_status 0 "${CAPTURED_STATUS}"
+   assert_file_absent "${TRANSACTION_ROOT}"
+-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+-    fail "reinstallation did not take two fresh samples"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
++    fail "reinstallation skipped the settled verifier"
+ }
+ 
+ test_hung_package_start_times_out_and_rolls_back() {
+@@ -1352,51 +1349,56 @@ assert_removal_blocked() {
+ 
+ test_remove_requires_clean_verifier_output() {
+   local outcome
++  local started_at
+ 
+   perform_successful_install
+   : >"${CHOWN_LOG}"
+ 
+-  for outcome in nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
++  for outcome in fast-verdict nonzero dirty extra-line partial nul stderr extra-stderr timeout; do
+     export MOCK_VERIFY_RESULT="${outcome}"
+     : >"${MOCK_VERIFY_TRACE}"
++    started_at="${SECONDS}"
+     capture_main remove
+     assert_removal_blocked
+-    assert_contains "${CAPTURED_OUTPUT}" "(first sample)"
+-    [ "$(cat "${MOCK_VERIFY_TRACE}")" = "verify" ] ||
+-      fail "the first failure should stop verification for ${outcome}"
++    if [ "${outcome}" = timeout ] && [ "$((SECONDS - started_at))" -gt 45 ]; then
++      fail "hung verifier exceeded the bootstrap watchdog"
++    fi
++    [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
++      fail "remove skipped settled verification for ${outcome}"
+     [ -f "${STATE_FILE}" ] || fail "approval was removed after ${outcome}"
+   done
+ }
+ 
+-test_remove_reverifies_after_delay() {
++test_remove_reverifies_already_stopped_package() {
+   perform_successful_install
+   : >"${CHOWN_LOG}"
+-  export MOCK_VERIFY_SECOND_RESULT=dirty
++  export MOCK_VERIFY_RESULT=dirty
+   capture_main remove
+   assert_removal_blocked
+-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
+-    fail "remove did not take two separated samples"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
++    fail "remove skipped the settled verifier"
+ 
+-  # The package was already stopped. Repeating removal must sample again.
+-  rm -f -- "${MOCK_VERIFY_SETTLED}"
++  # The package was already stopped. Repeating removal still needs fresh evidence.
+   : >"${MOCK_VERIFY_TRACE}"
+-  export MOCK_VERIFY_SECOND_RESULT=clean
++  export MOCK_VERIFY_RESULT=clean
+   capture_main remove
+   assert_status 0 "${CAPTURED_STATUS}"
+-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\nverify\n')" ] ||
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
+     fail "repeat removal reused earlier evidence"
+ }
+ 
+-test_remove_refreshes_approval_after_delay() {
+-  perform_successful_install
+-  : >"${CHOWN_LOG}"
+-  MOCK_REVOKE_APPROVAL_AFTER_DELAY=1
+-  capture_main remove
+-  assert_removal_blocked
+-  assert_contains "${CAPTURED_OUTPUT}" "(second sample)"
+-  [ "$(cat "${MOCK_VERIFY_TRACE}")" = "$(printf 'verify\ndelay 6\n')" ] ||
+-    fail "the verifier ran after its matching approval was withdrawn"
++test_remove_rechecks_approval_and_processes_after_verification() {
++  local outcome
++
++  for outcome in revoke-approval new-process; do
++    perform_successful_install
++    : >"${CHOWN_LOG}"
++    export MOCK_VERIFY_RESULT="${outcome}"
++    capture_main remove
++    assert_removal_blocked
++    [ "$(cat "${MOCK_VERIFY_TRACE}")" = settled ] ||
++      fail "remove skipped the settled verifier"
++  done
+ }
+ 
+ test_remove_checks_for_processes_without_pid_files() {
+@@ -1432,6 +1434,14 @@ test_verify_stopped_rejects_untrusted_payload() {
+   assert_nonzero_status "${CAPTURED_STATUS}"
+   assert_file_absent "${MOCK_VERIFY_TRACE}"
+ 
++  stop_package
++  capture_main verify-stopped-netfilter
++  assert_status 0 "${CAPTURED_STATUS}"
++  [ "${CAPTURED_OUTPUT}" = "synology-netfilter-stopped: clean" ] ||
++    fail "the fast verifier returned an unexpected verdict"
++  [ "$(cat "${MOCK_VERIFY_TRACE}")" = clean ] ||
++    fail "ordinary stop did not use the fast verifier"
++
+   capture_main remove
+   assert_status 0 "${CAPTURED_STATUS}"
+   : >"${MOCK_VERIFY_TRACE}"
+@@ -1661,12 +1671,12 @@ run_case \
+   test_remove_requires_clean_verifier_output
+ 
+ run_case \
+-  "remove takes two fresh samples around the settling delay" \
+-  test_remove_reverifies_after_delay
++  "remove requires fresh settled verification for an already stopped package" \
++  test_remove_reverifies_already_stopped_package
+ 
+ run_case \
+-  "remove refreshes approval before the second sample" \
+-  test_remove_refreshes_approval_after_delay
++  "remove rechecks approval and package processes after settled verification" \
++  test_remove_rechecks_approval_and_processes_after_verification
+ 
+ run_case \
+   "remove detects running processes without PID files" \
+diff --git a/util/linuxfw/iptables_synology_settle.go b/util/linuxfw/iptables_synology_settle.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b93044317978b376b9b78e7192ea14f40c8863
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_settle.go
+@@ -0,0 +1,121 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"context"
++	"errors"
++	"os"
++	"time"
++
++	"tailscale.com/version/distro"
++)
++
++const (
++	synologyStopStableFor  = 10 * time.Second
++	synologyStopSampleWait = time.Second
++	synologyStopMaxGap     = 3 * time.Second
++	synologyStopDeadline   = 30 * time.Second
++	synologyStopMinSamples = 1 + int(synologyStopStableFor/synologyStopSampleWait)
++)
++
++type synologyStopObservation struct {
++	inventory synologyLegacyInventory
++	tables    synologyStoppedSnapshot
++	ipv6      bool
++}
++
++func (s synologyStopObservation) equal(other synologyStopObservation) bool {
++	return s.ipv6 == other.ipv6 && s.inventory.equal(other.inventory) && s.tables.checkSame(other.tables) == nil
++}
++
++func (src synologyStoppedSource) cleanObservation(ipv6 bool) (synologyStopObservation, error) {
++	inventory, err := src.inventory()
++	if err != nil {
++		return synologyStopObservation{}, err
++	}
++	if err := inventory.checkManagedStopProfile(ipv6); err != nil {
++		return synologyStopObservation{}, err
++	}
++	tables, err := src.stableSnapshot(inventory)
++	if err != nil {
++		return synologyStopObservation{}, err
++	}
++	if err := tables.checkResidue(false); err != nil {
++		return synologyStopObservation{}, err
++	}
++	return synologyStopObservation{inventory: inventory, tables: tables, ipv6: ipv6}, nil
++}
++
++// VerifySynologyNetfilterSettled verifies stopped DSM netfilter before a
++// bootstrap privilege change. Each observation requires two matching legacy
++// table reads. Comparing the parsed observations preserves policies, chains
++// and rule order while ignoring traffic counters and save timestamps.
++func VerifySynologyNetfilterSettled() error {
++	if distro.Get() != distro.Synology {
++		return errors.New("DSM legacy table verification requires Synology")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), synologyStopDeadline)
++	defer cancel()
++
++	src := synologyStoppedSource{
++		inventory: readSynologyLegacyInventory,
++		save: func(family int) (string, error) {
++			readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
++			defer cancel()
++			return runSynologyLegacySave(readCtx, family, "/usr/bin/"+synologyLegacyFamilies[family].saver)
++		},
++	}
++	return waitForSynologyNetfilterSettled(ctx, func() (synologyStopObservation, error) {
++		_, err := os.Stat("/proc/net/if_inet6")
++		if err != nil && !errors.Is(err, os.ErrNotExist) {
++			return synologyStopObservation{}, errors.New("cannot determine DSM IPv6 inventory availability")
++		}
++		return src.cleanObservation(err == nil)
++	})
++}
++
++func waitForSynologyNetfilterSettled(ctx context.Context, observe func() (synologyStopObservation, error)) error {
++	var previous synologyStopObservation
++	var last, stableSince time.Time
++	samples := 0
++	deadline, _ := ctx.Deadline()
++
++	for ctx.Err() == nil {
++		start := time.Now()
++		if !start.Before(deadline) {
++			break
++		}
++		current, err := observe()
++		if err != nil {
++			return err
++		}
++		finished := time.Now()
++		if ctx.Err() != nil || !finished.Before(deadline) {
++			break
++		}
++		if last.IsZero() || finished.Sub(last) > synologyStopMaxGap || !current.equal(previous) {
++			stableSince = finished
++			samples = 1
++		} else {
++			samples++
++			// Require the final complete observation to begin after the
++			// minimum window, with regular observations in between.
++			if samples >= synologyStopMinSamples && start.Sub(stableSince) >= synologyStopStableFor {
++				return nil
++			}
++		}
++		previous, last = current, finished
++
++		timer := time.NewTimer(synologyStopSampleWait)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++		case <-timer.C:
++		}
++	}
++	return errors.New("DSM legacy tables did not settle before verification deadline")
++}
+diff --git a/util/linuxfw/iptables_synology_settle_test.go b/util/linuxfw/iptables_synology_settle_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d69a8316e7585bc4b883eff1247f90b268ef97e9
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_settle_test.go
+@@ -0,0 +1,148 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestSynologyNetfilterSettled(t *testing.T) {
++	for _, tt := range []struct {
++		name            string
++		change          string
++		firstChange     int
++		lastChange      int
++		longObservation int
++		wantCalls       int
++		wantDuration    time.Duration
++		wantErr         string
++	}{
++		{
++			name: "counter and timestamp changes", wantCalls: 11, wantDuration: 10 * time.Second,
++		},
++		{
++			name: "late IPv6 policy change", change: "policy", firstChange: 8,
++			wantCalls: 18, wantDuration: 17 * time.Second,
++		},
++		{
++			name: "temporary change between the old two samples", change: "order", firstChange: 4, lastChange: 4,
++			wantCalls: 15, wantDuration: 14 * time.Second,
++		},
++		{
++			name: "foreign chain declaration", change: "declaration", firstChange: 4,
++			wantCalls: 14, wantDuration: 13 * time.Second,
++		},
++		{
++			name: "active table inventory change", change: "table", firstChange: 4,
++			wantCalls: 14, wantDuration: 13 * time.Second,
++		},
++		{
++			name: "cadence interruption", longObservation: 10, wantCalls: 20, wantDuration: 23 * time.Second,
++		},
++		{
++			name: "clean churn until deadline", change: "churn", wantCalls: 30, wantDuration: 30 * time.Second,
++			wantErr: "did not settle",
++		},
++		{
++			name: "residue after old settling delay", change: "residue", firstChange: 8,
++			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "Tailscale chain declaration remains",
++		},
++		{
++			name: "invalid observation", change: "malformed", firstChange: 8,
++			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "malformed or incomplete",
++		},
++		{
++			name: "provider diagnostic", change: "provider", firstChange: 8,
++			wantCalls: 8, wantDuration: 7 * time.Second, wantErr: "cannot read synthetic provider",
++		},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				start := time.Now()
++				ctx, cancel := context.WithTimeout(context.Background(), synologyStopDeadline)
++				defer cancel()
++
++				calls := 0
++				err := waitForSynologyNetfilterSettled(ctx, func() (synologyStopObservation, error) {
++					calls++
++					if calls == tt.longObservation {
++						time.Sleep(4 * time.Second)
++					}
++					var change string
++					if tt.change == "churn" {
++						if calls%2 == 0 {
++							change = "policy"
++						}
++					} else if calls >= tt.firstChange && (tt.lastChange == 0 || calls <= tt.lastChange) {
++						change = tt.change
++					}
++					return syntheticSynologyStopObservation(calls, change)
++				})
++				if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
++					t.Errorf("verify: got %v, want error containing %q", err, tt.wantErr)
++				}
++				if elapsed := time.Since(start); calls != tt.wantCalls || elapsed != tt.wantDuration {
++					t.Errorf("verify: got %d observations in %v, want %d in %v", calls, elapsed, tt.wantCalls, tt.wantDuration)
++				}
++			})
++		})
++	}
++}
++
++func syntheticSynologyStopObservation(sample int, change string) (synologyStopObservation, error) {
++	inventory := synologyLegacyInventory{
++		{"filter": true, "nat": true, "mangle": true},
++		{"filter": true, "mangle": true},
++	}
++	const acceptRules = "-A INPUT -p tcp -j ACCEPT\n-A INPUT -p udp -j DROP\n"
++	filter := synologyFilterPolicies + acceptRules
++	switch change {
++	case "policy":
++		filter = strings.Replace(filter, "-P FORWARD ACCEPT", "-P FORWARD DROP", 1)
++	case "order":
++		filter = synologyFilterPolicies + "-A INPUT -p udp -j DROP\n-A INPUT -p tcp -j ACCEPT\n"
++	case "declaration":
++		filter += "-N FOREIGN\n"
++	case "table":
++		inventory[1]["raw"] = true
++	case "residue":
++		filter += "-N ts-input\n"
++	}
++
++	tick := sample * 2
++	src := synologyStoppedSource{
++		inventory: func() (synologyLegacyInventory, error) { return inventory, nil },
++		save: func(family int) (string, error) {
++			tick++
++			switch family {
++			case 0:
++				return syntheticSave(0, "filter", stopFilter, tick) +
++					syntheticSave(0, "nat", stopNAT, tick) +
++					syntheticSave(0, "mangle", stopMangle, tick), nil
++			case 1:
++				if change == "provider" {
++					return "", fmt.Errorf("cannot read synthetic provider")
++				}
++				out := syntheticSave(1, "filter", filter, tick) + syntheticSave(1, "mangle", stopMangle, tick)
++				if change == "table" {
++					out += syntheticSave(1, "raw", stopRaw, tick)
++				}
++				if change == "malformed" {
++					out = strings.TrimSuffix(out, "\n")
++				}
++				return out, nil
++			default:
++				panic("unexpected address family")
++			}
++		},
++	}
++	return src.cleanObservation(true)
++}

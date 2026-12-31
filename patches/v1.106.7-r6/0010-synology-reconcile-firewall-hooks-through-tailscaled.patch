@@ -1,7 +1,7 @@
 From 6180eca53332aafbec25c33752bf71129dadebd5 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:42:07 +1100
-Subject: [PATCH 10/31] synology: reconcile firewall hooks through tailscaled
+Subject: [PATCH 10/34] synology: reconcile firewall hooks through tailscaled
 
 Updates #16
 

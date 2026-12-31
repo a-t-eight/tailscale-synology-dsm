@@ -1,0 +1,894 @@
+From 98002ff4a51aa57e3a5574e3030de51b5c0c9277 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 14:23:10 +1100
+Subject: [PATCH 33/34] synology: check routing dependencies before stop
+ cleanup
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology/files/scripts/start-stop-status  | 403 ++++++++++++++++--
+ .../synology/tests/routing-preflight-test.sh  | 387 +++++++++++++++++
+ .../tests/start-stop-definitions-test.sh      |  20 +-
+ 3 files changed, 776 insertions(+), 34 deletions(-)
+ create mode 100755 release/dist/synology/tests/routing-preflight-test.sh
+
+diff --git a/release/dist/synology/files/scripts/start-stop-status b/release/dist/synology/files/scripts/start-stop-status
+index 50b53a3330ed0f4192596eb863f865f9fee3c930..e4b616fae1fb875cdb47677c5ea312301d9d5b97 100755
+--- a/release/dist/synology/files/scripts/start-stop-status
++++ b/release/dist/synology/files/scripts/start-stop-status
+@@ -1165,55 +1165,395 @@ ensure_tun_created() {
+     return 1
+ }
+ 
+-set_sysctl_value() {
++# Keep route dumps read-only and reject diagnostics, including interrupted
++# dumps that ip may report on stderr while returning a successful status.
++read_routing_ip() {
++    local family="$1"
++    local description="$2"
++    local diagnostic
++    local status=0
++    shift 2
++
++    diagnostic="$(LC_ALL=C ip "-${family}" -o "$@" 2>&1 >&3)" || status=$?
++    if [ "${status}" -eq 0 ] && [ -z "${diagnostic}" ]; then
++        return 0
++    fi
++    # Older iproute2 returns an empty successful dump for an absent table.
++    # Newer versions can return this diagnostic instead.
++    if [ "${description}" = "table 52" ] && [ "${status}" -ne 0 ] &&
++        [ "${diagnostic}" = "$(printf 'Error: ipv%s: FIB table does not exist.\nDump terminated' "${family}")" ]; then
++        return 2
++    fi
++
++    log_message ERROR "cannot read IPv${family} ${description}"
++    return 1
++} 3>&1
++
++read_routing_table_aliases() {
++    local file
++    for file in /etc/iproute2/rt_tables /etc/iproute2/rt_tables.d/*.conf \
++        /usr/lib/iproute2/rt_tables /usr/lib/iproute2/rt_tables.d/*.conf; do
++        [ -e "${file}" ] || [ -L "${file}" ] || continue
++        if ! [ -f "${file}" ] || ! cat -- "${file}" 2>/dev/null; then
++            log_message ERROR "cannot read routing table aliases from ${file}"
++            return 1
++        fi
++        printf '\n'
++    done
++}
++
++check_routing_policy() {
++    local family="$1"
++    local aliases="$2"
++    local rules routes
++    local status=0
++
++    rules="$(read_routing_ip "${family}" "policy rules" rule show)" || return 1
++
++    # Old iproute2 prints rt_tables names and cannot filter the rule dump.
++    # A stopped service cannot establish ownership of any residual rule in
++    # the four priorities used by the Linux router or any use of table 52.
++    if ! LC_ALL=C awk -v aliases="${aliases}" '
++        function table_id(name) {
++            if (name in tables)
++                return tables[name]
++            return name ~ /^[0-9]+$/ ? name + 0 : -1
++        }
++        function managed_priority(priority) {
++            return priority == 5210 || priority == 5230 || priority == 5250 || priority == 5270
++        }
++        function number(token,   result, digit, i) {
++            if (token ~ /^[0-9]+$/)
++                return token + 0
++            if (token !~ /^0[xX][0-9a-fA-F]+$/)
++                return -1
++            for (i = 3; i <= length(token); i++) {
++                digit = index("0123456789abcdef", tolower(substr(token, i, 1))) - 1
++                result = 16 * result + digit
++            }
++            return result
++        }
++        BEGIN {
++            tables["main"] = 254
++            tables["default"] = 253
++            tables["local"] = 255
++            tables["unspec"] = 0
++            count = split(aliases, lines, "\n")
++            for (i = 1; i <= count; i++) {
++                sub(/#.*/, "", lines[i])
++                sub(/^[[:space:]]+/, "", lines[i])
++                sub(/[[:space:]]+$/, "", lines[i])
++                if (lines[i] == "")
++                    continue
++                if (split(lines[i], fields, /[[:space:]]+/) != 2)
++                    exit 1
++                id = number(fields[1])
++                name = fields[2]
++                if (id < 0 || id > 4294967295 || (name ~ /^[0-9]+$/ && name + 0 != id))
++                    exit 1
++                if (name in tables && tables[name] != id)
++                    tables[name] = -1
++                else
++                    tables[name] = id
++            }
++        }
++        NF {
++            if (NF < 3 || $1 !~ /^[0-9]+:$/ || !($2 == "from" || ($2 == "not" && $3 == "from")))
++                exit 1
++            rows++
++            priority = $1 + 0
++            if (managed_priority(priority))
++                exit 1
++
++            action = 0
++            for (i = 2; i <= NF; i++) {
++                if ($i == "iif" || $i == "oif") {
++                    i++
++                } else if ($i == "lookup" || $i == "table") {
++                    id = table_id($(++i))
++                    if (action++ || id < 0 || id == 52)
++                        exit 1
++                } else if ($i == "goto") {
++                    # An unresolved goto can bind when Tailscale adds a
++                    # rule at its target priority.
++                    target = $(++i)
++                    if (action++ || target !~ /^[0-9]+$/ || target + 0 > 4294967295 ||
++                        managed_priority(target + 0))
++                        exit 1
++                }
++            }
++            if (!action && $NF !~ /^(unreachable|prohibit|blackhole|nop|masquerade)$/)
++                exit 1
++        }
++        END {
++            if (!rows)
++                exit 1
++        }
++    ' <<<"${rules}"; then
++        log_message ERROR "IPv${family} policy rules conflict with Tailscale priorities or table 52, or cannot be interpreted"
++        return 1
++    fi
++
++    routes="$(read_routing_ip "${family}" "table 52" route show table 52)" || status=$?
++    if [ -n "${routes}" ]; then
++        log_message ERROR "IPv${family} table 52 is occupied while Tailscale is stopped"
++        return 1
++    fi
++    [ "${status}" -eq 0 ] || [ "${status}" -eq 2 ] || return 1
++    printf '%s\n' "${rules}"
++}
++
++read_routing_sysctl() {
+     local key="$1"
+-    local value="$2"
+-    local output
+-    local status
++    local expected="$2"
++    local value
+ 
+-    output="$(
+-        sysctl \
+-            -w \
+-            "${key}=${value}" \
+-            2>&1
+-    )"
++    if ! value="$(cat -- "${PROC_ROOT}/sys/net/${key}" 2>/dev/null)" ||
++        [[ ! "${value}" =~ ^[${expected}]$ ]]; then
++        log_message ERROR "cannot read supported routing setting net/${key}"
++        return 1
++    fi
++    printf '%s\n' "${value}"
++}
+ 
+-    status=$?
++# A missing global setting on an IPv6-capable system is an error. Only
++# omit IPv6 setup when procfs also shows no IPv6 address, route or active
++# firewall inventory.
++routing_ipv6_available() {
++    local net="${PROC_ROOT}/net"
++    local config="${PROC_ROOT}/sys/net"
++    local tables="${net}/ip6_tables_names"
++    local file inventory
++
++    [ ! -d "${config}/ipv6" ] || return 0
++    for file in "${config}/ipv6" "${net}/if_inet6" "${net}/ipv6_route"; do
++        if [ -e "${file}" ] || [ -L "${file}" ]; then
++            log_message ERROR "IPv6 routing configuration is incomplete"
++            return 1
++        fi
++    done
++    if [ -e "${tables}" ] || [ -L "${tables}" ]; then
++        if ! inventory="$(cat -- "${tables}" 2>/dev/null)" || [ -n "${inventory}" ]; then
++            log_message ERROR "cannot confirm IPv6 is absent from the routing configuration"
++            return 1
++        fi
++    fi
++    return 2
++}
+ 
+-    if [ "${status}" -ne 0 ]; then
+-        log_message ERROR \
+-            "cannot set ${key}=${value}: ${output}"
++read_routing_interfaces() {
++    local family="$1"
++    local configured_forwarding="$2"
++    local base="${PROC_ROOT}/sys/net/ipv${family}/conf"
++    local file device forwarding extra ra defrtr disabled
++
++    if ! [ -d "${base}/default" ] || ! [ -d "${base}/lo" ]; then
++        log_message ERROR "IPv${family} forwarding configuration is incomplete"
+         return 1
+     fi
++    for file in "${base}"/*; do
++        device="${file##*/}"
++        [ "${device}" != all ] || continue
++        forwarding="$(read_routing_sysctl "ipv${family}/conf/${device}/forwarding" 01)" || return 1
++        if [ "${forwarding}" != "${configured_forwarding}" ]; then
++            log_message ERROR "IPv${family} forwarding for ${device} differs from the global setting"
++            return 1
++        fi
++        if [ "${family}" = 4 ]; then
++            extra="$(read_routing_sysctl "ipv4/conf/${device}/src_valid_mark" 01)" || return 1
++        else
++            ra="$(read_routing_sysctl "ipv6/conf/${device}/accept_ra" 012)" || return 1
++            defrtr="$(read_routing_sysctl "ipv6/conf/${device}/accept_ra_defrtr" 01)" || return 1
++            disabled="$(read_routing_sysctl "ipv6/conf/${device}/disable_ipv6" 01)" || return 1
++            if [ "${configured_forwarding}" = 0 ] && [ "${device}" != lo ] &&
++                [ "${disabled}" = 0 ] && [ "${ra}" = 1 ]; then
++                log_message ERROR "enabling IPv6 forwarding would suppress router advertisements on ${device}"
++                return 1
++            fi
++            extra="${ra} ${defrtr} ${disabled}"
++        fi
++        printf '%s %s\n' "${device}" "${extra}"
++    done
++}
+ 
+-    log_message INFO \
+-        "applied ${output}"
++read_native_ipv6_defaults() {
++    local interfaces="$1"
++    local forwarding_change="$2"
++    local routes normalized
+ 
+-    return 0
++    routes="$(read_routing_ip 6 "native defaults" -details route show table all exact ::/0)" || return 1
++    if ! normalized="$(LC_ALL=C awk -v interfaces="${interfaces}" -v change="${forwarding_change}" '
++        BEGIN {
++            count = split(interfaces, rows, "\n")
++            for (i = 1; i <= count; i++) {
++                split(rows[i], fields, " ")
++                ra[fields[1]] = fields[2]
++                defrtr[fields[1]] = fields[3]
++                disabled[fields[1]] = fields[4]
++            }
++        }
++        NF {
++            first = ($1 == "default" || $1 == "::/0" ? 1 : 2)
++            if (($first != "default" && $first != "::/0") ||
++                (first == 2 && $1 !~ /^(unicast|unreachable|blackhole|prohibit|throw)$/))
++                exit 1
++            native = (first == 1 || $1 == "unicast")
++            dev = proto = ""
++            expires = devices = 0
++            row = ""
++            for (i = 1; i <= NF; i++) {
++                if ($i == "dev") {
++                    dev = $(i + 1)
++                    devices++
++                }
++                if ($i == "proto")
++                    proto = $(i + 1)
++                if ($i == "expires") {
++                    if ($(i + 1) !~ /^[0-9]+sec$/)
++                        exit 1
++                    # Keep the fact that the route expires, and ignore the
++                    # naturally changing number of remaining seconds.
++                    expires = 1
++                    row = row " expires"
++                    i++
++                    continue
++                }
++                row = row (row == "" ? "" : " ") $i
++            }
++            if (change && native) {
++                if (devices != 1 || !(dev in ra) || disabled[dev] != 0)
++                    exit 1
++                if ((proto != "static" || expires) && (ra[dev] != 2 || defrtr[dev] != 1))
++                    exit 1
++            }
++            print row
++        }
++    ' <<<"${routes}")"; then
++        log_message ERROR "cannot confirm IPv6 native default and router advertisement safety"
++        return 1
++    fi
++    printf '%s\n' "${normalized}"
+ }
+ 
++set_sysctl_value() {
++    local key="$1"
++    local value="$2"
++    local output
+ 
+-apply_routing_sysctls() {
+-    set_sysctl_value \
+-        net.ipv4.ip_forward \
+-        1 ||
++    if ! output="$(sysctl -w "${key}=${value}" 2>&1)"; then
++        log_message ERROR "cannot set ${key}=${value}: ${output}"
+         return 1
++    fi
++    log_message INFO "applied ${output}"
++}
+ 
+-    if [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+-        set_sysctl_value \
+-            net.ipv6.conf.all.forwarding \
+-            1 ||
++apply_routing_sysctls() {
++    local -a keys=(ipv4/ip_forward)
++    local -a before=()
++    local key value i
++    local aliases ipv4_rules ipv6_rules ipv4_interfaces ipv6_interfaces ipv6_defaults
++    local current_ipv4_rules current_ipv6_rules
++    local current_ipv4_interfaces current_ipv6_interfaces current_ipv6_defaults
++    local change=0
++    local ipv6_status=0
++    local ipv6_change=0
++    local current_ipv6_status=0
++
++    routing_ipv6_available || ipv6_status=$?
++    [ "${ipv6_status}" -ne 1 ] || return 1
++    if [ "${ipv6_status}" = 0 ]; then
++        read_ipv6_preflight_tables >/dev/null || return 1
++        keys+=(ipv6/conf/all/forwarding)
++    fi
++    keys+=(ipv4/conf/all/src_valid_mark)
++
++    for key in "${keys[@]}"; do
++        value="$(read_routing_sysctl "${key}" 01)" || return 1
++        before+=("${value}")
++        if [ "${value}" = 0 ]; then
++            change=1
++            if ! [ -w "${PROC_ROOT}/sys/net/${key}" ] || ! command -v sysctl >/dev/null; then
++                log_message ERROR "cannot enable required routing setting net/${key}"
++                return 1
++            fi
++        fi
++    done
++    aliases="$(read_routing_table_aliases)" || return 1
++    ipv4_rules="$(check_routing_policy 4 "${aliases}")" || return 1
++    # Both forwarding writes propagate to existing interfaces and the
++    # default for new interfaces. Preserve divergent administrator settings.
++    ipv4_interfaces="$(read_routing_interfaces 4 "${before[0]}")" || return 1
++    if [ "${ipv6_status}" = 0 ]; then
++        [ "${before[1]}" = 1 ] || ipv6_change=1
++        ipv6_rules="$(check_routing_policy 6 "${aliases}")" || return 1
++        ipv6_interfaces="$(read_routing_interfaces 6 "${before[1]}")" || return 1
++        ipv6_defaults="$(read_native_ipv6_defaults "${ipv6_interfaces}" "${ipv6_change}")" || return 1
++    fi
++
++    for i in "${!keys[@]}"; do
++        key="${keys[i]}"
++        value="$(read_routing_sysctl "${key}" 01)" || return 1
++        if [ "${value}" != "${before[i]}" ]; then
++            log_message ERROR "routing setting net/${key} changed during startup preflight"
+             return 1
+-    fi
++        fi
++        if [ "${value}" = 0 ]; then
++            set_sysctl_value "net.${key//\//.}" 1 || return 1
++            value="$(read_routing_sysctl "${key}" 01)" || return 1
++            if [ "${value}" != 1 ]; then
++                log_message ERROR "required routing setting net/${key} is not enabled"
++                return 1
++            fi
++        fi
++    done
++
++    [ "${change}" = 1 ] || return 0
+ 
+-    if [ -e /proc/sys/net/ipv4/conf/all/src_valid_mark ]; then
+-        set_sysctl_value \
+-            net.ipv4.conf.all.src_valid_mark \
+-            1 ||
++    for key in "${keys[@]}"; do
++        value="$(read_routing_sysctl "${key}" 01)" || return 1
++        if [ "${value}" != 1 ]; then
++            log_message ERROR "required routing setting net/${key} changed after setup"
++            return 1
++        fi
++    done
++    routing_ipv6_available || current_ipv6_status=$?
++    if [ "${current_ipv6_status}" != "${ipv6_status}" ]; then
++        log_message ERROR "IPv6 availability changed during routing setup"
++        return 1
++    fi
++    current_ipv4_interfaces="$(read_routing_interfaces 4 1)" || return 1
++    aliases="$(read_routing_table_aliases)" || return 1
++    current_ipv4_rules="$(check_routing_policy 4 "${aliases}")" || return 1
++    if [ "${current_ipv4_interfaces}" != "${ipv4_interfaces}" ] ||
++        [ "${current_ipv4_rules}" != "${ipv4_rules}" ]; then
++        log_message ERROR "IPv4 policy rules or per-interface settings changed during routing setup"
++        return 1
++    fi
++    if [ "${ipv6_status}" = 0 ]; then
++        current_ipv6_interfaces="$(read_routing_interfaces 6 1)" || return 1
++        current_ipv6_defaults="$(read_native_ipv6_defaults "${current_ipv6_interfaces}" "${ipv6_change}")" || return 1
++        current_ipv6_rules="$(check_routing_policy 6 "${aliases}")" || return 1
++        if [ "${current_ipv6_interfaces}" != "${ipv6_interfaces}" ] ||
++            [ "${current_ipv6_defaults}" != "${ipv6_defaults}" ] ||
++            [ "${current_ipv6_rules}" != "${ipv6_rules}" ]; then
++            log_message ERROR "IPv6 policy rules, per-interface settings or native defaults changed during routing setup"
+             return 1
++        fi
+     fi
++}
+ 
+-    return 0
++
++check_routing_policy_before_daemon() {
++    local aliases
++    local ipv6_status=0
++
++    routing_ipv6_available || ipv6_status=$?
++    [ "${ipv6_status}" -ne 1 ] || return 1
++    aliases="$(read_routing_table_aliases)" || return 1
++    check_routing_policy 4 "${aliases}" >/dev/null || return 1
++    if [ "${ipv6_status}" = 0 ]; then
++        check_routing_policy 6 "${aliases}" >/dev/null || return 1
++    fi
+ }
+ 
+ 
+@@ -1638,6 +1978,7 @@ start_service() {
+     ensure_tun_created || return 1
+     apply_routing_sysctls || return 1
+     check_netfilter_prerequisites || return 1
++    check_routing_policy_before_daemon || return 1
+ 
+     start_daemon
+ 
+diff --git a/release/dist/synology/tests/routing-preflight-test.sh b/release/dist/synology/tests/routing-preflight-test.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..6a12768e46dca9b3836b27d2ffb5799477598b11
+--- /dev/null
++++ b/release/dist/synology/tests/routing-preflight-test.sh
+@@ -0,0 +1,387 @@
++#!/bin/bash
++
++set -euo pipefail
++
++SCRIPT_DIR="$(
++    cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
++        pwd
++)"
++TEST_ROOT="$(mktemp -d)"
++trap 'rm -rf -- "${TEST_ROOT}"' EXIT
++
++export SYNOPKG_DSM_VERSION_MAJOR=7
++export SYNOPKG_PKGDEST="${TEST_ROOT}/package"
++export SYNOPKG_PKGVAR="${TEST_ROOT}"
++export TAILSCALE_SYNOLOGY_TEST_MODE=1
++export TAILSCALE_SYNOLOGY_PROC_ROOT="${TEST_ROOT}/proc"
++# shellcheck source=/dev/null
++source <(sed '/^case \$1 in/,$d' "${SCRIPT_DIR}/../files/scripts/start-stop-status")
++
++if [ "${PROC_ROOT}" != "${TEST_ROOT}/proc" ] ||
++    [ "${LOG_FILE}" != "${TEST_ROOT}/tailscaled.stdout.log" ]; then
++    printf 'FAIL: service definitions did not select the isolated fixture paths\n' >&2
++    exit 1
++fi
++
++FIXTURE="${TEST_ROOT}/fixture"
++SETTINGS="${PROC_ROOT}/sys/net"
++CASES=0
++
++set_setting() {
++    mkdir -p -- "${SETTINGS}/${1%/*}"
++    printf '%s\n' "$2" >"${SETTINGS}/$1"
++}
++
++set_forwarding_fixture() {
++    local family="$1"
++    local value="$2"
++    local file
++    for file in "${SETTINGS}/ipv${family}/conf/"*/forwarding; do
++        printf '%s\n' "${value}" >"${file}"
++    done
++    if [ "${family}" = 4 ]; then
++        set_setting ipv4/ip_forward "${value}"
++    fi
++}
++
++# This is a synthetic topology with the DSM table names and rule order from
++# the redacted 5Q-D/E observations. The addresses and selectors are examples.
++reset_fixture() {
++    rm -rf -- "${PROC_ROOT}" "${FIXTURE}"
++    mkdir -p -- "${PROC_ROOT}/net" "${FIXTURE}"
++    : >"${FIXTURE}/writes"
++    : >"${FIXTURE}/requests"
++    : >"${FIXTURE}/table4"
++    : >"${FIXTURE}/table6"
++    : >"${LOG_FILE}"
++
++    local device
++    for device in all default lo ovs_eth0 ovs_eth1 ovs_eth2 eth0 eth1 docker0; do
++        set_setting "ipv4/conf/${device}/forwarding" 1
++        set_setting "ipv4/conf/${device}/src_valid_mark" 0
++        set_setting "ipv6/conf/${device}/forwarding" 1
++        set_setting "ipv6/conf/${device}/accept_ra" 0
++        set_setting "ipv6/conf/${device}/accept_ra_defrtr" 1
++        set_setting "ipv6/conf/${device}/disable_ipv6" 0
++    done
++    set_setting ipv4/ip_forward 1
++    set_setting ipv4/conf/all/src_valid_mark 1
++    set_setting ipv6/conf/lo/accept_ra 1
++    set_setting ipv6/conf/ovs_eth0/accept_ra 2
++    set_setting ipv6/conf/ovs_eth1/accept_ra 2
++    set_setting ipv6/conf/ovs_eth2/accept_ra 2
++
++    # Include comments and a hexadecimal alias to exercise the old provider
++    # name-file format. Neither family refers to table 52 in the baseline.
++    cat >"${FIXTURE}/aliases" <<'ALIASES'
++# DSM tables
++1 static-table
++10 ovs_eth0-table
++11 ovs_eth1-table
++12 ovs_eth2-table
++0x34 overlay # reservation
++ALIASES
++    cat >"${FIXTURE}/rules4" <<'RULES4'
++0:	from all lookup local
++2:	from all lookup static-table
++11:	from 192.0.2.11 lookup ovs_eth0-table
++12:	from 198.51.100.12 lookup ovs_eth1-table
++13:	from 203.0.113.13 lookup ovs_eth2-table
++32766:	from all lookup main
++32767:	from all lookup default
++RULES4
++    cat >"${FIXTURE}/rules6" <<'RULES6'
++0:	from all lookup local
++2:	from all lookup static-table
++11:	from 2001:db8:11::11 lookup ovs_eth0-table
++11:	from fe80::11 lookup ovs_eth0-table
++12:	from 2001:db8:12::12 lookup ovs_eth1-table
++12:	from fe80::12 lookup ovs_eth1-table
++13:	from 2001:db8:13::13 lookup ovs_eth2-table
++13:	from fe80::13 lookup ovs_eth2-table
++32766:	from all lookup main
++RULES6
++    cat >"${FIXTURE}/defaults" <<'DEFAULTS'
++unicast default via fe80::1 dev ovs_eth0 table main proto boot scope global metric 1024 pref medium
++unicast default via fe80::1 dev ovs_eth0 table ovs_eth0-table proto ra scope global metric 1024 cache expires 89sec pref medium
++unicast default via fe80::2 dev ovs_eth1 table ovs_eth1-table proto static scope global metric 1024 pref medium
++unicast default via fe80::3 dev ovs_eth2 table ovs_eth2-table proto static scope global metric 1024 pref medium
++unreachable default dev lo table unspec proto kernel metric 4294967295 error -101 pref medium
++DEFAULTS
++}
++
++read_routing_table_aliases() {
++    cat -- "${FIXTURE}/aliases"
++}
++
++ip() {
++    local query="$*" fixture
++    printf '%s\n' "${query}" >>"${FIXTURE}/requests"
++    case "${query}" in
++    '-4 -o rule show') fixture=rules4 ;;
++    '-6 -o rule show') fixture=rules6 ;;
++    '-4 -o route show table 52') fixture=table4 ;;
++    '-6 -o route show table 52') fixture=table6 ;;
++    '-6 -o -details route show table all exact ::/0') fixture=defaults ;;
++    *)
++        printf 'unexpected ip invocation %s\n' "${query}" >&2
++        return 99
++        ;;
++    esac
++    if [ -s "${FIXTURE}/writes" ] && [ -f "${FIXTURE}/${fixture}.after" ]; then
++        fixture+=".after"
++    fi
++    cat -- "${FIXTURE}/${fixture}"
++    if [ -f "${FIXTURE}/${fixture}.stderr" ]; then
++        cat -- "${FIXTURE}/${fixture}.stderr" >&2
++    fi
++    if [ -f "${FIXTURE}/${fixture}.status" ]; then
++        return "$(cat -- "${FIXTURE}/${fixture}.status")"
++    fi
++    return 0
++}
++
++sysctl() {
++    if [ "$#" -ne 2 ] || [ "$1" != -w ]; then
++        printf 'unexpected sysctl invocation %s\n' "$*" >&2
++        return 99
++    fi
++    printf '%s\n' "$2" >>"${FIXTURE}/writes"
++    if [ -f "${FIXTURE}/write_failure" ]; then
++        return 71
++    fi
++    if [ ! -f "${FIXTURE}/ineffective_write" ]; then
++        case "$2" in
++        net.ipv4.ip_forward=1) set_forwarding_fixture 4 1 ;;
++        net.ipv6.conf.all.forwarding=1) set_forwarding_fixture 6 1 ;;
++        net.ipv4.conf.all.src_valid_mark=1) set_setting ipv4/conf/all/src_valid_mark 1 ;;
++        *) return 99 ;;
++        esac
++    fi
++    if [ -f "${FIXTURE}/changed_extra" ]; then
++        set_setting ipv4/conf/lo/src_valid_mark 1
++    fi
++    printf '%s\n' "$2"
++}
++
++check_case() {
++    local name="$1"
++    local expected_status="$2"
++    local expected_writes="$3"
++    local expected_diagnostic="${4:-}"
++    local status=0 writes
++    apply_routing_sysctls >"${FIXTURE}/output" 2>&1 || status=$?
++    writes="$(cat -- "${FIXTURE}/writes")"
++    if [ "${status}" -ne "${expected_status}" ] ||
++        [ "${writes}" != "${expected_writes}" ] ||
++        { [ -n "${expected_diagnostic}" ] &&
++            ! grep -Fq -- "${expected_diagnostic}" "${FIXTURE}/output"; }; then
++        printf 'FAIL: %s (status %s, writes [%s])\n' "${name}" "${status}" "${writes}" >&2
++        cat -- "${FIXTURE}/output" >&2
++        exit 1
++    fi
++    CASES=$((CASES + 1))
++}
++
++reset_fixture
++set_setting ipv6/conf/eth0/accept_ra 1
++set_setting ipv6/conf/eth1/accept_ra 1
++check_case 'DSM earlier priorities and existing per-link RA choices' 0 ''
++
++reset_fixture
++set_forwarding_fixture 4 0
++check_case 'only IPv4 needs enabling' 0 'net.ipv4.ip_forward=1'
++
++reset_fixture
++set_forwarding_fixture 6 0
++sed 's/expires 89sec/expires 87sec/' "${FIXTURE}/defaults" >"${FIXTURE}/defaults.after"
++check_case 'only IPv6 needs enabling and the RA lifetime counts down' 0 'net.ipv6.conf.all.forwarding=1'
++
++reset_fixture
++set_setting ipv4/conf/all/src_valid_mark 0
++set_setting ipv4/conf/ovs_eth0/src_valid_mark 1
++check_case 'only global source mark validation needs enabling' 0 'net.ipv4.conf.all.src_valid_mark=1'
++
++reset_fixture
++set_forwarding_fixture 4 0
++set_forwarding_fixture 6 0
++set_setting ipv4/conf/all/src_valid_mark 0
++check_case 'all required settings can change after preflight' 0 $'net.ipv4.ip_forward=1\nnet.ipv6.conf.all.forwarding=1\nnet.ipv4.conf.all.src_valid_mark=1'
++
++for required in ipv4/ip_forward ipv6/conf/all/forwarding ipv4/conf/all/src_valid_mark; do
++    reset_fixture
++    set_forwarding_fixture 4 0
++    rm -- "${SETTINGS}/${required}"
++    check_case "missing ${required}" 1 '' 'cannot read supported routing setting'
++done
++
++reset_fixture
++set_forwarding_fixture 4 0
++set_setting ipv4/conf/all/src_valid_mark 2
++check_case 'unsupported global value' 1 '' 'cannot read supported routing setting'
++
++for family in 4 6; do
++    reset_fixture
++    set_setting "ipv${family}/conf/ovs_eth0/forwarding" 0
++    check_case "IPv${family} per-link mismatch" 1 '' 'differs from the global setting'
++
++    reset_fixture
++    set_forwarding_fixture "${family}" 0
++    set_setting "ipv${family}/conf/default/forwarding" 1
++    check_case "IPv${family} new-link default mismatch" 1 '' 'differs from the global setting'
++
++    for priority in 5210 5230 5250 5270; do
++        reset_fixture
++        set_forwarding_fixture 4 0
++        printf '%s:\tfrom all lookup main\n' "${priority}" >>"${FIXTURE}/rules${family}"
++        check_case "IPv${family} reserved priority ${priority}" 1 '' "IPv${family} policy rules conflict"
++
++        reset_fixture
++        set_forwarding_fixture 4 0
++        printf '99:\tfrom all goto %s [unresolved]\n' "${priority}" >>"${FIXTURE}/rules${family}"
++        check_case "IPv${family} goto reserved priority ${priority}" 1 '' "IPv${family} policy rules conflict"
++    done
++
++    reset_fixture
++    printf '99:\tfrom all goto none [unresolved]\n' >>"${FIXTURE}/rules${family}"
++    check_case "IPv${family} goto without numeric target" 1 '' "IPv${family} policy rules conflict"
++
++    reset_fixture
++    printf '99:\tfrom all goto 32766\n' >>"${FIXTURE}/rules${family}"
++    check_case "IPv${family} goto ordinary main-table rule" 0 ''
++
++    reset_fixture
++    printf '12:\tfrom all lookup overlay\n' >>"${FIXTURE}/rules${family}"
++    check_case "IPv${family} foreign table 52 rule through alias" 1 '' "IPv${family} policy rules conflict"
++
++    reset_fixture
++    printf '12:\tfrom all lookup 52\n' >>"${FIXTURE}/rules${family}"
++    check_case "IPv${family} foreign table 52 rule through number" 1 '' "IPv${family} policy rules conflict"
++
++    reset_fixture
++    printf 'default dev eth0\n' >"${FIXTURE}/table${family}"
++    check_case "IPv${family} foreign table 52 route" 1 '' "IPv${family} table 52 is occupied"
++
++    reset_fixture
++    printf 'default dev tailscale0\n' >"${FIXTURE}/table${family}"
++    check_case "IPv${family} stale tunnel table 52 route" 1 '' "IPv${family} table 52 is occupied"
++
++    reset_fixture
++    printf 'Error: ipv%s: FIB table does not exist.\nDump terminated\n' "${family}" >"${FIXTURE}/table${family}.stderr"
++    printf '2\n' >"${FIXTURE}/table${family}.status"
++    check_case "IPv${family} provider reports absent table" 0 ''
++
++    printf 'default dev eth0\n' >"${FIXTURE}/table${family}"
++    check_case "IPv${family} absent-table diagnostic with partial stdout" 1 '' "IPv${family} table 52 is occupied"
++done
++
++reset_fixture
++printf '5210:\tfrom all fwmark 0x80000/0xff0000 lookup main\n' >>"${FIXTURE}/rules4"
++check_case 'matching but stale Tailscale rule holds stopped startup' 1 '' 'IPv4 policy rules conflict'
++
++reset_fixture
++printf '14:\tfrom all lookup unmapped-table\n' >>"${FIXTURE}/rules6"
++check_case 'ambiguous rule table alias' 1 '' 'IPv6 policy rules conflict'
++
++reset_fixture
++printf 'Dump was interrupted and may be inconsistent.\n' >"${FIXTURE}/rules6.stderr"
++check_case 'successful ip status with a policy dump diagnostic' 1 '' 'cannot read IPv6 policy rules'
++
++reset_fixture
++printf '1\n' >"${FIXTURE}/table6.status"
++check_case 'unknown IPv6 table provider failure' 1 '' 'cannot read IPv6 table 52'
++
++reset_fixture
++printf 'unexpected output\n' >"${FIXTURE}/defaults"
++check_case 'unknown IPv6 route output' 1 '' 'cannot confirm IPv6 native default'
++
++reset_fixture
++set_forwarding_fixture 6 0
++set_setting ipv6/conf/eth1/accept_ra 1
++set_setting ipv6/conf/eth1/accept_ra_defrtr 0
++check_case 'IPv6 forwarding would suppress RA on a link without a default' 1 '' 'suppress router advertisements on eth1'
++
++reset_fixture
++set_forwarding_fixture 6 0
++set_setting ipv6/conf/default/accept_ra 1
++check_case 'IPv6 forwarding would suppress RA on new links' 1 '' 'suppress router advertisements on default'
++
++reset_fixture
++set_forwarding_fixture 6 0
++set_setting ipv6/conf/ovs_eth0/accept_ra_defrtr 0
++check_case 'native automatic IPv6 default cannot be renewed' 1 '' 'cannot confirm IPv6 native default'
++
++reset_fixture
++set_forwarding_fixture 6 0
++set_setting ipv6/conf/ovs_eth0/accept_ra 0
++check_case 'ambiguous native IPv6 default requires per-link RA override' 1 '' 'cannot confirm IPv6 native default'
++
++reset_fixture
++set_forwarding_fixture 6 0
++set_setting ipv6/conf/ovs_eth1/accept_ra 0
++set_setting ipv6/conf/eth1/accept_ra 1
++set_setting ipv6/conf/eth1/disable_ipv6 1
++check_case 'static default and disabled IPv6 link need no active RA' 0 'net.ipv6.conf.all.forwarding=1'
++
++reset_fixture
++set_forwarding_fixture 6 0
++sed 's/via fe80::1 dev ovs_eth0 table main/via fe80::1 dev ovs_eth1 table main/' \
++    "${FIXTURE}/defaults" >"${FIXTURE}/defaults.after"
++check_case 'post-write OVS egress change holds without resetting' 1 'net.ipv6.conf.all.forwarding=1' 'native defaults changed'
++
++reset_fixture
++set_forwarding_fixture 4 0
++: >"${FIXTURE}/changed_extra"
++check_case 'post-write per-interface source mark drift holds without resetting' 1 'net.ipv4.ip_forward=1' 'per-interface settings changed'
++
++reset_fixture
++set_forwarding_fixture 4 0
++sed 's/from 192.0.2.11/from 192.0.2.19/' "${FIXTURE}/rules4" >"${FIXTURE}/rules4.after"
++check_case 'post-write earlier policy change holds without resetting' 1 'net.ipv4.ip_forward=1' 'policy rules or per-interface settings changed'
++
++reset_fixture
++set_forwarding_fixture 4 0
++set_forwarding_fixture 6 0
++: >"${FIXTURE}/ineffective_write"
++check_case 'ineffective write stops subsequent writes' 1 'net.ipv4.ip_forward=1' 'required routing setting net/ipv4/ip_forward is not enabled'
++
++reset_fixture
++set_forwarding_fixture 4 0
++set_forwarding_fixture 6 0
++: >"${FIXTURE}/write_failure"
++check_case 'failed write stops subsequent writes' 1 'net.ipv4.ip_forward=1' 'cannot set net.ipv4.ip_forward'
++
++reset_fixture
++set_forwarding_fixture 4 0
++rm -r -- "${SETTINGS}/ipv6"
++check_case 'genuinely absent IPv6 leaves IPv4 setup available' 0 'net.ipv4.ip_forward=1'
++if grep -q '^-6 ' "${FIXTURE}/requests"; then
++    printf 'FAIL: read IPv6 routes without an IPv6 stack\n' >&2
++    exit 1
++fi
++
++reset_fixture
++set_forwarding_fixture 4 0
++rm -r -- "${SETTINGS}/ipv6"
++: >"${PROC_ROOT}/net/if_inet6"
++check_case 'missing IPv6 settings with an address inventory' 1 '' 'IPv6 routing configuration is incomplete'
++
++reset_fixture
++set_forwarding_fixture 4 0
++rm -r -- "${SETTINGS}/ipv6"
++printf 'filter\n' >"${PROC_ROOT}/net/ip6_tables_names"
++check_case 'missing IPv6 settings with an active firewall inventory' 1 '' 'cannot confirm IPv6 is absent'
++
++reset_fixture
++check_routing_policy_before_daemon
++printf 'default dev eth0\n' >"${FIXTURE}/table6"
++if check_routing_policy_before_daemon >"${FIXTURE}/output" 2>&1 ||
++    ! grep -Fq 'IPv6 table 52 is occupied' "${FIXTURE}/output" ||
++    [ -s "${FIXTURE}/writes" ]; then
++    printf 'FAIL: final read-only policy check accepted a new route conflict\n' >&2
++    cat -- "${FIXTURE}/output" >&2
++    exit 1
++fi
++CASES=$((CASES + 1))
++
++printf 'TEST: conditional routing preflight and postchecks (%s cases) ... PASS\n' "${CASES}"
+diff --git a/release/dist/synology/tests/start-stop-definitions-test.sh b/release/dist/synology/tests/start-stop-definitions-test.sh
+index 23710e287d481e83c582ab0ed41de68e24a048ed..0cf9dc315ffe63a5c719e80ae2ad72f9b201503b 100755
+--- a/release/dist/synology/tests/start-stop-definitions-test.sh
++++ b/release/dist/synology/tests/start-stop-definitions-test.sh
+@@ -502,6 +502,8 @@ env \
+         bootstrap_current=0
+         localapi_ready=1
+         reconciler_start_result=0
++        routing_result=0
++        routing_policy_result=0
+         actions=""
+ 
+         daemon_pid() {
+@@ -525,11 +527,17 @@ env \
+         }
+ 
+         apply_routing_sysctls() {
+-            return 0
++            actions+=" routing"
++            return "$routing_result"
+         }
+ 
+         check_netfilter_prerequisites() {
+-            return 0
++            actions+=" netfilter"
++        }
++
++        check_routing_policy_before_daemon() {
++            actions+=" routing-policy"
++            return "$routing_policy_result"
+         }
+ 
+         start_daemon() {
+@@ -607,7 +615,13 @@ env \
+         bootstrap_current=1
+ 
+         daemon_running=0
+-        check_start 1 " tun start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
++        routing_result=1
++        check_start 1 " tun routing" "$2/start-result"
++        routing_result=0
++        routing_policy_result=1
++        check_start 1 " tun routing netfilter routing-policy" "$2/start-result"
++        routing_policy_result=0
++        check_start 1 " tun routing netfilter routing-policy start-daemon localapi start-reconciler stop-daemon" "$2/start-result"
+ 
+         printf "repeat-start-checks-pass\n"
+ 

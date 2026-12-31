@@ -1,7 +1,7 @@
 From 4d0f19ee7396183949aca5857773e322e9e7a251 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Mon, 28 Dec 2026 20:41:25 +1100
-Subject: [PATCH 02/31] synology: port DSM startup, root bootstrap, and package
+Subject: [PATCH 02/34] synology: port DSM startup, root bootstrap, and package
  controls
 
 Reapply the accepted v1.98.9 r2 Synology package behavior and the six source deltas preserved by PR #15 on v1.106.7. Keep explicit administrator bootstrap, verified root assets, separated reconciler state and DSM resource rewrite handling together with their synthetic tests.

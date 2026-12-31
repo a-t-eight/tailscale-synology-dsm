@@ -1,7 +1,7 @@
 From 917ad7f98d415799414b8a2ee2693744847d3711 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Wed, 30 Dec 2026 17:22:52 +1100
-Subject: [PATCH 24/31] synology: clear verified netfilter faults from router
+Subject: [PATCH 24/34] synology: clear verified netfilter faults from router
  health
 
 Allow periodic firewall verification to resolve the sole failure of the Synology netfilter reconciliation stage. Tie resolution and publication to the same error and router health generation so a stale repair cannot clear a superseding failure.

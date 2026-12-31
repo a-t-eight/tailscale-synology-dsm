@@ -1,7 +1,7 @@
 From 0c8a712f433d047757f54d7a38bd7d5c0dabdc6b Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Wed, 30 Dec 2026 17:22:21 +1100
-Subject: [PATCH 23/31] linuxfw: replan bounded DSM iptables snapshot drift
+Subject: [PATCH 23/34] linuxfw: replan bounded DSM iptables snapshot drift
 
 The r4 final table recheck can find late unrelated Docker and Libvirt rules after an owned write has verified. Rebuild the plan when hook ownership, child contents, and builtin policies still match. Apply the same bounded replan before the first attempted write and retain the per-write guards.
 

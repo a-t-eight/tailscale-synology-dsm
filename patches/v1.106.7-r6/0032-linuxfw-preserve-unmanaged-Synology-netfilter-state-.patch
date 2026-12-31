@@ -1,0 +1,503 @@
+From 189b97d6d1a704cc011814dcf5a96731397476e7 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Thu, 31 Dec 2026 14:23:09 +1100
+Subject: [PATCH 32/34] linuxfw: preserve unmanaged Synology netfilter state
+ during cleanup
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ util/linuxfw/iptables_synology.go             |  34 +++
+ util/linuxfw/iptables_synology_cleanup.go     |   4 +-
+ util/linuxfw/iptables_synology_connmark.go    |  13 +-
+ .../iptables_synology_connmark_test.go        |  28 +-
+ util/linuxfw/iptables_synology_prune_test.go  | 257 ++++++++++++++++++
+ util/linuxfw/iptables_synology_rules.go       |  17 +-
+ util/linuxfw/iptables_synology_verify_test.go |  11 +-
+ 7 files changed, 338 insertions(+), 26 deletions(-)
+ create mode 100644 util/linuxfw/iptables_synology_prune_test.go
+
+diff --git a/util/linuxfw/iptables_synology.go b/util/linuxfw/iptables_synology.go
+index 99656fd4a6a83f85f49f7fb79a3d8d279d59623c..e9bacdb50f44f522f9bccf3ebe89bd9a0e43482f 100644
+--- a/util/linuxfw/iptables_synology.go
++++ b/util/linuxfw/iptables_synology.go
+@@ -93,6 +93,40 @@ func (s synologyTableListing) clone() synologyTableListing {
+ 	return synologyTableListing{maps.Clone(s.chains), maps.Clone(s.rules)}
+ }
+ 
++// matchesRuleRemoval checks the complete table after deletion of an owned
++// row. DSM's legacy provider can also prune the now-empty DEFAULT_* chain
++// and its only incoming jump, as part of the same deletion. Callers prove
++// ownership before issuing the command and pass the listing from before it.
++func (s synologyTableListing) matchesRuleRemoval(chain string, args []string, actual synologyTableListing) bool {
++	rows := s.rules[chain]
++	matches := func(row []string) bool { return slices.Equal(row, args) }
++	pos := slices.IndexFunc(rows, matches)
++	if pos < 0 || slices.ContainsFunc(rows[pos+1:], matches) {
++		return false
++	}
++	want := s.clone()
++	want.replaceRules(chain, slices.Delete(slices.Clone(rows), pos, pos+1))
++	if want.equal(actual) {
++		return true
++	}
++	builtin, delegated := strings.CutPrefix(chain, "DEFAULT_")
++	policy := s.chains[builtin]
++	if !delegated || s.chains[chain] != "-N" || (policy != "ACCEPT" && policy != "DROP") ||
++		len(rows) != 1 || countSynologyReferences(s.rules, chain) != 1 {
++		return false
++	}
++	incoming := s.rules[builtin]
++	jump := slices.IndexFunc(incoming, func(row []string) bool {
++		return slices.Equal(row, []string{"-j", chain})
++	})
++	if jump < 0 {
++		return false
++	}
++	delete(want.chains, chain)
++	want.replaceRules(builtin, slices.Delete(slices.Clone(incoming), jump, jump+1))
++	return want.equal(actual)
++}
++
+ func decodeSynologyTable(table, output string) (synologyTableListing, error) {
+ 	builtins := []string{"INPUT", "FORWARD", "OUTPUT"}
+ 	switch table {
+diff --git a/util/linuxfw/iptables_synology_cleanup.go b/util/linuxfw/iptables_synology_cleanup.go
+index 89082dbcd7ec5bb8a9bba36a5431bab9cca5bdd4..d1b1d11996499a99fc903032d0c4aca4b822546e 100644
+--- a/util/linuxfw/iptables_synology_cleanup.go
++++ b/util/linuxfw/iptables_synology_cleanup.go
+@@ -20,8 +20,8 @@
+ )
+ 
+ // cleanup starts a new observation for an explicitly invoked standalone
+-// cleanup. A mismatch in this invocation ends the plan, including after a
+-// provider delete that triggered a concurrent DSM parent removal.
++// cleanup. An unexpected change ends the current plan. A provider delete
++// may also prune an empty delegate when the verified table proves it safe.
+ func (src synologyStoppedSource) cleanup() error {
+ 	inventory, err := src.inventory()
+ 	if err != nil {
+diff --git a/util/linuxfw/iptables_synology_connmark.go b/util/linuxfw/iptables_synology_connmark.go
+index a04d293b4340d3c067fafe94c05b4d4004f33e2f..56c3cb23dd77b91470196e94ebf35a33bad19dc3 100644
+--- a/util/linuxfw/iptables_synology_connmark.go
++++ b/util/linuxfw/iptables_synology_connmark.go
+@@ -356,18 +356,13 @@ func removeFirstMangleRow(rules map[string][][]string, chain string) {
+ 	}
+ }
+ 
+-// checkMangleProgress ensures the provider changed exactly one owned row.
+-// During a builtin insertion DSM may introduce a newly declared delegate;
+-// its sole incoming jump and sole inserted rule are checked by the parser.
++// checkMangleProgress validates the owned row's change throughout the table.
++// DSM may create a delegate during insertion or prune an empty one during
++// deletion. Both outcomes must preserve the rest of the table.
+ func checkMangleProgress(before, after synologyMangleTable, index int, add bool) bool {
+ 	want, got := before.connmarks[index], after.connmarks[index]
+ 	if !add {
+-		if got.args != nil {
+-			return false
+-		}
+-		before.listing = before.listing.clone()
+-		removeFirstMangleRow(before.listing.rules, want.parent)
+-		return before.listing.equal(after.listing)
++		return got.args == nil && before.listing.matchesRuleRemoval(want.parent, want.args, after.listing)
+ 	}
+ 	if got.args == nil {
+ 		return false
+diff --git a/util/linuxfw/iptables_synology_connmark_test.go b/util/linuxfw/iptables_synology_connmark_test.go
+index 6c00cb0a62f99ce2dbfbbbb69a776d15d35f8e59..9969aeab13f3f01a234e5104d12f9e2f8a6e52f7 100644
+--- a/util/linuxfw/iptables_synology_connmark_test.go
++++ b/util/linuxfw/iptables_synology_connmark_test.go
+@@ -60,6 +60,14 @@
+     fi
+     exit 0
+ fi
++interrupt=
++if [ -n "${DSM_MANGLE_FIXTURE_INTERRUPT:-}" ]; then
++    writes=$(/bin/grep -Ec '^[^ ]+ -t [^ ]+ -[ADFINX] ' "$dir/calls")
++    interrupt="-$writes"
++    if [ "$DSM_MANGLE_FIXTURE_INTERRUPT" = "before$interrupt" ]; then
++        exit 1
++    fi
++fi
+ chain="$4"
+ shift 4
+ if [ "$op" = -I ]; then
+@@ -159,12 +167,26 @@
+         printf '%s\n' '-A FORWARD -p tcp -j ACCEPT'
+     fi
+ } > "$file.new"
+-if [ "$mode" = prune-default-input ] && [ "$op" = -D ] && [ "$chain" = DEFAULT_INPUT ]; then
+-    /bin/sed -i '/^-N DEFAULT_INPUT$/d; /^-A INPUT -j DEFAULT_INPUT$/d' "$file.new"
++case "$mode:$op:$chain" in
++    prune-empty-default*:-D:DEFAULT_INPUT|prune-empty-default*:-D:DEFAULT_FORWARD|prune-empty-default*:-D:DEFAULT_POSTROUTING|prune-empty-default*:-D:DEFAULT_PREROUTING|prune-empty-default*:-D:DEFAULT_OUTPUT)
++        builtin=${chain#DEFAULT_}
++        if ! /bin/grep -q -- "^-A $chain " "$file.new" &&
++                [ "$(/bin/grep -Ec -- "^-A .+ (-(j|g)|--jump|--goto) $chain( |$)" "$file.new")" -eq 1 ] &&
++                /bin/grep -Fxq -- "-A $builtin -j $chain" "$file.new"; then
++            /bin/sed -i "/^-N $chain$/d; /^-A $builtin -j $chain$/d" "$file.new"
++            printf '%s %s %s\n' "$family" "$table" "$chain" >> "$dir/prunes"
++        fi
++        ;;
++esac
++if [ "$mode" = prune-empty-default-and-drift ]; then
++    printf '%s\n' '-A OUTPUT -p tcp -j ACCEPT' >> "$file.new"
+ fi
+ /bin/mv "$file.new" "$file"
++if [ -n "$interrupt" ] && [ "$DSM_MANGLE_FIXTURE_INTERRUPT" = "after$interrupt" ]; then
++    exit 1
++fi
+ case "$mode" in
+-    failed-after-change) echo synthetic-private-provider-text >&2; exit 1 ;;
++    failed-after-change|prune-empty-default-and-fail) echo synthetic-private-provider-text >&2; exit 1 ;;
+     redirect-late-exit-failure) exit 1 ;;
+     redirect-late-read-failure) printf '%s\n' read-failure > "$modefile" ;;
+ esac
+diff --git a/util/linuxfw/iptables_synology_prune_test.go b/util/linuxfw/iptables_synology_prune_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d3766648b5434605656fadf670847ad5553ad16
+--- /dev/null
++++ b/util/linuxfw/iptables_synology_prune_test.go
+@@ -0,0 +1,257 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && !ts_omit_iptables
++
++package linuxfw
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++	"testing"
++)
++
++const synologyPruneWritesWithIPv6NAT = 35
++
++type synologyPruneFixture struct {
++	dsmMangleFixture
++	cfg        SynologyRuleConfig
++	source     synologyStoppedSource
++	active     synologyLegacyInventory
++	foreign    map[string]string
++	wantPrunes []string
++	wantWrites int
++}
++
++// Model the running configuration described in the r6 research. The IPv4
++// filter FORWARD and NAT POSTROUTING parents retain their foreign rows;
++// three filter parents and all four mangle parents can become empty.
++func newSynologyPruneFixture(t *testing.T, ipv6NAT bool) synologyPruneFixture {
++	t.Helper()
++	const sharedForward = "-N DEFAULT_FORWARD\n-N DOCKER-USER\n-N DOCKER-FORWARD\n" +
++		"-A FORWARD -j DEFAULT_FORWARD\n-A DEFAULT_FORWARD -j DOCKER-USER\n-A DEFAULT_FORWARD -j DOCKER-FORWARD\n" +
++		"-A DOCKER-USER -i eth1 -j RETURN\n-A DOCKER-FORWARD -o eth1 -j ACCEPT\n"
++	const mangleDelegates = "-N DEFAULT_PREROUTING\n-N DEFAULT_OUTPUT\n" +
++		"-A PREROUTING -j DEFAULT_PREROUTING\n-A OUTPUT -j DEFAULT_OUTPUT\n" +
++		"-A DEFAULT_PREROUTING " + dsmRestoreMark + "\n-A DEFAULT_OUTPUT " + dsmSaveMark + "\n"
++
++	f, cfg := newDSMOwnedRulesFixture(t)
++	f.runner.v6NATAvailable = ipv6NAT
++	f.writeFile(t, "iptables.filter", strings.Replace(ownedV4Filter, "-A FORWARD -j ts-forward\n",
++		sharedForward+"-A DEFAULT_FORWARD -j ts-forward\n", 1))
++	f.writeFile(t, "ip6tables.filter", strings.Replace(ownedV6Filter, "-A INPUT -j ts-input\n-A FORWARD -j ts-forward\n",
++		"-N DEFAULT_INPUT\n-N DEFAULT_FORWARD\n-A INPUT -j DEFAULT_INPUT\n-A FORWARD -j DEFAULT_FORWARD\n"+
++			"-A DEFAULT_INPUT -j ts-input\n-A DEFAULT_FORWARD -j ts-forward\n", 1))
++	f.writeFile(t, "iptables.nat", stopNAT+dsmCleanupOwnedSNAT)
++	f.write(t, "iptables", stopMangle+mangleDelegates)
++	f.write(t, "ip6tables", stopMangle+mangleDelegates)
++	f.writeFile(t, "iptables.raw", stopRaw)
++	active := synologyLegacyInventory{
++		{"filter": true, "nat": true, "mangle": true, "raw": true},
++		{"filter": true, "mangle": true},
++	}
++	foreign := map[string]string{
++		"iptables.filter": synologyFilterPolicies + "-N INPUT_FIREWALL\n-A INPUT -j INPUT_FIREWALL\n" +
++			"-A INPUT_FIREWALL -i eth0 -j DROP\n" + sharedForward,
++		"ip6tables.filter": synologyFilterPolicies,
++		"iptables.nat":     stopNAT,
++		"iptables.mangle":  stopMangle,
++		"ip6tables.mangle": stopMangle,
++		"iptables.raw":     stopRaw,
++	}
++	if ipv6NAT {
++		active[1]["nat"] = true
++		f.writeFile(t, "ip6tables.nat", ownedV4NAT)
++		foreign["ip6tables.nat"] = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n" +
++			"-N DOCKER\n-A POSTROUTING -j DOCKER\n"
++	}
++	wantPrunes := []string{
++		"iptables filter DEFAULT_INPUT",
++		"ip6tables filter DEFAULT_INPUT",
++		"ip6tables filter DEFAULT_FORWARD",
++		"iptables mangle DEFAULT_PREROUTING",
++		"iptables mangle DEFAULT_OUTPUT",
++		"ip6tables mangle DEFAULT_PREROUTING",
++		"ip6tables mangle DEFAULT_OUTPUT",
++	}
++	wantWrites := 32
++	if ipv6NAT {
++		wantPrunes = slices.Insert(wantPrunes, 3, "ip6tables nat DEFAULT_POSTROUTING")
++		wantWrites = synologyPruneWritesWithIPv6NAT
++		f.writeFile(t, "ip6tables.nat.mode", "prune-empty-default\n")
++	}
++	for _, file := range []string{"iptables.filter", "ip6tables.filter", "iptables.nat", "iptables", "ip6tables"} {
++		f.writeFile(t, file+".mode", "prune-empty-default\n")
++	}
++	src, _ := syntheticStopSource(t, f, active)
++	return synologyPruneFixture{f, cfg, src, active, foreign, wantPrunes, wantWrites}
++}
++
++func (f synologyPruneFixture) checkStopped(t *testing.T) {
++	t.Helper()
++	for file, expected := range f.foreign {
++		if got := f.read(t, file); got != expected {
++			t.Errorf("%s changed beyond owned rows and empty delegates:\ngot:\n%s\nwant:\n%s", file, got, expected)
++		}
++	}
++	if err := verifySyntheticStop(f.source, f.active); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestSynologyRemovalPrunesEmptyDelegates(t *testing.T) {
++	for _, mode := range []string{"daemon", "standalone", "daemon_ipv6_nat", "standalone_ipv6_nat"} {
++		t.Run(mode, func(t *testing.T) {
++			f := newSynologyPruneFixture(t, strings.HasSuffix(mode, "_ipv6_nat"))
++			cleanup := f.source.cleanup
++			if strings.HasPrefix(mode, "daemon") {
++				if err := f.runner.ReconcileSynologyRules(f.cfg, nil); err != nil {
++					t.Fatal(err)
++				}
++				cleanup = func() error { return f.runner.RemoveSynologyRules(true, true, nil) }
++			}
++			if err := cleanup(); err != nil {
++				t.Fatalf("cleanup with provider pruning: %v", err)
++			}
++			f.checkStopped(t)
++			if got := strings.Split(strings.TrimSpace(f.read(t, "prunes")), "\n"); !slices.Equal(got, f.wantPrunes) {
++				t.Errorf("provider pruning = %q, want %q", got, f.wantPrunes)
++			}
++			writes := f.writes(t)
++			if len(writes) != f.wantWrites {
++				t.Fatalf("issued %d writes, want %d owned deletions: %q", len(writes), f.wantWrites, writes)
++			}
++			for _, write := range writes {
++				fields := strings.Fields(write)
++				if fields[3] != "-D" && (fields[3] != "-X" || !strings.HasPrefix(fields[4], "ts-")) {
++					t.Errorf("unexpected cleanup command: %s", write)
++				}
++			}
++			calls := strings.Split(f.read(t, "calls"), "\n")
++			for n, call := range calls {
++				fields := strings.Fields(call)
++				if len(fields) < 4 || fields[3] != "-D" && fields[3] != "-X" {
++					continue
++				}
++				read := strings.Join(fields[:3], " ") + " -S --wait 5"
++				if n == 0 || calls[n-1] != read || calls[n+1] != read {
++					t.Errorf("write was not bracketed by full table reads: %s", call)
++				}
++			}
++			if err := cleanup(); err != nil || len(f.writes(t)) != f.wantWrites {
++				t.Fatalf("already-clean cleanup: %v, writes=%q", err, f.writes(t)[f.wantWrites:])
++			}
++		})
++	}
++}
++
++// Test a fresh standalone invocation after a provider exits before or after
++// each deletion, including chain deletes and the final mangle deletion.
++func TestSynologyPruneInterruptedRecovery(t *testing.T) {
++	for _, phase := range []string{"before", "after"} {
++		for n := 1; n <= synologyPruneWritesWithIPv6NAT; n++ {
++			t.Run(fmt.Sprintf("%s_%02d", phase, n), func(t *testing.T) {
++				f := newSynologyPruneFixture(t, true)
++				t.Setenv("DSM_MANGLE_FIXTURE_INTERRUPT", fmt.Sprintf("%s-%d", phase, n))
++				err := f.source.cleanup()
++				if err == nil || !strings.Contains(err.Error(), "provider exit status 1") {
++					t.Fatalf("cleanup accepted uncertain provider outcome: %v", err)
++				}
++				if got := len(f.writes(t)); got != n {
++					t.Fatalf("issued %d writes before stopping, want %d", got, n)
++				}
++				t.Setenv("DSM_MANGLE_FIXTURE_INTERRUPT", "")
++				if err := f.source.cleanup(); err != nil {
++					t.Fatalf("fresh cleanup could not recover: %v", err)
++				}
++				f.checkStopped(t)
++				expectedWrites := f.wantWrites
++				if phase == "before" {
++					expectedWrites++ // the interrupted deletion was retried
++				}
++				if got := len(f.writes(t)); got != expectedWrites {
++					t.Errorf("cleanup and recovery issued %d writes, want %d", got, expectedWrites)
++				}
++			})
++		}
++	}
++}
++
++func TestSynologyPruneRejectsUnrelatedProviderChange(t *testing.T) {
++	for _, mode := range []string{"daemon", "standalone"} {
++		t.Run(mode, func(t *testing.T) {
++			f := newSynologyPruneFixture(t, false)
++			f.writeFile(t, "iptables.filter.mode", "prune-empty-default-and-drift\n")
++			cleanup := f.source.cleanup
++			if mode == "daemon" {
++				if err := f.runner.ReconcileSynologyRules(f.cfg, nil); err != nil {
++					t.Fatal(err)
++				}
++				cleanup = func() error { return f.runner.RemoveSynologyRules(true, true, nil) }
++			}
++			err := cleanup()
++			if err == nil || !strings.Contains(err.Error(), "did not produce the expected table") {
++				t.Fatalf("cleanup accepted unrelated change during pruning: %v", err)
++			}
++			if writes := f.writes(t); len(writes) != 1 {
++				t.Fatalf("issued further writes after unexpected change: %q", writes)
++			}
++			if got := f.read(t, "prunes"); got != "iptables filter DEFAULT_INPUT\n" {
++				t.Fatalf("provider did not prune the first delegate: %q", got)
++			}
++			f.writeFile(t, "iptables.filter.mode", "prune-empty-default\n")
++			f.foreign["iptables.filter"] += "-A OUTPUT -p tcp -j ACCEPT\n"
++			if err := cleanup(); err != nil {
++				t.Fatalf("fresh cleanup could not reobserve the changed table: %v", err)
++			}
++			f.checkStopped(t)
++		})
++	}
++}
++
++func TestSynologyRuleRemovalRequiresExactDelegate(t *testing.T) {
++	const keep = synologyFilterPolicies + "-N FOREIGN\n-N ts-input\n" +
++		"-A INPUT -p tcp -j FOREIGN\n-A INPUT -p udp -j FOREIGN\n-A FOREIGN -p tcp -j RETURN\n"
++	const inbound = "-A INPUT -j DEFAULT_INPUT\n"
++	const delegate = "-N DEFAULT_INPUT\n"
++	const owned = "-A DEFAULT_INPUT -j ts-input\n"
++	const ordinary = keep + delegate + inbound
++	const before = ordinary + owned
++
++	for _, tt := range []struct {
++		name, before, after string
++		ok                  bool
++	}{
++		{"ordinary deletion", before, ordinary, true},
++		{"empty parent prune", before, keep, true},
++		{"duplicate owned row", before + owned, before, false},
++		{"missing owned row", ordinary, keep, false},
++		{"populated delegate", before + "-A DEFAULT_INPUT -p tcp -j RETURN\n", keep, false},
++		{"wrong builtin", strings.Replace(before, inbound, "-A FORWARD -j DEFAULT_INPUT\n", 1), keep, false},
++		{"conditional reference", strings.Replace(before, inbound, "-A INPUT -i eth0 -j DEFAULT_INPUT\n", 1), keep, false},
++		{"goto reference", strings.Replace(before, inbound, "-A INPUT -g DEFAULT_INPUT\n", 1), keep, false},
++		{"duplicate reference", before + inbound, keep, false},
++		{"other reference", before + "-A FOREIGN -o eth0 --goto DEFAULT_INPUT\n", keep, false},
++		{"ambiguous reference", before + "-A OUTPUT -j ACCEPT -j DEFAULT_INPUT\n", keep, false},
++		{"additional empty delegate", before + "-N DEFAULT_FORWARD\n-A FORWARD -j DEFAULT_FORWARD\n", keep, false},
++		{"policy change", before, strings.Replace(keep, "-P INPUT ACCEPT", "-P INPUT DROP", 1), false},
++		{"foreign row reorder", before, strings.Replace(keep,
++			"-A INPUT -p tcp -j FOREIGN\n-A INPUT -p udp -j FOREIGN\n",
++			"-A INPUT -p udp -j FOREIGN\n-A INPUT -p tcp -j FOREIGN\n", 1), false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			pre, err := decodeSynologyTable("filter", tt.before)
++			if err != nil {
++				t.Fatal(err)
++			}
++			post, err := decodeSynologyTable("filter", tt.after)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := pre.matchesRuleRemoval("DEFAULT_INPUT", []string{"-j", "ts-input"}, post); got != tt.ok {
++				t.Errorf("matchesRuleRemoval = %t, want %t", got, tt.ok)
++			}
++		})
++	}
++}
+diff --git a/util/linuxfw/iptables_synology_rules.go b/util/linuxfw/iptables_synology_rules.go
+index d9543b8b89c5f0605c0003c11d9f98f1cc183b5f..437a422e38cd225af1efbe7327f4c0e2cd7d81c5 100644
+--- a/util/linuxfw/iptables_synology_rules.go
++++ b/util/linuxfw/iptables_synology_rules.go
+@@ -351,7 +351,8 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
+ 	}
+ 	// Removal needs the verified physical parent even when an earlier
+ 	// builtin insertion created a delegate at a position we cannot adopt.
+-	if _, err := i.readSynologyMangle(true, i.HasIPV6Filter()); err != nil {
++	mangle, err := i.readSynologyMangle(true, i.HasIPV6Filter())
++	if err != nil {
+ 		return err
+ 	}
+ 	for n := range tables {
+@@ -363,7 +364,7 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
+ 			}
+ 		}
+ 	}
+-	if err := i.DelConnmarkSaveRule(); err != nil {
++	if err := changeSynologyMangle(mangle, false); err != nil {
+ 		return err
+ 	}
+ 	for _, t := range tables {
+@@ -371,6 +372,9 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
+ 			return err
+ 		}
+ 	}
++	if err := checkSynologyMangleUnchanged(mangle); err != nil {
++		return err
++	}
+ 	i.synologyRuleState.attachments = nil
+ 	if removeChains {
+ 		i.synologyRuleState.rows = nil
+@@ -381,11 +385,10 @@ func (i *iptablesRunner) RemoveSynologyRules(removeChains, ownHooks bool, unhook
+ func (t *synologyHookTable) removeChild(hook synologyHook, removeChain bool) error {
+ 	if hook.parent != "" {
+ 		args := []string{"-j", hook.child}
+-		rows := slices.Clone(t.listing.rules[hook.parent])
+-		n := slices.IndexFunc(rows, func(row []string) bool { return slices.Equal(row, args) })
+-		want := t.listing.clone()
+-		want.replaceRules(hook.parent, slices.Delete(rows, n, n+1))
+-		if err := t.mutate(want.equal, func() error {
++		before := t.listing
++		if err := t.mutate(func(actual synologyTableListing) bool {
++			return before.matchesRuleRemoval(hook.parent, args, actual)
++		}, func() error {
+ 			return t.ipt.Delete(t.name, hook.parent, args...)
+ 		}); err != nil {
+ 			return err
+diff --git a/util/linuxfw/iptables_synology_verify_test.go b/util/linuxfw/iptables_synology_verify_test.go
+index 9143559c69f6568274a4df9f1a239ab3dea7dc2e..918c00836f574b6969634d1a7e267d067c5f6cb1 100644
+--- a/util/linuxfw/iptables_synology_verify_test.go
++++ b/util/linuxfw/iptables_synology_verify_test.go
+@@ -132,19 +132,19 @@ func TestSynologyStoppedResidualFiltersAndSharedNAT(t *testing.T) {
+ 	}
+ }
+ 
+-func TestSynologyStoppedPrunedDefaultInputRequiresFreshRecovery(t *testing.T) {
++func TestSynologyStoppedFailedDeleteAfterPruneRequiresFreshRecovery(t *testing.T) {
+ 	f, cfg := newDSMOwnedRulesFixture(t)
+ 	if err := f.runner.ReconcileSynologyRules(cfg, nil); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	f.writeFile(t, "iptables.filter.mode", "prune-default-input\n")
++	f.writeFile(t, "iptables.filter.mode", "prune-empty-default-and-fail\n")
+ 	err := f.runner.RemoveSynologyRules(true, true, nil)
+-	if err == nil || !strings.Contains(err.Error(), "did not produce the expected table") {
+-		t.Fatalf("daemon removal accepted pruned delegate: %v", err)
++	if err == nil || !strings.Contains(err.Error(), "exit status 1") {
++		t.Fatalf("daemon removal accepted a provider failure after pruning: %v", err)
+ 	}
+ 	writes := f.writes(t)
+ 	if len(writes) != 1 || !strings.Contains(writes[0], " -D DEFAULT_INPUT -j ts-input ") {
+-		t.Fatalf("removal continued after detecting unexpected parent deletion: %q", writes)
++		t.Fatalf("removal continued after an unsuccessful provider command: %q", writes)
+ 	}
+ 	got := f.read(t, "iptables.filter")
+ 	if strings.Contains(got, "DEFAULT_INPUT") || !strings.Contains(got, ownedV4PortRule) {
+@@ -158,6 +158,7 @@ func TestSynologyStoppedPrunedDefaultInputRequiresFreshRecovery(t *testing.T) {
+ 	if err := verifySyntheticStop(src, active); err == nil {
+ 		t.Fatal("daemon stop error left residue but independent verification passed")
+ 	}
++	f.writeFile(t, "iptables.filter.mode", "prune-empty-default\n")
+ 	if err := src.cleanup(); err != nil {
+ 		t.Fatalf("new standalone plan could not remove proven residue: %v", err)
+ 	}

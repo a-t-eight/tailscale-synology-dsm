@@ -1,7 +1,7 @@
 From cd86a9c9897675ae1677bb0563e90adb0071da7d Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Wed, 30 Dec 2026 17:29:20 +1100
-Subject: [PATCH 25/31] synology: refresh Docker warning after verified
+Subject: [PATCH 25/34] synology: refresh Docker warning after verified
  netfilter recovery
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
