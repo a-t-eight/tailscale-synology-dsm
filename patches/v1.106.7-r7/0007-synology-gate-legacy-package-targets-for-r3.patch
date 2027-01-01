@@ -1,7 +1,7 @@
 From e8f45562cfebfc9156d1b0d3b59482f1d54f3f28 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:30:21 +1100
-Subject: [PATCH 07/38] synology: gate legacy package targets for r3
+Subject: [PATCH 07/39] synology: gate legacy package targets for r3
 
 Assign DSM 7 build numbers 700106165 and 720106165 to revision 3.
 Reject DSM 6 and DSM 7.0 Package Center builds before compilation.

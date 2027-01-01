@@ -36,3 +36,4 @@
 0036-ci-lint-pull-requests-against-the-verified-local-dif.patch
 0037-synology-set-DSM-package-revision-for-r7.patch
 0038-synology-inspect-unterminated-stopped-process-argume.patch
+0039-ci-trigger-Synology-product-checks-for-r7.patch

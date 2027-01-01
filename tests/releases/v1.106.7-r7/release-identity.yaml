@@ -21,8 +21,8 @@
   },
   "downstream": {
     "revision": "r7",
-    "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-    "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c"
+    "release_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+    "release_tree": "e921aa487355a3cdf485d3894ba402437ce001c7"
   },
   "package": {
     "identifier": "Tailscale",
@@ -31,17 +31,17 @@
     "build_number": "700106169",
     "full_version": "1.106.7-700106169",
     "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
-    "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
+    "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220",
     "artifacts": {
       "sideload": {
         "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
-        "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4"
+        "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220"
       },
       "package_center_reference": {
         "build_number": "720106169",
         "full_version": "1.106.7-720106169",
         "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
-        "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc"
+        "sha256": "3ab928d9874851fe59977840056e66fdf1f5cb1e6c9ebe7f1250ee924333d012"
       }
     }
   },
@@ -70,7 +70,7 @@
     "patch_series": "patches/v1.106.7-r7",
     "evidence": "tests/releases/v1.106.7-r7",
     "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
-    "build_output": "tailscale-synology-dsm-v1.106.7-r7-artifacts-10c5d62bf",
+    "build_output": "tailscale-synology-dsm-v1.106.7-r7-artifacts-b6af5b268",
     "release_record": "docs/releases/v1.106.7-r7/README.md",
     "spk_inspector": "scripts/release/inspect-spk.sh"
   },
@@ -147,7 +147,8 @@
       "0035-synology-use-shell-safe-netfilter-subtest-names.patch",
       "0036-ci-lint-pull-requests-against-the-verified-local-dif.patch",
       "0037-synology-set-DSM-package-revision-for-r7.patch",
-      "0038-synology-inspect-unterminated-stopped-process-argume.patch"
+      "0038-synology-inspect-unterminated-stopped-process-argume.patch",
+      "0039-ci-trigger-Synology-product-checks-for-r7.patch"
     ],
     "patch_reference_files": [],
     "accepted_legacy_no_signoff_commits": []

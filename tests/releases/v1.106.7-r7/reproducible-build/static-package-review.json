@@ -11,12 +11,12 @@
           "elf": "Linux amd64",
           "go_version": "go1.27.4",
           "has_elf_interpreter": false,
-          "long_version": "1.106.7-38-t10c5d62bf",
+          "long_version": "1.106.7-39-tb6af5b268",
           "mode": "0755",
-          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7",
+          "sha256": "1537c9a6541a96141db09ebacb02747c67350ce6005f715b19d23b73103592bb",
           "short_version": "1.106.7",
           "vcs_modified": false,
-          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+          "vcs_revision": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
         },
         "tailscaled": {
           "cgo_enabled": true,
@@ -25,12 +25,12 @@
           "elf": "Linux amd64",
           "go_version": "go1.27.4",
           "has_elf_interpreter": false,
-          "long_version": "1.106.7-38-t10c5d62bf",
+          "long_version": "1.106.7-39-tb6af5b268",
           "mode": "0755",
-          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990",
+          "sha256": "5ca616f1fd3b17fdc5285572036e7a4dbe37e29da48273465f9c95138670ff12",
           "short_version": "1.106.7",
           "vcs_modified": false,
-          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+          "vcs_revision": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
         }
       },
       "bytes": 42161664,
@@ -47,7 +47,7 @@
         },
         "bin/tailscale": {
           "mode": "0755",
-          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7"
+          "sha256": "1537c9a6541a96141db09ebacb02747c67350ce6005f715b19d23b73103592bb"
         },
         "bin/tailscale-synology-bootstrap": {
           "mode": "0755",
@@ -55,7 +55,7 @@
         },
         "bin/tailscaled": {
           "mode": "0755",
-          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990"
+          "sha256": "5ca616f1fd3b17fdc5285572036e7a4dbe37e29da48273465f9c95138670ff12"
         },
         "conf": {
           "mode": "0755"
@@ -84,13 +84,13 @@
           "sha256": "2572801704486ce6102fdf77019cb7fd9d51bbe87de0198bb61b4522d26c5103"
         }
       },
-      "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+      "inner_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
       "minimum_dsm": "7.3-86009",
       "outer_members": 19,
       "outer_members_modes_sha256": {
         "INFO": {
           "mode": "0644",
-          "sha256": "90ee784593a9c83f113bf02068d269fdd17907639cc1cc74e7517f676bc53286"
+          "sha256": "03ea87c31f42984ecafffb30628afecb0a7965ae908ebccc5c2c18a04f050bcf"
         },
         "PACKAGE_ICON.PNG": {
           "mode": "0644",
@@ -132,11 +132,11 @@
         },
         "conf/root-payload.manifest": {
           "mode": "0644",
-          "sha256": "3812cd66c6eccc4b6273d24243870e8a9c90fc1403ffb589f47412b8af07b214"
+          "sha256": "4779e7e92d10754d452c61769e08a7e970b884bdd5839f0869581a43dd3a108e"
         },
         "package.tgz": {
           "mode": "0644",
-          "sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3"
+          "sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363"
         },
         "scripts": {
           "mode": "0755"
@@ -162,9 +162,9 @@
           "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
         }
       },
-      "root_payload_manifest_sha256": "3812cd66c6eccc4b6273d24243870e8a9c90fc1403ffb589f47412b8af07b214",
+      "root_payload_manifest_sha256": "4779e7e92d10754d452c61769e08a7e970b884bdd5839f0869581a43dd3a108e",
       "root_payload_records": 16,
-      "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc",
+      "sha256": "3ab928d9874851fe59977840056e66fdf1f5cb1e6c9ebe7f1250ee924333d012",
       "static_checks": "PASS"
     },
     "sideload": {
@@ -177,12 +177,12 @@
           "elf": "Linux amd64",
           "go_version": "go1.27.4",
           "has_elf_interpreter": false,
-          "long_version": "1.106.7-38-t10c5d62bf",
+          "long_version": "1.106.7-39-tb6af5b268",
           "mode": "0755",
-          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7",
+          "sha256": "1537c9a6541a96141db09ebacb02747c67350ce6005f715b19d23b73103592bb",
           "short_version": "1.106.7",
           "vcs_modified": false,
-          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+          "vcs_revision": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
         },
         "tailscaled": {
           "cgo_enabled": true,
@@ -191,12 +191,12 @@
           "elf": "Linux amd64",
           "go_version": "go1.27.4",
           "has_elf_interpreter": false,
-          "long_version": "1.106.7-38-t10c5d62bf",
+          "long_version": "1.106.7-39-tb6af5b268",
           "mode": "0755",
-          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990",
+          "sha256": "5ca616f1fd3b17fdc5285572036e7a4dbe37e29da48273465f9c95138670ff12",
           "short_version": "1.106.7",
           "vcs_modified": false,
-          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+          "vcs_revision": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
         }
       },
       "bytes": 42161664,
@@ -213,7 +213,7 @@
         },
         "bin/tailscale": {
           "mode": "0755",
-          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7"
+          "sha256": "1537c9a6541a96141db09ebacb02747c67350ce6005f715b19d23b73103592bb"
         },
         "bin/tailscale-synology-bootstrap": {
           "mode": "0755",
@@ -221,7 +221,7 @@
         },
         "bin/tailscaled": {
           "mode": "0755",
-          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990"
+          "sha256": "5ca616f1fd3b17fdc5285572036e7a4dbe37e29da48273465f9c95138670ff12"
         },
         "conf": {
           "mode": "0755"
@@ -250,13 +250,13 @@
           "sha256": "2572801704486ce6102fdf77019cb7fd9d51bbe87de0198bb61b4522d26c5103"
         }
       },
-      "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+      "inner_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
       "minimum_dsm": "7.3-86009",
       "outer_members": 19,
       "outer_members_modes_sha256": {
         "INFO": {
           "mode": "0644",
-          "sha256": "a54704b293618964407708800af97f138ca8d9bfa293e9fcd365fff40ad775db"
+          "sha256": "d730c02b2d01854bc05a5959b1bfe98385add1cd53cf54eeb7a952ebefae35ad"
         },
         "PACKAGE_ICON.PNG": {
           "mode": "0644",
@@ -298,11 +298,11 @@
         },
         "conf/root-payload.manifest": {
           "mode": "0644",
-          "sha256": "b56994615fa29249ce8ec2f41b8342b76b74f26b42005e2ee254e7cdc6390fb5"
+          "sha256": "da306d46331564c02828f5739d839d2b2b340c8ff4a2d76202805034d4127488"
         },
         "package.tgz": {
           "mode": "0644",
-          "sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3"
+          "sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363"
         },
         "scripts": {
           "mode": "0755"
@@ -328,9 +328,9 @@
           "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
         }
       },
-      "root_payload_manifest_sha256": "b56994615fa29249ce8ec2f41b8342b76b74f26b42005e2ee254e7cdc6390fb5",
+      "root_payload_manifest_sha256": "da306d46331564c02828f5739d839d2b2b340c8ff4a2d76202805034d4127488",
       "root_payload_records": 16,
-      "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
+      "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220",
       "static_checks": "PASS"
     }
   },
@@ -344,9 +344,9 @@
   "pinned_go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
   "schema_version": 1,
   "scope": "Independent offline static inspection with isolated packaged CLI mock LocalAPI probe",
-  "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-  "source_date_epoch": 1798830943,
+  "source_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+  "source_date_epoch": 1798833948,
   "source_git_signature": "good",
-  "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "source_tree": "e921aa487355a3cdf485d3894ba402437ce001c7",
   "verdict": "PASS"
 }

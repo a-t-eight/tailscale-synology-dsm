@@ -1,7 +1,7 @@
 From 1445c7d66a0334a6462bf9644bf4b069091d9d79 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Sat, 2 Jan 2027 06:15:38 +1100
-Subject: [PATCH 37/38] synology: set DSM package revision for r7
+Subject: [PATCH 37/39] synology: set DSM package revision for r7
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
 ---

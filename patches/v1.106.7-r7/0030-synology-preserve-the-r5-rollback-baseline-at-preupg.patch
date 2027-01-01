@@ -1,7 +1,7 @@
 From 1cef28ab407410f7787ee8bc4de19d9bd2b1f258 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Thu, 31 Dec 2026 13:37:33 +1100
-Subject: [PATCH 30/38] synology: preserve the r5 rollback baseline at
+Subject: [PATCH 30/39] synology: preserve the r5 rollback baseline at
  preupgrade
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>

@@ -1,7 +1,7 @@
 From dc9e724f05319d9e39764fcbc96eb7547fd6e23b Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Tue, 29 Dec 2026 00:46:57 +1100
-Subject: [PATCH 11/38] synology: require trusted TUN directory ancestors
+Subject: [PATCH 11/39] synology: require trusted TUN directory ancestors
 
 Check existing TUN directory components for root ownership and safe permissions before and after creation. Limit the TUN device and proc-misc path overrides to explicit test mode.
 

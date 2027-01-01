@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "status": "unaccepted",
-  "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-  "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "release_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+  "release_tree": "e921aa487355a3cdf485d3894ba402437ce001c7",
   "source_base": {
     "candidate": "v1.106.7-r6",
     "commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
@@ -29,7 +29,7 @@
       "GOPROXY": "off",
       "GOVCS": "*:off",
       "GOSUMDB": "off",
-      "SOURCE_DATE_EPOCH": "1798830943",
+      "SOURCE_DATE_EPOCH": "1798833948",
       "GIT_OPTIONAL_LOCKS": "0",
       "GIT_NO_LAZY_FETCH": "1",
       "GIT_ALLOW_PROTOCOL": "file",
@@ -43,7 +43,7 @@
         "$ARTIFACT_ROOT"
       ],
       "GOCACHE": "shared pinned-toolchain cache",
-      "command_sha256": "4d190ccc9de99e203f2fb34e245abea7321ab53a39e619a42d8ef6f11f9bace4"
+      "command_sha256": "f31c29153afc3477d5acc876dc9a937d41c0519f796a4eab4f3626cd7e063c51"
     },
     "build_b": {
       "argv": [
@@ -62,10 +62,13 @@
         "--confirm-build"
       ],
       "GOCACHE": "fresh isolated compilation cache",
-      "control_commit": "8971ba63dd6491e03eee7b792d3cadbe309bf744",
+      "control_commit": "5507e2a6025a7c8f228ce5486f2c85ac7076d3a7",
       "TS_DEBUG_DISABLE_SRC_VALID_MARK": "true",
       "isolation": "Unprivileged loopback-only namespace with read-only sources and modules",
-      "command_sha256": "62dc83d7c5924ab12509dbdd33b9a6aa0badea6dc599149fc3874617ed5833b2"
+      "command_sha256": "ee290c953e2733eeacb1007eb726aafbc803980b961740f11829b2f7c1a7c260",
+      "patch_series_sha256": "cc35858a028f12788e1df53fd2fa760a76f745461f9ab924ebc29ed15bd058a2",
+      "patch_inventory_sha256": "5e83108d5ad038b785891be2c39a110e2ca8b559a5a71b905b29ff8d311de46e",
+      "control_scope": "Detached control snapshot plus the regenerated 39-patch series and explicit candidate result"
     }
   },
   "source_date_epoch_method": "Signed source commit timestamp",
@@ -73,76 +76,76 @@
   "go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
   "sideload": {
     "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
-    "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
+    "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220",
     "bytes": 42161664,
     "full_version": "1.106.7-700106169",
     "independent_builds_identical": true,
-    "inner_archive_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+    "inner_archive_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
     "static_spk_inspection": "PASS",
-    "static_inspection_receipt_sha256": "5169d79c07c6f12670a0b48f7cb08ed7e84c45c88f1635f7d9d0af57c32adf9f"
+    "static_inspection_receipt_sha256": "d69da62b9157f2b37a81f6d52d3dbb28d835f6ade72f79994bbe91eee2cee31e"
   },
   "package_center_reference": {
     "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
-    "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc",
+    "sha256": "3ab928d9874851fe59977840056e66fdf1f5cb1e6c9ebe7f1250ee924333d012",
     "bytes": 42161664,
     "full_version": "1.106.7-720106169",
     "independent_builds_identical": true,
-    "inner_archive_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+    "inner_archive_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
     "static_spk_inspection": "PASS",
-    "static_inspection_receipt_sha256": "1775a4d7261cc63442aa388f5172f977238f3ffa44c044fff64af6532692463b"
+    "static_inspection_receipt_sha256": "c9bd46afbc81c75321209fe27a425596b6a02120bde5fbabc4d8bc01d3194df5"
   },
-  "binary_long_version": "1.106.7-38-t10c5d62bf",
-  "build_a_receipt_sha256": "2dd3923b101048ea3b07f59383699036db5caf6f1a85637576d4db8aa6d12ad1",
-  "build_b_receipt_sha256": "2ac7a2f3c8360a4080d3ece8b57ea54fa14d10f67edbaa10e7a98ba18444e1c0",
-  "build_b_metadata_sha256": "ea1859576d4cd02c4b98e3154f658c0bb4ab536e2db96075a38c0b5744e54ca3",
+  "binary_long_version": "1.106.7-39-tb6af5b268",
+  "build_a_receipt_sha256": "66849784c4c564ef46a824adc9af568c51f3ede07007f50b0dd0ad3c71885730",
+  "build_b_receipt_sha256": "49afd9b0bfb7a81e3c40019e7e0381c5142b85f65b488faa44f081a6b5e9414d",
+  "build_b_metadata_sha256": "741641c9ff8868de6e42f020a3ebe2330b4fb336633be1bd0d8e21c6de659124",
   "packaged_debug_action_evidence": "reproducible-build/package-action.json",
   "minimum_dsm": "7.3-86009",
   "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
   "qualification_companion": "1.1.0-4",
   "companion_sha256": "73e53edc36ebd30af803c34d985df8c3501c8b227b8bb4033ee2cd245b0641f9",
-  "previous_package_comparison_sha256": "a995171bef344ff7b8fbc7016a15d6736bc42a4d57f6e5883498818c280202f4",
-  "independent_inspection_sha256": "079c713f7a3ae092fc243957e2155304805c0ce5c06eeb908593d517716fd40d",
+  "previous_package_comparison_sha256": "8213fe4ab0876d1701f53f0470db9396b81c84ba037408fa90d2a35c8a5674d3",
+  "independent_inspection_sha256": "2d41f3be96478dc6027dcc35696314cb0768574e2a758ba82e97ac1f5f22941c",
   "signed_source_bundle": {
-    "filename": "tailscale-synology-v1.106.7-r7-10c5d62bf-signed-source.bundle",
-    "sha256": "f73ff9ec0ae2f8db812e7d34e1ca49f04f3b87881affbd9b760c453e9d8d035b",
-    "bytes": 221111,
+    "filename": "tailscale-synology-v1.106.7-r7-b6af5b268-signed-source.bundle",
+    "sha256": "5dff5b58230b9e92be265f8189acd53ec230320b4438760092257555106e1063",
+    "bytes": 221530,
     "prerequisite_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
     "source_ref": "refs/heads/work/v1.106.7-r7-synology",
-    "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-    "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+    "release_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+    "release_tree": "e921aa487355a3cdf485d3894ba402437ce001c7",
     "restore_scope": "Standalone repository with the exact upstream prerequisite and no shared object database",
-    "restored_signature_count": 38,
+    "restored_signature_count": 39,
     "restore": "PASS",
     "git_fsck": "PASS (connectivity only)",
-    "restore_receipt_sha256": "c2d0c3f291bf6f11a679591cbabb8331fc32f67bef40154d82c9bf402e447db0"
+    "restore_receipt_sha256": "616ae3ae90f7c6fc71649c7e0a3844cf77ff37e9ed5aa9dca6a3b395107ebc0c"
   },
   "verdict": "PASS",
   "independent_comparison": {
     "build_a_and_b_mock_localapi_verification_identical": true,
     "build_a_and_b_sha256_ledgers_identical": true,
     "build_a_and_b_static_inspection_identical": true,
-    "build_b_checksums_sha256": "12d64325f01c95d504611093ec934d14bef25004d783358e041ceca8115c859b",
-    "build_b_metadata_sha256": "ea1859576d4cd02c4b98e3154f658c0bb4ab536e2db96075a38c0b5744e54ca3",
+    "build_b_checksums_sha256": "f84197c9520e56b4fdebb5f6bb1612c5b73cad16dafff0a2740dc77bf3945a05",
+    "build_b_metadata_sha256": "741641c9ff8868de6e42f020a3ebe2330b4fb336633be1bd0d8e21c6de659124",
     "comparison": "Full archive byte-for-byte cmp for both roles",
     "roles": {
       "package-center-reference": {
         "bytes": 42161664,
         "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
-        "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
-        "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc"
+        "inner_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
+        "sha256": "3ab928d9874851fe59977840056e66fdf1f5cb1e6c9ebe7f1250ee924333d012"
       },
       "sideload": {
         "bytes": 42161664,
         "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
-        "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
-        "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4"
+        "inner_sha256": "903a564cfe1065decd86a7518fc7e0e8437c2374f4bf8b611eb595c389300363",
+        "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220"
       }
     },
     "schema_version": 1,
-    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-    "source_date_epoch": 1798830943,
-    "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+    "source_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+    "source_date_epoch": 1798833948,
+    "source_tree": "e921aa487355a3cdf485d3894ba402437ce001c7",
     "status": "PASS"
   },
-  "mock_probe_scope": "Counted connect syscalls only. On the second build, the probe excluded signal notifications after SIGURG appeared in the trace. Each CLI made one private Unix socket connection."
+  "mock_probe_scope": "Each packaged CLI connected once to its own mock LocalAPI Unix socket."
 }

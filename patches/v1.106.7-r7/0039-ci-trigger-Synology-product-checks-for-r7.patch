@@ -1,0 +1,23 @@
+From b6af5b26862ba3836a4a5466b305a25b6eec8001 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Sat, 2 Jan 2027 07:05:48 +1100
+Subject: [PATCH 39/39] ci: trigger Synology product checks for r7
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .github/workflows/synology-product.yml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/.github/workflows/synology-product.yml b/.github/workflows/synology-product.yml
+index 16d3525f58290a01fa0a5725d4f5f72edc632c0e..0d66000114da8483163dbcd411ef915a9a420674 100644
+--- a/.github/workflows/synology-product.yml
++++ b/.github/workflows/synology-product.yml
+@@ -3,7 +3,7 @@ name: Synology product
+ on:
+   push:
+     branches:
+-      - "work/v1.106.7-r6-synology"
++      - "work/v1.106.7-r7-synology"
+   pull_request:
+     branches:
+       - "release/*-synology"

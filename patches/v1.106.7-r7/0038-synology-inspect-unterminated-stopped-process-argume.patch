@@ -1,7 +1,7 @@
 From 10c5d62bf696699a31dbe6f19916abc7280f9d03 Mon Sep 17 00:00:00 2001
 From: a-t-eight <andreeww.trieu@gmail.com>
 Date: Sat, 2 Jan 2027 06:15:43 +1100
-Subject: [PATCH 38/38] synology: inspect unterminated stopped-process
+Subject: [PATCH 38/39] synology: inspect unterminated stopped-process
  arguments
 
 Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>

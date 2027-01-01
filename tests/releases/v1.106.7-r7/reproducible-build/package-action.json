@@ -13,16 +13,16 @@
     "packaged_cli_exit_status": 0,
     "packaged_cli_version": {
       "cap": 152,
-      "gitCommit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-      "gitCommitTime": "2027-01-01T19:15:43Z",
-      "long": "1.106.7-38-t10c5d62bf",
+      "gitCommit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+      "gitCommitTime": "2027-01-01T20:05:48Z",
+      "long": "1.106.7-39-tb6af5b268",
       "majorMinorPatch": "1.106.7",
       "short": "1.106.7",
       "tailscaleGoGitHash": "ee691292343f9e120054d09de48b27f42af2af6c"
     },
     "role": "sideload",
-    "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
-    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+    "sha256": "f25d427fe85b47b17c8593f35a40ab85608b4cd65e6d81d966a8c87b4db33220",
+    "source_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
   },
   {
     "compiled_daemon_elf_action_string": "PASS",
@@ -38,15 +38,15 @@
     "packaged_cli_exit_status": 0,
     "packaged_cli_version": {
       "cap": 152,
-      "gitCommit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
-      "gitCommitTime": "2027-01-01T19:15:43Z",
-      "long": "1.106.7-38-t10c5d62bf",
+      "gitCommit": "b6af5b26862ba3836a4a5466b305a25b6eec8001",
+      "gitCommitTime": "2027-01-01T20:05:48Z",
+      "long": "1.106.7-39-tb6af5b268",
       "majorMinorPatch": "1.106.7",
       "short": "1.106.7",
       "tailscaleGoGitHash": "ee691292343f9e120054d09de48b27f42af2af6c"
     },
     "role": "package-center-reference",
-    "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc",
-    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+    "sha256": "3ab928d9874851fe59977840056e66fdf1f5cb1e6c9ebe7f1250ee924333d012",
+    "source_commit": "b6af5b26862ba3836a4a5466b305a25b6eec8001"
   }
 ]
