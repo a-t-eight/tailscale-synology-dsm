@@ -3,7 +3,7 @@ name: Synology product
 on:
   push:
     branches:
-      - "work/v1.106.7-r6-synology"
+      - "work/v1.106.7-r7-synology"
   pull_request:
     branches:
       - "release/*-synology"
