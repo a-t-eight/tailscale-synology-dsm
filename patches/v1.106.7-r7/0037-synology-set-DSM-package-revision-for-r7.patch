@@ -1,0 +1,92 @@
+From 1445c7d66a0334a6462bf9644bf4b069091d9d79 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Sat, 2 Jan 2027 06:15:38 +1100
+Subject: [PATCH 37/38] synology: set DSM package revision for r7
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ release/dist/synology/package_revision.go      |  2 +-
+ release/dist/synology/package_revision_test.go |  6 +++---
+ release/dist/synology/pkgs_test.go             | 10 +++++-----
+ tool/build-synology-root-bootstrap.sh          |  4 ++--
+ 4 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/release/dist/synology/package_revision.go b/release/dist/synology/package_revision.go
+index 75cf01543c4c88439a25ff3a4b72b630f537c035..d261854a645bf6c2076d08a10511e23ef1a2d637 100644
+--- a/release/dist/synology/package_revision.go
++++ b/release/dist/synology/package_revision.go
+@@ -9,7 +9,7 @@
+ 	"tailscale.com/version/mkversion"
+ )
+ 
+-const synologyPackageRevision = 6
++const synologyPackageRevision = 7
+ 
+ func synologyPackageBuildNumber(v mkversion.VersionInfo, dsmVersion, revision int) (int64, error) {
+ 	stock := v.Synology[dsmVersion]
+diff --git a/release/dist/synology/package_revision_test.go b/release/dist/synology/package_revision_test.go
+index f95d9afa1d2c71030608c083156b05cee763930c..ca6e5e05c3f2c42844a073c825f40ca7c35df826 100644
+--- a/release/dist/synology/package_revision_test.go
++++ b/release/dist/synology/package_revision_test.go
+@@ -12,11 +12,11 @@
+ )
+ 
+ func TestSynologyPackageRevision(t *testing.T) {
+-	if synologyPackageRevision != 6 {
+-		t.Fatalf("revision=%d, want 6", synologyPackageRevision)
++	if synologyPackageRevision != 7 {
++		t.Fatalf("revision=%d, want 7", synologyPackageRevision)
+ 	}
+ 	version := testBuild().Version
+-	for dsm, want := range map[int]int64{70: 700106168, 72: 720106168} {
++	for dsm, want := range map[int]int64{70: 700106169, 72: 720106169} {
+ 		got, err := synologyPackageBuildNumber(version, dsm, synologyPackageRevision)
+ 		if err != nil || got != want {
+ 			t.Errorf("DSM track %d build=(%d, %v), want (%d, nil)", dsm, got, err, want)
+diff --git a/release/dist/synology/pkgs_test.go b/release/dist/synology/pkgs_test.go
+index 16310fcb1128336477da9841c98ad4a023669ebd..c8904a9bd1f66ca017a8ae3122f077e99188fc99 100644
+--- a/release/dist/synology/pkgs_test.go
++++ b/release/dist/synology/pkgs_test.go
+@@ -390,9 +390,9 @@ func TestDSM7Info(t *testing.T) {
+ 		target target
+ 		want   string
+ 	}{
+-		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106168"`},
+-		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106168"`},
+-		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106168"`},
++		{"sideload", target{dsmMajorVersion: 7}, `version="1.106.7-700106169"`},
++		{"sideload-dsm7-2", target{dsmMajorVersion: 7, dsmMinorVersion: 2}, `version="1.106.7-720106169"`},
++		{"package-center", target{dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true}, `version="1.106.7-720106169"`},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -418,12 +418,12 @@ func TestDSM7SPKFilenames(t *testing.T) {
+ 		{
+ 			"sideload",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7},
+-			"tailscale-x86_64-1.106.7-700106168-dsm7.spk",
++			"tailscale-x86_64-1.106.7-700106169-dsm7.spk",
+ 		},
+ 		{
+ 			"package-center",
+ 			target{filenameArch: "x86_64", dsmMajorVersion: 7, dsmMinorVersion: 2, packageCenter: true},
+-			"tailscale-x86_64-1.106.7-720106168-dsm7-2.spk",
++			"tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
+ 		},
+ 	}
+ 	previousLogOutput := log.Writer()
+diff --git a/tool/build-synology-root-bootstrap.sh b/tool/build-synology-root-bootstrap.sh
+index 2dec7d1ccf7abb7bda20f8af042f7a2ef389a678..f22b109c1324eccec01fd1556f987db06d75f0ec 100755
+--- a/tool/build-synology-root-bootstrap.sh
++++ b/tool/build-synology-root-bootstrap.sh
+@@ -3,8 +3,8 @@ set -euo pipefail
+ 
+ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ PACKAGE_VERSION="1.106.7"
+-SIDELOAD_VERSION="${PACKAGE_VERSION}-700106168"
+-PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106168"
++SIDELOAD_VERSION="${PACKAGE_VERSION}-700106169"
++PACKAGE_CENTER_VERSION="${PACKAGE_VERSION}-720106169"
+ 
+ if [[ "$#" -ne 1 || "$1" != /* ]]; then
+     printf 'Usage: %s /absolute/path/to/new-output-directory\n' "$0" >&2

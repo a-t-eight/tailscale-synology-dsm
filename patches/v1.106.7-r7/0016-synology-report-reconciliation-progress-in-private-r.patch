@@ -1,0 +1,737 @@
+From a92190bb0f5d5d3339483f3b3d66301f29197607 Mon Sep 17 00:00:00 2001
+From: a-t-eight <andreeww.trieu@gmail.com>
+Date: Tue, 29 Dec 2026 15:44:08 +1100
+Subject: [PATCH 16/38] synology: report reconciliation progress in private
+ runtime state
+
+Atomically publish the worker PID, completed and failed request counts and last exit status. Clean up only protected runtime records and exercise normal stop, abrupt exit and publication failure in isolated fixtures.
+
+Signed-off-by: a-t-eight <andreeww.trieu@gmail.com>
+---
+ .../synology/files/scripts/start-stop-status  |  89 +++++++----
+ .../scripts/tailscale-netfilter-reconciler    | 113 ++++++++++++--
+ .../netfilter-reconciler-shutdown-test.sh     |  12 +-
+ .../tests/netfilter-reconciler-test.sh        | 139 ++++++++++++++++--
+ .../tests/start-stop-definitions-test.sh      |  71 ++++++++-
+ 5 files changed, 361 insertions(+), 63 deletions(-)
+
+diff --git a/release/dist/synology/files/scripts/start-stop-status b/release/dist/synology/files/scripts/start-stop-status
+index c72d10e52bfc8e1246390a47c36a745a21016731..52b0991c9bfac5797c3fdf0e8706be92300ea797 100755
+--- a/release/dist/synology/files/scripts/start-stop-status
++++ b/release/dist/synology/files/scripts/start-stop-status
+@@ -62,8 +62,14 @@ TUN_WAIT_ATTEMPTS="${TAILSCALE_SYNOLOGY_TUN_WAIT_ATTEMPTS:-10}"
+ TUN_WAIT_SECONDS="${TAILSCALE_SYNOLOGY_TUN_WAIT_SECONDS:-1}"
+ 
+ RECONCILER_SCRIPT="${PKG_ROOT}/scripts/tailscale-netfilter-reconciler"
+-RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-/run/tailscale-synology}"
++RECONCILER_RUNTIME_DIR="/run/tailscale-synology"
++
++if [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ]; then
++    RECONCILER_RUNTIME_DIR="${TAILSCALE_SYNOLOGY_RUNTIME_DIR:-}"
++fi
++
+ RECONCILER_PID_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.pid"
++RECONCILER_HEALTH_FILE="${RECONCILER_RUNTIME_DIR}/reconciler.health"
+ # Used only for safe cleanup of state left by older releases.
+ RECONCILER_PENDING_FILE="${RECONCILER_RUNTIME_DIR}/repair.pending"
+ 
+@@ -1122,19 +1128,31 @@ reconciler_runtime_dir_is_secure() {
+ }
+ 
+ 
+-reconciler_runtime_file_is_secure() {
++reconciler_runtime_file_is_private() {
+     local path="$1"
+ 
+     [ -f "${path}" ] &&
+         [ ! -L "${path}" ] &&
+-        [ "$(stat -c %h -- "${path}")" = "1" ] &&
+-        [ "$(stat -c %a -- "${path}")" = "600" ] &&
+-        reconciler_runtime_owner_is_root "${path}"
++        [ "$(stat -c '%a:%h' -- "${path}")" = "600:1" ]
++}
++
++
++reconciler_runtime_file_is_secure() {
++    reconciler_runtime_file_is_private "$1" && reconciler_runtime_owner_is_root "$1"
++}
++
++
++reconciler_runtime_health_temp_is_secure() {
++    reconciler_runtime_file_is_private "$1" || return 1
++
++    # The worker may be killed before changing its temporary file's group.
++    [ "${TAILSCALE_SYNOLOGY_TEST_MODE:-0}" = "1" ] || [ "$(stat -c %u -- "$1")" = "0" ]
+ }
+ 
+ 
+ ensure_reconciler_runtime_dir() {
+     [ "$(id -u 2>/dev/null)" = "0" ] || return 1
++    [ -n "${RECONCILER_RUNTIME_DIR}" ] || return 1
+ 
+     if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
+         [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
+@@ -1146,18 +1164,41 @@ ensure_reconciler_runtime_dir() {
+ }
+ 
+ 
+-cleanup_stale_reconciler_pid() {
++cleanup_stale_reconciler_state() {
++    local path
++    local files=()
++
+     [ "$(id -u 2>/dev/null)" = "0" ] || return 1
+ 
+-    if [ ! -e "${RECONCILER_PID_FILE}" ] &&
+-        [ ! -L "${RECONCILER_PID_FILE}" ]; then
++    if [ ! -e "${RECONCILER_RUNTIME_DIR}" ] &&
++        [ ! -L "${RECONCILER_RUNTIME_DIR}" ]; then
+         return 0
+     fi
+ 
+     reconciler_runtime_dir_is_secure || return 1
+-    reconciler_runtime_file_is_secure "${RECONCILER_PID_FILE}" || return 1
+-    reconciler_pid >/dev/null 2>&1 && return 0
+-    rm -f -- "${RECONCILER_PID_FILE}"
++    reconciler_status && return 1
++
++    # A SIGKILL can interrupt the worker between creating and renaming its
++    # temporary health file. Validate all stale files before removing them.
++    for path in "${RECONCILER_PID_FILE}" "${RECONCILER_HEALTH_FILE}" "${RECONCILER_HEALTH_FILE}.tmp."??????; do
++        if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then
++            continue
++        fi
++
++        case "${path}" in
++        "${RECONCILER_HEALTH_FILE}.tmp."??????)
++            reconciler_runtime_health_temp_is_secure "${path}" || return 1
++            ;;
++        *)
++            reconciler_runtime_file_is_secure "${path}" || return 1
++            ;;
++        esac
++        files+=("${path}")
++    done
++
++    if [ "${#files[@]}" -gt 0 ]; then
++        rm -f -- "${files[@]}"
++    fi
+ }
+ 
+ 
+@@ -1169,9 +1210,7 @@ cleanup_reconciler_runtime_dir() {
+         return 0
+     fi
+ 
+-    reconciler_runtime_dir_is_secure || return 1
+-    reconciler_status && return 1
+-    cleanup_stale_reconciler_pid || return 1
++    cleanup_stale_reconciler_state || return 1
+ 
+     if [ -e "${RECONCILER_PENDING_FILE}" ] ||
+         [ -L "${RECONCILER_PENDING_FILE}" ]; then
+@@ -1258,14 +1297,15 @@ start_reconciler() {
+         return 1
+     }
+ 
+-    cleanup_stale_reconciler_pid ||
++    cleanup_stale_reconciler_state || {
++        log_message ERROR "cannot clean stale netfilter reconciler state"
+         return 1
++    }
+ 
+     TAILSCALE_RECONCILER_PKGVAR="${PKGVAR}" \
+     TAILSCALE_RECONCILER_RUNTIME_DIR="${RECONCILER_RUNTIME_DIR}" \
+     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TAILSCALE_BIN}" \
+     TAILSCALE_RECONCILER_SOCKET_FILE="${SOCKET_FILE}" \
+-    TAILSCALE_RECONCILER_PID_FILE="${RECONCILER_PID_FILE}" \
+         "${RECONCILER_SCRIPT}" &
+ 
+     pid=$!
+@@ -1281,7 +1321,7 @@ start_reconciler() {
+         terminate_reconciler_process "${pid}" 2 ||
+             log_message ERROR \
+                 "cannot stop reconciler after PID-state failure"
+-        cleanup_stale_reconciler_pid ||
++        cleanup_stale_reconciler_state ||
+             true
+         return 1
+     fi
+@@ -1313,7 +1353,7 @@ start_reconciler() {
+         log_message ERROR \
+             "cannot stop unstable netfilter reconciler"
+ 
+-    cleanup_stale_reconciler_pid ||
++    cleanup_stale_reconciler_state ||
+         true
+ 
+     return 1
+@@ -1324,7 +1364,7 @@ stop_reconciler() {
+     local pid=""
+ 
+     pid="$(reconciler_pid)" || {
+-        cleanup_stale_reconciler_pid
++        cleanup_stale_reconciler_state
+         return $?
+     }
+ 
+@@ -1337,7 +1377,7 @@ stop_reconciler() {
+         return 1
+     }
+ 
+-    cleanup_stale_reconciler_pid ||
++    cleanup_stale_reconciler_state ||
+         return 1
+ 
+     return 0
+@@ -1463,13 +1503,8 @@ stop)
+     STOP_STATUS=0
+ 
+     if [ "$(id -u 2>/dev/null)" = "0" ]; then
+-        if reconciler_status; then
+-            stop_reconciler ||
+-                STOP_STATUS=1
+-        else
+-            cleanup_stale_reconciler_pid ||
+-                STOP_STATUS=1
+-        fi
++        stop_reconciler ||
++            STOP_STATUS=1
+     fi
+ 
+     if daemon_status; then
+diff --git a/release/dist/synology/files/scripts/tailscale-netfilter-reconciler b/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
+index 2b4019c9d0815c1df0ae152f44e54f7eda5ebb0d..bb29aff59cb946bf7bac7ffad782bf4c08325169 100755
+--- a/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
++++ b/release/dist/synology/files/scripts/tailscale-netfilter-reconciler
+@@ -11,9 +11,15 @@ PKGVAR="${TAILSCALE_RECONCILER_PKGVAR:-${SYNOPKG_PKGVAR:-${PKG_ROOT}/var}}"
+ 
+ TAILSCALE_BIN="${TAILSCALE_RECONCILER_TAILSCALE_BIN:-${SYNOPKG_PKGDEST:-${PKG_ROOT}/target}/bin/tailscale}"
+ SOCKET_FILE="${TAILSCALE_RECONCILER_SOCKET_FILE:-${PKGVAR}/tailscaled.sock}"
+-RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-/run/tailscale-synology}"
++TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
++RUNTIME_DIR="/run/tailscale-synology"
++
++if [ "${TEST_MODE}" = "1" ]; then
++    RUNTIME_DIR="${TAILSCALE_RECONCILER_RUNTIME_DIR:-}"
++fi
+ 
+-PID_FILE="${TAILSCALE_RECONCILER_PID_FILE:-${RUNTIME_DIR}/reconciler.pid}"
++PID_FILE="${RUNTIME_DIR}/reconciler.pid"
++HEALTH_FILE="${RUNTIME_DIR}/reconciler.health"
+ LOGGER_BIN="${TAILSCALE_RECONCILER_LOGGER_BIN:-/usr/bin/logger}"
+ LOGGER_TAG="tailscale-netfilter-reconciler"
+ 
+@@ -21,7 +27,6 @@ BOOT_PHASE_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_SECONDS:-120}"
+ BOOT_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL:-2}"
+ STEADY_INTERVAL_SECONDS="${TAILSCALE_SYNOLOGY_RECONCILER_STEADY_INTERVAL:-30}"
+ 
+-TEST_MODE="${TAILSCALE_SYNOLOGY_TEST_MODE:-0}"
+ TEST_MAX_ITERATIONS="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS:-0}"
+ TEST_NO_SLEEP="${TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP:-0}"
+ 
+@@ -29,6 +34,9 @@ STOP_REQUESTED=0
+ CHILD_PID=""
+ LAST_STATE=""
+ LAST_PHASE=""
++COMPLETED_ITERATIONS=0
++FAILED_ITERATIONS=0
++HEALTH_WRITE_FAILED=0
+ 
+ 
+ log_message() {
+@@ -145,17 +153,78 @@ stop_child() {
+ }
+ 
+ 
+-cleanup_pid_file() {
+-    local stored_pid=""
++runtime_owner_is_root() {
++    [ "${TEST_MODE}" = "1" ] || [ "$(stat -c '%u:%g' -- "$1")" = "0:0" ]
++}
++
++
++runtime_dir_is_secure() {
++    [ -n "${RUNTIME_DIR}" ] &&
++        [ -d "${RUNTIME_DIR}" ] &&
++        [ ! -L "${RUNTIME_DIR}" ] &&
++        [ "$(stat -c %a -- "${RUNTIME_DIR}")" = "700" ] &&
++        runtime_owner_is_root "${RUNTIME_DIR}"
++}
++
++
++runtime_file_is_private() {
++    local path="$1"
++
++    [ -f "${path}" ] &&
++        [ ! -L "${path}" ] &&
++        [ "$(stat -c '%a:%h' -- "${path}")" = "600:1" ]
++}
++
++
++runtime_file_is_secure() {
++    runtime_file_is_private "$1" && runtime_owner_is_root "$1"
++}
++
++
++write_health() {
++    local status="$1"
++    local temporary
++
++    runtime_dir_is_secure || return 1
+ 
+-    if [ -r "${PID_FILE}" ]; then
+-        IFS= read -r stored_pid <"${PID_FILE}" ||
+-            stored_pid=""
++    if [ -e "${HEALTH_FILE}" ] || [ -L "${HEALTH_FILE}" ]; then
++        runtime_file_is_secure "${HEALTH_FILE}" || return 1
++    fi
+ 
++    temporary="$(
++        umask 077
++        mktemp "${HEALTH_FILE}.tmp.XXXXXX"
++    )" || return 1
++
++    if runtime_file_is_private "${temporary}" &&
++        { runtime_owner_is_root "${temporary}" || chown root:root "${temporary}"; } &&
++        printf '%s %s %s %s\n' "$$" "${COMPLETED_ITERATIONS}" "${FAILED_ITERATIONS}" "${status}" >"${temporary}" &&
++        mv -f -- "${temporary}" "${HEALTH_FILE}"; then
++        return 0
++    fi
++
++    if runtime_dir_is_secure && runtime_file_is_private "${temporary}"; then
++        rm -f -- "${temporary}"
++    fi
++    return 1
++}
++
++
++cleanup_runtime_state() {
++    local path
++    local stored_pid
++
++    runtime_dir_is_secure || return 0
++
++    # Remove health before the PID handoff so the supervisor still recognizes
++    # this worker while it cleans up.
++    for path in "${HEALTH_FILE}" "${PID_FILE}"; do
++        runtime_file_is_secure "${path}" || continue
++        IFS=' ' read -r stored_pid _ <"${path}" || continue
+         if [ "${stored_pid}" = "$$" ]; then
+-            rm -f -- "${PID_FILE}"
++            rm -f -- "${path}"
+         fi
+-    fi
++    done
+ }
+ 
+ 
+@@ -208,6 +277,18 @@ reconcile_once() {
+         return 0
+     fi
+ 
++    COMPLETED_ITERATIONS=$((COMPLETED_ITERATIONS + 1))
++    if [ "${status}" -ne 0 ]; then
++        FAILED_ITERATIONS=$((FAILED_ITERATIONS + 1))
++    fi
++
++    if write_health "${status}"; then
++        HEALTH_WRITE_FAILED=0
++    elif [ "${HEALTH_WRITE_FAILED}" -eq 0 ]; then
++        log_message WARNING "could not write netfilter reconciler health state"
++        HEALTH_WRITE_FAILED=1
++    fi
++
+     if [ "${status}" -ne 0 ]; then
+         if [ "${LAST_STATE}" != "failed" ]; then
+             log_message WARNING \
+@@ -229,13 +310,17 @@ main() {
+     local elapsed
+     local phase
+     local interval
+-    local iterations=0
+ 
+     validate_configuration ||
+         return 1
+ 
+     trap handle_stop TERM INT HUP
+-    trap cleanup_pid_file EXIT
++    trap cleanup_runtime_state EXIT
++
++    if ! write_health 0; then
++        log_message ERROR "cannot initialize netfilter reconciler health state"
++        return 1
++    fi
+ 
+     start_epoch="$(date +%s)"
+ 
+@@ -262,11 +347,9 @@ main() {
+ 
+         reconcile_once
+ 
+-        iterations=$((iterations + 1))
+-
+         if [ "${TEST_MODE}" = "1" ] &&
+             [ "${TEST_MAX_ITERATIONS}" -gt 0 ] &&
+-            [ "${iterations}" -ge "${TEST_MAX_ITERATIONS}" ]
++            [ "${COMPLETED_ITERATIONS}" -ge "${TEST_MAX_ITERATIONS}" ]
+         then
+             break
+         fi
+diff --git a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+index c5913aa911dc71e925441ceb6e092adb290c32b0..bcb7ddbabe5b34b234dad15196f21c6a71f20028 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-shutdown-test.sh
+@@ -46,18 +46,20 @@ chmod 0755 "${TEST_ROOT}/tailscale"
+ for block_request in 0 1; do
+     request_pid_file="${TEST_ROOT}/request-pid"
+     pid_file="${TEST_ROOT}/reconciler.pid"
++    health_file="${TEST_ROOT}/reconciler.health"
+     rm -f -- "${request_pid_file}"
+ 
+     MOCK_ROOT="${TEST_ROOT}" \
+     MOCK_BLOCK_REQUEST="${block_request}" \
+     TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
+     TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
+-    TAILSCALE_RECONCILER_PID_FILE="${pid_file}" \
++    TAILSCALE_RECONCILER_RUNTIME_DIR="${TEST_ROOT}" \
++    TAILSCALE_SYNOLOGY_TEST_MODE=1 \
+     TAILSCALE_RECONCILER_LOGGER_BIN=/bin/true \
+     TAILSCALE_SYNOLOGY_RECONCILER_BOOT_INTERVAL=30 \
+         bash "${RECONCILER}" &
+     RUNNER_PID=$!
+-    printf '%s\n' "${RUNNER_PID}" >"${pid_file}"
++    (umask 077 && printf '%s\n' "${RUNNER_PID}" >"${pid_file}")
+ 
+     for ((attempt = 0; attempt < 50; attempt++)); do
+         children=()
+@@ -80,8 +82,12 @@ for block_request in 0 1; do
+     request_pid="$(cat "${request_pid_file}")"
+     if [ "${block_request}" = 1 ]; then
+         [ "${request_pid}" = "${CHILD_PID}" ] || fail 'blocked child is not the request'
++        [ "$(cat "${health_file}")" = "${RUNNER_PID} 0 0 0" ] ||
++            fail 'a blocked request was counted as a completion'
+     else
+         [ "${request_pid}" != "${CHILD_PID}" ] || fail 'idle child is not the interval sleep'
++        [ "$(cat "${health_file}")" = "${RUNNER_PID} 1 0 0" ] ||
++            fail 'health state was not updated after the successful request'
+     fi
+ 
+     kill -TERM "${RUNNER_PID}"
+@@ -99,6 +105,8 @@ for block_request in 0 1; do
+     ! kill -0 "${CHILD_PID}" 2>/dev/null || fail 'child remained live after worker exit'
+     CHILD_PID=""
+     [ ! -e "${pid_file}" ] || fail 'worker left its owned PID file'
++    [ ! -e "${health_file}" ] || fail 'worker left its owned health file'
++    ! compgen -G "${health_file}.tmp.*" >/dev/null || fail 'worker left a temporary health file'
+ done
+ 
+ printf 'PASS: SIGTERM interrupts the worker during idle sleep and a blocked LocalAPI request\n'
+diff --git a/release/dist/synology/tests/netfilter-reconciler-test.sh b/release/dist/synology/tests/netfilter-reconciler-test.sh
+index a09bdb4289a5dfbfb3be343e5f61925256dd0281..5cb4d086bd2ea27a00971bd0403b690d023a821a 100755
+--- a/release/dist/synology/tests/netfilter-reconciler-test.sh
++++ b/release/dist/synology/tests/netfilter-reconciler-test.sh
+@@ -12,6 +12,10 @@ fail() {
+     exit 1
+ }
+ 
++RUNTIME_DIR="${TEST_ROOT}/runtime"
++HEALTH_FILE="${RUNTIME_DIR}/reconciler.health"
++mkdir -m 0700 -- "${RUNTIME_DIR}"
++
+ cat >"${TEST_ROOT}/tailscale" <<'MOCK'
+ #!/bin/bash
+ set -eu
+@@ -22,11 +26,28 @@ set -eu
+ [ "$2" = debug ]
+ [ "$3" = reconcile-synology-netfilter ]
+ printf '%s\n' "$*" >>"${MOCK_ROOT}/commands"
+-
+-case "$(wc -l <"${MOCK_ROOT}/commands")" in
++printf '%s\n' "${PPID}" >"${MOCK_ROOT}/worker-pid"
++health_file="${MOCK_ROOT}/runtime/reconciler.health"
++iteration="$(wc -l <"${MOCK_ROOT}/commands")"
++if [ "${MOCK_HEALTH_WRITE_FAILURE}" = 1 ] && [ "${iteration}" = 2 ]; then
++    [ -L "${health_file}" ]
++    [ "$(cat "${MOCK_ROOT}/protected")" = protected ]
++    rm -- "${health_file}"
++    mv -- "${MOCK_ROOT}/health-before-failure" "${health_file}"
++fi
++
++[ "$(stat -c '%a:%h' -- "${health_file}")" = "600:1" ]
++cat "${health_file}" >>"${MOCK_ROOT}/health-snapshots"
++
++if [ "${MOCK_HEALTH_WRITE_FAILURE}" = 1 ] && [ "${iteration}" = 1 ]; then
++    mv -- "${health_file}" "${MOCK_ROOT}/health-before-failure"
++    ln -s -- "${MOCK_ROOT}/protected" "${health_file}"
++fi
++
++case "${iteration}" in
+ 1|2)
+     printf 'mock daemon could not reconcile netfilter\n' >&2
+-    exit 1
++    exit 7
+     ;;
+ esac
+ MOCK
+@@ -34,6 +55,9 @@ MOCK
+ cat >"${TEST_ROOT}/logger" <<'MOCK'
+ #!/bin/bash
+ printf '%s\n' "$*" >>"${MOCK_ROOT}/logger.log"
++if [ "${*: -1}" = stopped ]; then
++    cat "${MOCK_ROOT}/runtime/reconciler.health" >>"${MOCK_ROOT}/health-snapshots"
++fi
+ MOCK
+ 
+ chmod 0755 "${TEST_ROOT}/tailscale" "${TEST_ROOT}/logger"
+@@ -41,17 +65,25 @@ chmod 0755 "${TEST_ROOT}/tailscale" "${TEST_ROOT}/logger"
+ # A stale file from an older package cannot cause a settings change.
+ touch "${TEST_ROOT}/repair.pending"
+ 
+-MOCK_ROOT="${TEST_ROOT}" \
+-TAILSCALE_RECONCILER_PKGVAR="${TEST_ROOT}" \
+-TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
+-TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
+-TAILSCALE_RECONCILER_PID_FILE="${TEST_ROOT}/reconciler.pid" \
+-TAILSCALE_RECONCILER_PENDING_FILE="${TEST_ROOT}/repair.pending" \
+-TAILSCALE_RECONCILER_LOGGER_BIN="${TEST_ROOT}/logger" \
+-TAILSCALE_SYNOLOGY_TEST_MODE=1 \
+-TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS=4 \
+-TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP=1 \
+-    bash "${RECONCILER}" >"${TEST_ROOT}/output" 2>&1
++run_worker() {
++    MOCK_ROOT="${TEST_ROOT}" \
++    MOCK_HEALTH_WRITE_FAILURE="${2:-0}" \
++    TAILSCALE_RECONCILER_PKGVAR="${TEST_ROOT}" \
++    TAILSCALE_RECONCILER_TAILSCALE_BIN="${TEST_ROOT}/tailscale" \
++    TAILSCALE_RECONCILER_SOCKET_FILE="${TEST_ROOT}/tailscaled.sock" \
++    TAILSCALE_RECONCILER_RUNTIME_DIR="$1" \
++    TAILSCALE_RECONCILER_PENDING_FILE="${TEST_ROOT}/repair.pending" \
++    TAILSCALE_RECONCILER_LOGGER_BIN="${TEST_ROOT}/logger" \
++    TAILSCALE_SYNOLOGY_TEST_MODE=1 \
++    TAILSCALE_SYNOLOGY_RECONCILER_TEST_MAX_ITERATIONS=4 \
++    TAILSCALE_SYNOLOGY_RECONCILER_TEST_NO_SLEEP=1 \
++        bash "${RECONCILER}" >"${TEST_ROOT}/output" 2>&1
++}
++
++# Counters from an older worker cannot be reused by the new worker.
++printf '999999 100 50 7\n' >"${HEALTH_FILE}"
++chmod 0600 "${HEALTH_FILE}"
++run_worker "${RUNTIME_DIR}"
+ 
+ [ "$(wc -l <"${TEST_ROOT}/commands")" -eq 4 ] ||
+     fail 'worker did not poll with the exact LocalAPI action on every iteration'
+@@ -80,4 +112,81 @@ grep -Fq -- 'daemon.info -- stopped' "${TEST_ROOT}/logger.log" ||
+ [ ! -e "${TEST_ROOT}/tailscale-netfilter-reconciler.log" ] ||
+     fail 'worker created a package-data log'
+ 
+-printf 'PASS: worker polls only the write-protected action and retries daemon failures\n'
++worker_pid="$(cat "${TEST_ROOT}/worker-pid")"
++printf '%s\n' \
++    "${worker_pid} 0 0 0" \
++    "${worker_pid} 1 1 7" \
++    "${worker_pid} 2 2 7" \
++    "${worker_pid} 3 2 0" \
++    "${worker_pid} 4 2 0" >"${TEST_ROOT}/expected-health"
++diff -u "${TEST_ROOT}/expected-health" "${TEST_ROOT}/health-snapshots" ||
++    fail 'worker health did not report each completion and accumulated failure'
++[ -z "$(ls -A -- "${RUNTIME_DIR}")" ] ||
++    fail 'worker left health state after exit'
++
++protected_file="${TEST_ROOT}/protected"
++printf 'protected\n' >"${protected_file}"
++chmod 0600 "${protected_file}"
++
++for unsafe in symlink hardlink mode fifo directory; do
++    case "${unsafe}" in
++    symlink) ln -s -- "${protected_file}" "${HEALTH_FILE}" ;;
++    hardlink) ln -- "${protected_file}" "${HEALTH_FILE}" ;;
++    mode) install -m 0644 -- "${protected_file}" "${HEALTH_FILE}" ;;
++    fifo) mkfifo -m 0600 -- "${HEALTH_FILE}" ;;
++    directory) mkdir -m 0700 -- "${HEALTH_FILE}" ;;
++    esac
++
++    if run_worker "${RUNTIME_DIR}"; then
++        fail "worker accepted unsafe health state: ${unsafe}"
++    fi
++    [ -e "${HEALTH_FILE}" ] &&
++        [ "$(ls -A -- "${RUNTIME_DIR}")" = "reconciler.health" ] ||
++        fail "worker changed unsafe health state: ${unsafe}"
++    if [ "${unsafe}" = directory ]; then
++        rmdir -- "${HEALTH_FILE}"
++    else
++        rm -- "${HEALTH_FILE}"
++    fi
++done
++
++ln -s -- "${RUNTIME_DIR}" "${TEST_ROOT}/runtime-link"
++if run_worker "${TEST_ROOT}/runtime-link"; then
++    fail 'worker accepted a runtime directory symlink'
++fi
++chmod 0755 "${RUNTIME_DIR}"
++if run_worker "${RUNTIME_DIR}"; then
++    fail 'worker accepted an unsafe runtime directory mode'
++fi
++if run_worker ""; then
++    fail 'test worker ran without an isolated runtime directory'
++fi
++
++[ "$(cat "${protected_file}")" = protected ] ||
++    fail 'unsafe health handling changed another file'
++[ -z "$(ls -A -- "${RUNTIME_DIR}")" ] ||
++    fail 'unsafe runtime directory handling wrote health state'
++[ "$(wc -l <"${TEST_ROOT}/commands")" -eq 4 ] ||
++    fail 'worker invoked LocalAPI before initializing health'
++
++rm -- "${TEST_ROOT}/commands" "${TEST_ROOT}/health-snapshots" "${TEST_ROOT}/logger.log"
++chmod 0700 "${RUNTIME_DIR}"
++run_worker "${RUNTIME_DIR}" 1
++
++worker_pid="$(cat "${TEST_ROOT}/worker-pid")"
++printf '%s\n' \
++    "${worker_pid} 0 0 0" \
++    "${worker_pid} 0 0 0" \
++    "${worker_pid} 2 2 7" \
++    "${worker_pid} 3 2 0" \
++    "${worker_pid} 4 2 0" >"${TEST_ROOT}/expected-health"
++diff -u "${TEST_ROOT}/expected-health" "${TEST_ROOT}/health-snapshots" ||
++    fail 'worker did not retain counters across a health write failure'
++[ "$(grep -c 'daemon.warning -- could not write netfilter reconciler health state' "${TEST_ROOT}/logger.log")" -eq 1 ] ||
++    fail 'health write failure was not logged'
++[ "$(cat "${protected_file}")" = protected ] ||
++    fail 'health write failure changed another file'
++[ -z "$(ls -A -- "${RUNTIME_DIR}")" ] ||
++    fail 'health write recovery left runtime state after exit'
++
++printf 'PASS: worker polls only the write-protected action and reports secure per-request health\n'
+diff --git a/release/dist/synology/tests/start-stop-definitions-test.sh b/release/dist/synology/tests/start-stop-definitions-test.sh
+index 1ab4e2ddd689253b81a54a0e46c91910615e3b86..fc15e95ba576a4f2ef58d2ac1356696c534b31a4 100755
+--- a/release/dist/synology/tests/start-stop-definitions-test.sh
++++ b/release/dist/synology/tests/start-stop-definitions-test.sh
+@@ -151,6 +151,7 @@ env \
+             "$BOOTSTRAP_STATE_FILE" \
+             "$RECONCILER_RUNTIME_DIR" \
+             "$RECONCILER_PID_FILE" \
++            "$RECONCILER_HEALTH_FILE" \
+             "$RECONCILER_PENDING_FILE" \
+             "$SOCKET_FILE" \
+             "${RECONCILER_LOG_FILE-unset}"
+@@ -196,6 +197,14 @@ env \
+             exit 44
+         fi
+ 
++        printf "%s 1 0 0\n" "$$" >"$RECONCILER_HEALTH_FILE"
++        chmod 0600 "$RECONCILER_HEALTH_FILE"
++        if cleanup_stale_reconciler_state >/dev/null 2>&1 ||
++            [ ! -f "$RECONCILER_HEALTH_FILE" ] || [ ! -f "$RECONCILER_PID_FILE" ]; then
++            printf "ERROR: stale-state cleanup accepted a live reconciler\n" >&2
++            exit 64
++        fi
++
+         printf "identity-checks-pass\n"
+ 
+         PROC_ROOT=/proc
+@@ -228,6 +237,11 @@ env \
+             exit 45
+         fi
+ 
++        if [ -e "$RECONCILER_HEALTH_FILE" ]; then
++            printf "ERROR: startup left stale health state\n" >&2
++            exit 65
++        fi
++
+         printf "stability-check-pass\n"
+ 
+         printf "%s\n" \
+@@ -278,7 +292,9 @@ env \
+             command sleep 0.01
+         done
+         printf "%s\n" "$sigkill_pid" >"$RECONCILER_PID_FILE"
+-        chmod 0600 "$RECONCILER_PID_FILE"
++        printf "%s 2 1 7\n" "$sigkill_pid" >"$RECONCILER_HEALTH_FILE"
++        printf "partial\n" >"$RECONCILER_HEALTH_FILE.tmp.stale1"
++        chmod 0600 "$RECONCILER_PID_FILE" "$RECONCILER_HEALTH_FILE" "$RECONCILER_HEALTH_FILE.tmp.stale1"
+ 
+         sleep() {
+             return 0
+@@ -292,8 +308,9 @@ env \
+         unset -f sleep
+         wait "$sigkill_pid" >/dev/null 2>&1 || true
+ 
+-        if [ "$stop_status" -ne 0 ] || [ -e "$RECONCILER_PID_FILE" ]; then
+-            printf "ERROR: SIGKILL shutdown did not observe exit before cleanup\n" >&2
++        if [ "$stop_status" -ne 0 ] || [ -e "$RECONCILER_PID_FILE" ] ||
++            [ -e "$RECONCILER_HEALTH_FILE" ] || [ -e "$RECONCILER_HEALTH_FILE.tmp.stale1" ]; then
++            printf "ERROR: SIGKILL shutdown did not clean stale PID and health state after exit\n" >&2
+             exit 62
+         fi
+ 
+@@ -391,7 +408,9 @@ env \
+         printf "999999\n" >"$RECONCILER_PID_FILE"
+         chmod 0600 "$RECONCILER_PID_FILE"
+         printf "pending\n" >"$RECONCILER_PENDING_FILE"
+-        chmod 0600 "$RECONCILER_PENDING_FILE"
++        printf "999999 3 1 0\n" >"$RECONCILER_HEALTH_FILE"
++        printf "partial\n" >"$RECONCILER_HEALTH_FILE.tmp.stale1"
++        chmod 0600 "$RECONCILER_PENDING_FILE" "$RECONCILER_HEALTH_FILE" "$RECONCILER_HEALTH_FILE.tmp.stale1"
+ 
+         cleanup_reconciler_runtime_dir
+ 
+@@ -402,6 +421,49 @@ env \
+ 
+         mkdir -p "$RECONCILER_RUNTIME_DIR"
+         chmod 0700 "$RECONCILER_RUNTIME_DIR"
++        printf "protected\n" >"$2/protected-health"
++        chmod 0600 "$2/protected-health"
++        printf "999999 3 1 0\n" >"$RECONCILER_HEALTH_FILE"
++        chmod 0600 "$RECONCILER_HEALTH_FILE"
++        for unsafe in symlink hardlink mode; do
++            temporary="$RECONCILER_HEALTH_FILE.tmp.stale1"
++            case "$unsafe" in
++            symlink) ln -s "$2/protected-health" "$temporary" ;;
++            hardlink) ln "$2/protected-health" "$temporary" ;;
++            mode) install -m 0644 "$2/protected-health" "$temporary" ;;
++            esac
++            if cleanup_reconciler_runtime_dir || [ ! -e "$temporary" ] ||
++                [ ! -e "$RECONCILER_HEALTH_FILE" ] || [ "$(cat "$2/protected-health")" != protected ]; then
++                printf "ERROR: lifecycle mutated unsafe temporary health state (%s)\n" "$unsafe" >&2
++                exit 66
++            fi
++            rm -f "$temporary"
++        done
++        rm -f "$RECONCILER_HEALTH_FILE"
++
++        printf "partial\n" >"$temporary"
++        chmod 0600 "$temporary"
++        if ! (
++            TAILSCALE_SYNOLOGY_TEST_MODE=0
++            stat() {
++                case "$2" in
++                %u) printf "0\n" ;;
++                %g)
++                    if [ "$4" = "$temporary" ]; then
++                        printf "65534\n"
++                    else
++                        printf "0\n"
++                    fi
++                    ;;
++                *) command stat "$@" ;;
++                esac
++            }
++            cleanup_stale_reconciler_state
++        ) || [ -e "$temporary" ]; then
++            printf "ERROR: lifecycle left a root-owned temporary file with a non-root group\n" >&2
++            exit 67
++        fi
++
+         ln -s "$SYNOPKG_PKGVAR" "$RECONCILER_PENDING_FILE"
+ 
+         if ! ensure_reconciler_runtime_dir; then
+@@ -584,6 +646,7 @@ printf '%s\n' \
+     "${TEST_ROOT}/package/conf/root-control/root-bootstrap.state" \
+     "${TEST_ROOT}/run/tailscale-synology" \
+     "${TEST_ROOT}/run/tailscale-synology/reconciler.pid" \
++    "${TEST_ROOT}/run/tailscale-synology/reconciler.health" \
+     "${TEST_ROOT}/run/tailscale-synology/repair.pending" \
+     "${TEST_ROOT}/pkgvar/tailscaled.sock" \
+     unset \
