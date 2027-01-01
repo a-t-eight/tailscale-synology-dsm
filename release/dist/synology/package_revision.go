@@ -9,7 +9,7 @@ import (
 	"tailscale.com/version/mkversion"
 )
 
-const synologyPackageRevision = 6
+const synologyPackageRevision = 7
 
 func synologyPackageBuildNumber(v mkversion.VersionInfo, dsmVersion, revision int) (int64, error) {
 	stock := v.Synology[dsmVersion]
