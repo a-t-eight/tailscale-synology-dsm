@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+  "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "source_base": {
+    "candidate": "v1.106.7-r6",
+    "commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
+    "tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf"
+  },
+  "build_count": 2,
+  "build_entrypoint": "tool/build-synology-root-bootstrap.sh",
+  "scope": "Two builds on Docker-01 using the same signed source, pinned Go and verified module cache. The second started with an empty compilation cache. Compared complete SPKs byte for byte.",
+  "recipe": {
+    "launcher": [
+      "env",
+      "-i"
+    ],
+    "source_worktree": "Clean signed r7 candidate on Docker-01",
+    "shared_environment": {
+      "PATH": "/usr/bin:/bin",
+      "LC_ALL": "C",
+      "TZ": "UTC",
+      "GOENV": "off",
+      "GOWORK": "off",
+      "GOTOOLCHAIN": "local",
+      "GOMAXPROCS": "4",
+      "GOFLAGS": "-p=4 -mod=readonly",
+      "GOPROXY": "off",
+      "GOVCS": "*:off",
+      "GOSUMDB": "off",
+      "SOURCE_DATE_EPOCH": "1798830943",
+      "GIT_OPTIONAL_LOCKS": "0",
+      "GIT_NO_LAZY_FETCH": "1",
+      "GIT_ALLOW_PROTOCOL": "file",
+      "TS_GO_NEXT": "0",
+      "TS_USE_GOCROSS": "0"
+    },
+    "build_a": {
+      "argv": [
+        "bash",
+        "tool/build-synology-root-bootstrap.sh",
+        "$ARTIFACT_ROOT"
+      ],
+      "GOCACHE": "shared pinned-toolchain cache",
+      "command_sha256": "4d190ccc9de99e203f2fb34e245abea7321ab53a39e619a42d8ef6f11f9bace4"
+    },
+    "build_b": {
+      "argv": [
+        "bash",
+        "$CONTROL/scripts/release/build-candidate.sh",
+        "--control-worktree",
+        "$CONTROL",
+        "--source-worktree",
+        "$SOURCE",
+        "--manifest",
+        "$UNACCEPTED_RESULT",
+        "--role",
+        "candidate",
+        "--output-root",
+        "$ARTIFACT_ROOT/reproduction",
+        "--confirm-build"
+      ],
+      "GOCACHE": "fresh isolated compilation cache",
+      "control_commit": "8971ba63dd6491e03eee7b792d3cadbe309bf744",
+      "TS_DEBUG_DISABLE_SRC_VALID_MARK": "true",
+      "isolation": "Unprivileged loopback-only namespace with read-only sources and modules",
+      "command_sha256": "62dc83d7c5924ab12509dbdd33b9a6aa0badea6dc599149fc3874617ed5833b2"
+    }
+  },
+  "source_date_epoch_method": "Signed source commit timestamp",
+  "go_version": "go1.27.4 linux/amd64",
+  "go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "sideload": {
+    "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
+    "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
+    "bytes": 42161664,
+    "full_version": "1.106.7-700106169",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "5169d79c07c6f12670a0b48f7cb08ed7e84c45c88f1635f7d9d0af57c32adf9f"
+  },
+  "package_center_reference": {
+    "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
+    "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc",
+    "bytes": 42161664,
+    "full_version": "1.106.7-720106169",
+    "independent_builds_identical": true,
+    "inner_archive_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+    "static_spk_inspection": "PASS",
+    "static_inspection_receipt_sha256": "1775a4d7261cc63442aa388f5172f977238f3ffa44c044fff64af6532692463b"
+  },
+  "binary_long_version": "1.106.7-38-t10c5d62bf",
+  "build_a_receipt_sha256": "2dd3923b101048ea3b07f59383699036db5caf6f1a85637576d4db8aa6d12ad1",
+  "build_b_receipt_sha256": "2ac7a2f3c8360a4080d3ece8b57ea54fa14d10f67edbaa10e7a98ba18444e1c0",
+  "build_b_metadata_sha256": "ea1859576d4cd02c4b98e3154f658c0bb4ab536e2db96075a38c0b5744e54ca3",
+  "packaged_debug_action_evidence": "reproducible-build/package-action.json",
+  "minimum_dsm": "7.3-86009",
+  "netfilter_dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+  "qualification_companion": "1.1.0-4",
+  "companion_sha256": "73e53edc36ebd30af803c34d985df8c3501c8b227b8bb4033ee2cd245b0641f9",
+  "previous_package_comparison_sha256": "a995171bef344ff7b8fbc7016a15d6736bc42a4d57f6e5883498818c280202f4",
+  "independent_inspection_sha256": "079c713f7a3ae092fc243957e2155304805c0ce5c06eeb908593d517716fd40d",
+  "signed_source_bundle": {
+    "filename": "tailscale-synology-v1.106.7-r7-10c5d62bf-signed-source.bundle",
+    "sha256": "f73ff9ec0ae2f8db812e7d34e1ca49f04f3b87881affbd9b760c453e9d8d035b",
+    "bytes": 221111,
+    "prerequisite_commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "source_ref": "refs/heads/work/v1.106.7-r7-synology",
+    "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+    "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+    "restore_scope": "Standalone repository with the exact upstream prerequisite and no shared object database",
+    "restored_signature_count": 38,
+    "restore": "PASS",
+    "git_fsck": "PASS (connectivity only)",
+    "restore_receipt_sha256": "c2d0c3f291bf6f11a679591cbabb8331fc32f67bef40154d82c9bf402e447db0"
+  },
+  "verdict": "PASS",
+  "independent_comparison": {
+    "build_a_and_b_mock_localapi_verification_identical": true,
+    "build_a_and_b_sha256_ledgers_identical": true,
+    "build_a_and_b_static_inspection_identical": true,
+    "build_b_checksums_sha256": "12d64325f01c95d504611093ec934d14bef25004d783358e041ceca8115c859b",
+    "build_b_metadata_sha256": "ea1859576d4cd02c4b98e3154f658c0bb4ab536e2db96075a38c0b5744e54ca3",
+    "comparison": "Full archive byte-for-byte cmp for both roles",
+    "roles": {
+      "package-center-reference": {
+        "bytes": 42161664,
+        "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
+        "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+        "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc"
+      },
+      "sideload": {
+        "bytes": 42161664,
+        "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
+        "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+        "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4"
+      }
+    },
+    "schema_version": 1,
+    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+    "source_date_epoch": 1798830943,
+    "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+    "status": "PASS"
+  },
+  "mock_probe_scope": "Counted connect syscalls only. On the second build, the probe excluded signal notifications after SIGURG appeared in the trace. Each CLI made one private Unix socket connection."
+}

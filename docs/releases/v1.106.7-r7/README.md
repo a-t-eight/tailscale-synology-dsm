@@ -1,6 +1,6 @@
 # v1.106.7-r7 stopped-process verification
 
-Local source candidate on Docker-01. No package build or DSM acceptance yet.
+Both x86_64 packages reproduced on Docker-01. DSM acceptance is pending.
 The [candidate input](../../../release/candidates/v1.106.7-r7.yaml) pins
 the signed r6 tip `5d7ffb45c9d2de89d19eb1e3d65bfed586802278` and tree
 `9ffdff5e32381fd07513e67bf17ffa9e7195c2bf`. The r7 DSM 7 sideload and
@@ -68,7 +68,7 @@ The product shell checks used the script list from
 `bash -n` and ShellCheck 0.11.0 at style severity. The preupgrade script
 also passed `sh -n`. `git diff --check` passed. The packaged revision
 constant, both sets of Go expectations and the wrapper literals were checked against the new input
-and the numbering formula. Package builds and DSM trials remain pending.
+and the numbering formula.
 
 - Candidate input SHA-256 `7ede948ffdadba6d2cde9ca206cd8a1a9d9c469b6437368ff8cd187855dcfd03`
 - Bootstrap SHA-256 `c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944`
@@ -156,6 +156,42 @@ export TS_USE_GOCROSS=0 TS_GO_NEXT=0
 ```
 
 </details>
+
+## Local candidate builds
+
+The [unaccepted result](../../../tests/releases/v1.106.7-r7/release-identity.yaml)
+pins signed commit `10c5d62bf696699a31dbe6f19916abc7280f9d03` and tree
+`be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c`. Both builds used the same Docker-01
+host, pinned Go 1.27.4, verified module cache and source timestamp
+`1798830943`. The [second build](../../../tests/releases/v1.106.7-r7/reproducible-build/manifest.json)
+started with an empty Go compilation cache. Each complete SPK matched
+its first build byte for byte.
+
+| Package | DSM version | SHA-256 |
+| --- | --- | --- |
+| Sideload | `1.106.7-700106169` | `24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4` |
+| Package Center reference | `1.106.7-720106169` | `8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc` |
+
+The two roles share an identical inner payload and retain distinct DSM
+privileges. Both packaged CLIs reported `1.106.7-38-t10c5d62bf` and
+passed the isolated mock LocalAPI check. The bootstrap guard from each
+SPK passed nine cases against synthetic process data. Neither test
+starts the DSM service.
+
+The [validation summary](../../../tests/releases/v1.106.7-r7/source-validation/summary.json)
+covers all nine Go packages with 520 passing tests and 2089 passing
+subtests. It lists 16 skipped tests and 3 skipped subtests. All 10
+shell suites and 119 offline control tests passed.
+
+The first rebuild attempt stopped before packaging when
+`TestConfigureExitNode/auto-any-via-policy` returned an empty hostinfo
+exit-node ID. The case passed in 20 consecutive runs, a full
+`ipnlocal` run and the repeated release validation. The original cause
+remains unconfirmed. No tests or product files changed between runs.
+
+The [evidence index](../../../tests/releases/v1.106.7-r7/SHA256SUMS) has SHA-256
+`5c2b455e7d3dea839831c2207f5bcfb220cd00a0499fe20ccf8d6a6e1ea2f025`. One copy of each SPK remains on
+Docker-01 under `tailscale-synology-dsm-v1.106.7-r7-artifacts-10c5d62bf/`.
 
 ## Remaining gate
 

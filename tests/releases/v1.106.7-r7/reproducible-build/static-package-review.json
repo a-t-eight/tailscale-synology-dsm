@@ -1,0 +1,352 @@
+{
+  "artifact_set": "build-a",
+  "artifacts": {
+    "package-center-reference": {
+      "active_privilege": "package-capabilities",
+      "binary_versions_and_elf": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscale",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-38-t10c5d62bf",
+          "mode": "0755",
+          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscaled",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-38-t10c5d62bf",
+          "mode": "0755",
+          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+        }
+      },
+      "bytes": 42161664,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "dependency_dsm_minimum": "7.3-86009",
+      "filename": "tailscale-x86_64-1.106.7-720106169-dsm7-2.spk",
+      "full_version": "1.106.7-720106169",
+      "guard_sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944",
+      "info_install_dependencies": [],
+      "inner_members": 11,
+      "inner_members_modes_sha256": {
+        "bin": {
+          "mode": "0755"
+        },
+        "bin/tailscale": {
+          "mode": "0755",
+          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7"
+        },
+        "bin/tailscale-synology-bootstrap": {
+          "mode": "0755",
+          "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
+        },
+        "bin/tailscaled": {
+          "mode": "0755",
+          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990"
+        },
+        "conf": {
+          "mode": "0755"
+        },
+        "conf/Tailscale.sc": {
+          "mode": "0644",
+          "sha256": "4f394b93ffc6892d45f4585acb3b60214c57187c60861633d677d91160bbabcc"
+        },
+        "conf/logrotate.conf": {
+          "mode": "0644",
+          "sha256": "b5900c1f89768785a18788e18ed1458772be1796a4379c26f68004fc7209ea0e"
+        },
+        "ui": {
+          "mode": "0755"
+        },
+        "ui/PACKAGE_ICON_256.PNG": {
+          "mode": "0644",
+          "sha256": "dc792823398a1469150c56503c1c043f6014728287cf8ae7a62c9894af1a1e17"
+        },
+        "ui/config": {
+          "mode": "0644",
+          "sha256": "6dafa4ec7b63e2909e5a638e19f3598c6271aee2208fdf8f89290ac54d7d02c6"
+        },
+        "ui/index.cgi": {
+          "mode": "0755",
+          "sha256": "2572801704486ce6102fdf77019cb7fd9d51bbe87de0198bb61b4522d26c5103"
+        }
+      },
+      "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "outer_members_modes_sha256": {
+        "INFO": {
+          "mode": "0644",
+          "sha256": "90ee784593a9c83f113bf02068d269fdd17907639cc1cc74e7517f676bc53286"
+        },
+        "PACKAGE_ICON.PNG": {
+          "mode": "0644",
+          "sha256": "fe93d433d92c5d91033bc5b4fe2273ec13b6c5834e4e8ecdae10b5674b271a09"
+        },
+        "PACKAGE_ICON_256.PNG": {
+          "mode": "0644",
+          "sha256": "dc792823398a1469150c56503c1c043f6014728287cf8ae7a62c9894af1a1e17"
+        },
+        "Tailscale.sc": {
+          "mode": "0644",
+          "sha256": "4f394b93ffc6892d45f4585acb3b60214c57187c60861633d677d91160bbabcc"
+        },
+        "conf": {
+          "mode": "0755"
+        },
+        "conf/PKG_DEPS": {
+          "mode": "0644",
+          "sha256": "275033de1cde2107661df0e0adb3f9f026aea619f6c38e325c8dd31b46db4255"
+        },
+        "conf/privilege": {
+          "mode": "0644",
+          "sha256": "f4aa7c383e826638fe128d2ac8d525c264918e53fe159125385a67bfd3eb69a8"
+        },
+        "conf/privilege.bootstrap-package": {
+          "mode": "0644",
+          "sha256": "f4aa7c383e826638fe128d2ac8d525c264918e53fe159125385a67bfd3eb69a8"
+        },
+        "conf/privilege.bootstrap-root": {
+          "mode": "0644",
+          "sha256": "1a4c887ec502d00a0d9bfc2157c0117fb25032cc0b955926869d82c132abcc41"
+        },
+        "conf/resource": {
+          "mode": "0644",
+          "sha256": "9087aeb0f4e972e2001eb0367fcad7ca773aa22df93b463aa9df3bc07ef499c9"
+        },
+        "conf/root-control": {
+          "mode": "0755"
+        },
+        "conf/root-payload.manifest": {
+          "mode": "0644",
+          "sha256": "3812cd66c6eccc4b6273d24243870e8a9c90fc1403ffb589f47412b8af07b214"
+        },
+        "package.tgz": {
+          "mode": "0644",
+          "sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3"
+        },
+        "scripts": {
+          "mode": "0755"
+        },
+        "scripts/postupgrade": {
+          "mode": "0644",
+          "sha256": "f4b3fc65e4888cf6aaec6c16f423dec116661fa0858c62286406d5986f3a7a18"
+        },
+        "scripts/preupgrade": {
+          "mode": "0644",
+          "sha256": "481d03f60800ca94f1e87f5096533d3ab404ec1cf3f75ca9a95e476f01bfb2f1"
+        },
+        "scripts/start-stop-status": {
+          "mode": "0644",
+          "sha256": "ed1a11b6e7e89321e1ad409fefda7b668c333ddbdeadb908512516390f4a228d"
+        },
+        "scripts/tailscale-netfilter-reconciler": {
+          "mode": "0755",
+          "sha256": "1452d5292f74e747518f1d6b647d102c65e27abae04bbb7fe1cb8d88fb4e7e21"
+        },
+        "scripts/tailscale-synology-bootstrap": {
+          "mode": "0755",
+          "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
+        }
+      },
+      "root_payload_manifest_sha256": "3812cd66c6eccc4b6273d24243870e8a9c90fc1403ffb589f47412b8af07b214",
+      "root_payload_records": 16,
+      "sha256": "8994c693d281b480adbc38e0a809ea8798d0a462a867acc153561b5bc93841dc",
+      "static_checks": "PASS"
+    },
+    "sideload": {
+      "active_privilege": "package-only",
+      "binary_versions_and_elf": {
+        "tailscale": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscale",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-38-t10c5d62bf",
+          "mode": "0755",
+          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+        },
+        "tailscaled": {
+          "cgo_enabled": true,
+          "command": "tailscale.com/cmd/tailscaled",
+          "dynamic_libraries": [],
+          "elf": "Linux amd64",
+          "go_version": "go1.27.4",
+          "has_elf_interpreter": false,
+          "long_version": "1.106.7-38-t10c5d62bf",
+          "mode": "0755",
+          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990",
+          "short_version": "1.106.7",
+          "vcs_modified": false,
+          "vcs_revision": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+        }
+      },
+      "bytes": 42161664,
+      "dependency": "iptables-netfilter-extensions >= 1.1.0-2",
+      "dependency_dsm_minimum": "7.3-86009",
+      "filename": "tailscale-x86_64-1.106.7-700106169-dsm7.spk",
+      "full_version": "1.106.7-700106169",
+      "guard_sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944",
+      "info_install_dependencies": [],
+      "inner_members": 11,
+      "inner_members_modes_sha256": {
+        "bin": {
+          "mode": "0755"
+        },
+        "bin/tailscale": {
+          "mode": "0755",
+          "sha256": "3d9bb7c4c3495f1cb6cd5a3adb9761986cc94a317b3360fe2b24758b6609b9c7"
+        },
+        "bin/tailscale-synology-bootstrap": {
+          "mode": "0755",
+          "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
+        },
+        "bin/tailscaled": {
+          "mode": "0755",
+          "sha256": "4da1478520f34ba6346d730eb36f7357f0593208e2fef0e11f4bd473ad16a990"
+        },
+        "conf": {
+          "mode": "0755"
+        },
+        "conf/Tailscale.sc": {
+          "mode": "0644",
+          "sha256": "4f394b93ffc6892d45f4585acb3b60214c57187c60861633d677d91160bbabcc"
+        },
+        "conf/logrotate.conf": {
+          "mode": "0644",
+          "sha256": "b5900c1f89768785a18788e18ed1458772be1796a4379c26f68004fc7209ea0e"
+        },
+        "ui": {
+          "mode": "0755"
+        },
+        "ui/PACKAGE_ICON_256.PNG": {
+          "mode": "0644",
+          "sha256": "dc792823398a1469150c56503c1c043f6014728287cf8ae7a62c9894af1a1e17"
+        },
+        "ui/config": {
+          "mode": "0644",
+          "sha256": "6dafa4ec7b63e2909e5a638e19f3598c6271aee2208fdf8f89290ac54d7d02c6"
+        },
+        "ui/index.cgi": {
+          "mode": "0755",
+          "sha256": "2572801704486ce6102fdf77019cb7fd9d51bbe87de0198bb61b4522d26c5103"
+        }
+      },
+      "inner_sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3",
+      "minimum_dsm": "7.3-86009",
+      "outer_members": 19,
+      "outer_members_modes_sha256": {
+        "INFO": {
+          "mode": "0644",
+          "sha256": "a54704b293618964407708800af97f138ca8d9bfa293e9fcd365fff40ad775db"
+        },
+        "PACKAGE_ICON.PNG": {
+          "mode": "0644",
+          "sha256": "fe93d433d92c5d91033bc5b4fe2273ec13b6c5834e4e8ecdae10b5674b271a09"
+        },
+        "PACKAGE_ICON_256.PNG": {
+          "mode": "0644",
+          "sha256": "dc792823398a1469150c56503c1c043f6014728287cf8ae7a62c9894af1a1e17"
+        },
+        "Tailscale.sc": {
+          "mode": "0644",
+          "sha256": "4f394b93ffc6892d45f4585acb3b60214c57187c60861633d677d91160bbabcc"
+        },
+        "conf": {
+          "mode": "0755"
+        },
+        "conf/PKG_DEPS": {
+          "mode": "0644",
+          "sha256": "275033de1cde2107661df0e0adb3f9f026aea619f6c38e325c8dd31b46db4255"
+        },
+        "conf/privilege": {
+          "mode": "0644",
+          "sha256": "17bf8b3ef13924ccf835006faf6b7e26ade78a70945cb0bf0a165e703473ba50"
+        },
+        "conf/privilege.bootstrap-package": {
+          "mode": "0644",
+          "sha256": "17bf8b3ef13924ccf835006faf6b7e26ade78a70945cb0bf0a165e703473ba50"
+        },
+        "conf/privilege.bootstrap-root": {
+          "mode": "0644",
+          "sha256": "1a4c887ec502d00a0d9bfc2157c0117fb25032cc0b955926869d82c132abcc41"
+        },
+        "conf/resource": {
+          "mode": "0644",
+          "sha256": "9087aeb0f4e972e2001eb0367fcad7ca773aa22df93b463aa9df3bc07ef499c9"
+        },
+        "conf/root-control": {
+          "mode": "0755"
+        },
+        "conf/root-payload.manifest": {
+          "mode": "0644",
+          "sha256": "b56994615fa29249ce8ec2f41b8342b76b74f26b42005e2ee254e7cdc6390fb5"
+        },
+        "package.tgz": {
+          "mode": "0644",
+          "sha256": "9e67ea74ea4ea0ed3aef25ca868336b33832d9787ae0664fa89f109ba2c777f3"
+        },
+        "scripts": {
+          "mode": "0755"
+        },
+        "scripts/postupgrade": {
+          "mode": "0644",
+          "sha256": "f4b3fc65e4888cf6aaec6c16f423dec116661fa0858c62286406d5986f3a7a18"
+        },
+        "scripts/preupgrade": {
+          "mode": "0644",
+          "sha256": "481d03f60800ca94f1e87f5096533d3ab404ec1cf3f75ca9a95e476f01bfb2f1"
+        },
+        "scripts/start-stop-status": {
+          "mode": "0644",
+          "sha256": "ed1a11b6e7e89321e1ad409fefda7b668c333ddbdeadb908512516390f4a228d"
+        },
+        "scripts/tailscale-netfilter-reconciler": {
+          "mode": "0755",
+          "sha256": "1452d5292f74e747518f1d6b647d102c65e27abae04bbb7fe1cb8d88fb4e7e21"
+        },
+        "scripts/tailscale-synology-bootstrap": {
+          "mode": "0755",
+          "sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944"
+        }
+      },
+      "root_payload_manifest_sha256": "b56994615fa29249ce8ec2f41b8342b76b74f26b42005e2ee254e7cdc6390fb5",
+      "root_payload_records": 16,
+      "sha256": "24feb4bae9c1b7186bc01a2f6f338c79863d0b0b1fe65d0cc10e691e99385eb4",
+      "static_checks": "PASS"
+    }
+  },
+  "cross_role_differences": [
+    "INFO",
+    "conf/privilege",
+    "conf/privilege.bootstrap-package",
+    "conf/root-payload.manifest"
+  ],
+  "cross_role_inner_archive_identical": true,
+  "pinned_go_toolchain_revision": "ee691292343f9e120054d09de48b27f42af2af6c",
+  "schema_version": 1,
+  "scope": "Independent offline static inspection with isolated packaged CLI mock LocalAPI probe",
+  "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+  "source_date_epoch": 1798830943,
+  "source_git_signature": "good",
+  "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "verdict": "PASS"
+}

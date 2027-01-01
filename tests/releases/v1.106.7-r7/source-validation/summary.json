@@ -1,0 +1,400 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "release_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+  "release_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "source_base": {
+    "candidate": "v1.106.7-r6",
+    "commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
+    "tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf"
+  },
+  "upstream": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.106.7",
+    "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+  },
+  "upstream_verification": "PASS",
+  "downstream_commit_count": 38,
+  "valid_signature_count": 38,
+  "matching_single_signoff_count": 38,
+  "new_signed_commits": [
+    "1445c7d66a0334a6462bf9644bf4b069091d9d79",
+    "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+  ],
+  "patch_format": "mail",
+  "patch_count": 38,
+  "patch_checksum": "PASS",
+  "patch_round_trip_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+  "patch_round_trip": "PASS",
+  "patch_intermediate_tree_match": "PASS",
+  "pinned_go_version": "go1.27.4 linux/amd64",
+  "declared_go_patterns": [
+    "./release/dist",
+    "./release/dist/synology",
+    "./cmd/tailscale/cli",
+    "./cmd/tailscaled",
+    "./ipn/ipnlocal",
+    "./ipn/localapi",
+    "./util/linuxfw",
+    "./wgengine/router/..."
+  ],
+  "go_passed_packages": [
+    "tailscale.com/cmd/tailscale/cli",
+    "tailscale.com/cmd/tailscaled",
+    "tailscale.com/ipn/ipnlocal",
+    "tailscale.com/ipn/localapi",
+    "tailscale.com/release/dist",
+    "tailscale.com/release/dist/synology",
+    "tailscale.com/util/linuxfw",
+    "tailscale.com/wgengine/router",
+    "tailscale.com/wgengine/router/osrouter"
+  ],
+  "go_tests": {
+    "command": [
+      "./tool/go",
+      "test",
+      "-json",
+      "-p",
+      "3",
+      "-mod=readonly",
+      "-count=1",
+      "./release/dist",
+      "./release/dist/synology",
+      "./cmd/tailscale/cli",
+      "./cmd/tailscaled",
+      "./ipn/ipnlocal",
+      "./ipn/localapi",
+      "./util/linuxfw",
+      "./wgengine/router/..."
+    ],
+    "counts": {
+      "subtest_pass": 2089,
+      "subtest_skip": 3,
+      "top_level_pass": 520,
+      "top_level_skip": 16
+    },
+    "exit_code": 0,
+    "failures": [],
+    "go_version": "go1.27.4 linux/amd64",
+    "local_module_cache_verification": "PASS",
+    "loopback_only_unprivileged": true,
+    "packages": {
+      "tailscale.com/cmd/tailscale/cli": {
+        "package": "pass",
+        "subtest_pass": 545,
+        "top_level_pass": 82
+      },
+      "tailscale.com/cmd/tailscaled": {
+        "package": "pass",
+        "subtest_pass": 32,
+        "top_level_pass": 32
+      },
+      "tailscale.com/ipn/ipnlocal": {
+        "package": "pass",
+        "subtest_pass": 974,
+        "subtest_skip": 1,
+        "top_level_pass": 259,
+        "top_level_skip": 1
+      },
+      "tailscale.com/ipn/localapi": {
+        "package": "pass",
+        "subtest_pass": 96,
+        "top_level_pass": 19
+      },
+      "tailscale.com/release/dist": {
+        "package": "pass",
+        "subtest_pass": 5,
+        "top_level_pass": 3
+      },
+      "tailscale.com/release/dist/synology": {
+        "package": "pass",
+        "subtest_pass": 25,
+        "top_level_pass": 17
+      },
+      "tailscale.com/util/linuxfw": {
+        "package": "pass",
+        "subtest_pass": 261,
+        "subtest_skip": 2,
+        "top_level_pass": 69,
+        "top_level_skip": 12
+      },
+      "tailscale.com/wgengine/router": {
+        "package": "pass",
+        "subtest_pass": 5,
+        "top_level_pass": 2
+      },
+      "tailscale.com/wgengine/router/osrouter": {
+        "package": "pass",
+        "subtest_pass": 146,
+        "top_level_pass": 37,
+        "top_level_skip": 3
+      }
+    },
+    "skips": [
+      {
+        "package": "tailscale.com/wgengine/router/osrouter",
+        "test": "TestRuleDeletedEvent"
+      },
+      {
+        "package": "tailscale.com/wgengine/router/osrouter",
+        "test": "TestDelRouteIdempotent"
+      },
+      {
+        "package": "tailscale.com/wgengine/router/osrouter",
+        "test": "TestAddRemoveRules"
+      },
+      {
+        "package": "tailscale.com/ipn/ipnlocal",
+        "test": "TestTCPForwardWhoIs/non_loopback_gets_no_identity"
+      },
+      {
+        "package": "tailscale.com/ipn/ipnlocal",
+        "test": "TestWGEngineStatusRace"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "Test_nftablesRunner_EnsurePortMapRuleForSvc"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "Test_nftablesRunner_EnsureDNATRuleForSvc"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "Test_nftablesRunner_DeleteDNATRuleForSvc"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestAddAndDelNetfilterChains"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelNetfilterBase"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelCGNATRules/DROP"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelCGNATRules/RETURN"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelLoopbackRule"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelHookRule"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestCreateDummyPostroutingChains"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestEnsureSNATForDst_nftables"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestDNATNonTailscaleTraffic_nftables"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestNFTAddAndDelConnmarkRules"
+      },
+      {
+        "package": "tailscale.com/util/linuxfw",
+        "test": "TestGetOrCreateChainNilHooknum"
+      }
+    ],
+    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+    "source_date_epoch": 1798830943,
+    "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c"
+  },
+  "synology_package_tests": {
+    "package": "pass",
+    "subtest_pass": 25,
+    "top_level_pass": 17
+  },
+  "shell_syntax": "PASS",
+  "shell_test_suites": 10,
+  "shell_tests": {
+    "bash_n_count": 15,
+    "loopback_only_unprivileged": true,
+    "preupgrade_sh_n": "PASS",
+    "shell_suite_count": 10,
+    "shell_suites": {
+      "bootstrap-synopkg-path-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 3,
+        "seconds": 0,
+        "status": 0
+      },
+      "netfilter-preflight-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 16,
+        "seconds": 2,
+        "status": 0
+      },
+      "netfilter-reconciler-shutdown-test.sh": {
+        "seconds": 0,
+        "status": 0
+      },
+      "netfilter-reconciler-test.sh": {
+        "seconds": 1,
+        "status": 0
+      },
+      "netfilter-rule-support-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 19,
+        "seconds": 7,
+        "status": 0
+      },
+      "preupgrade-test.sh": {
+        "seconds": 1,
+        "status": 0
+      },
+      "root-bootstrap-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 47,
+        "seconds": 134,
+        "status": 0
+      },
+      "routing-preflight-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 64,
+        "seconds": 15,
+        "status": 0
+      },
+      "start-stop-definitions-test.sh": {
+        "seconds": 3,
+        "status": 0
+      },
+      "tun-device-test.sh": {
+        "failed_cases": 0,
+        "passed_cases": 10,
+        "seconds": 0,
+        "status": 0
+      }
+    },
+    "shellcheck_style_count": 15,
+    "shellcheck_version": "0.11.0",
+    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+    "source_tree": "be8dcb4a5e2b68ef2b611f15a2f12e6a2f18275c",
+    "workflow_actionlint": "PASS"
+  },
+  "packaged_process_guard": {
+    "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03",
+    "script_sha256": "c3af9392eaf58aa5f965cb0195bb41c3098326268c9336a60cfd4bbcea577944",
+    "scope": "isolated non-root mock procfs only",
+    "cases_per_role": 9,
+    "roles": [
+      "sideload",
+      "package-center-reference"
+    ],
+    "result": "PASS"
+  },
+  "offline_control_test_counts": {
+    "check-synology-reboot": 19,
+    "compare-synology-rollback": 21,
+    "validate-synology-runtime": 54,
+    "check-synology-companion": 25
+  },
+  "external_receipt_sha256": {
+    "verification/build-b-SHA256SUMS": "12d64325f01c95d504611093ec934d14bef25004d783358e041ceca8115c859b",
+    "verification/build-b-metadata.json": "ea1859576d4cd02c4b98e3154f658c0bb4ab536e2db96075a38c0b5744e54ca3",
+    "verification/build-comparison.json": "114628f6bcc2ff24a3d744ab5ed43d9de5adb6d27859534c5879dc6400b06158",
+    "verification/bundle-check.log": "f260752fa0ed7c072f64ec43e45ea43bbfcee2c128a1927c8f2b8a77e215e1a7",
+    "verification/candidate-intake.log": "04e767aeb47ecd2bfc832a47b3319e307f569787e95de0fe4a0e6e9636204762",
+    "verification/check-synology-companion.log": "c220d72a32de8366aa0bd5cd2b611552da66a5765ea67b1aaf33a611d850e69b",
+    "verification/check-synology-reboot.log": "5fdb6154536cdb565c035c704676690ddb84bf3f13606e6f86581bc870fa9957",
+    "verification/collection-dry-run.log": "744b44164834c885cdae41a515eebfda721f103dda4d439bb6c1ff95f8966395",
+    "verification/collection.log": "b5f9054b49e7a290b5432eab394b7d30a0d255b168cd3c40ee085c6b6dad2b04",
+    "verification/compare-synology-rollback.log": "75b992d331b59a335b082f7b6d39204f8f7368a4ef2cd5de7b22fed1d8be50db",
+    "verification/go-summary.json": "263fb1f33ff4a276169273bc34e3ec56ebffb8e597efe88ab32e37a8d7746598",
+    "verification/inspect-package-center-reference.log": "1775a4d7261cc63442aa388f5172f977238f3ffa44c044fff64af6532692463b",
+    "verification/inspect-sideload.log": "5169d79c07c6f12670a0b48f7cb08ed7e84c45c88f1635f7d9d0af57c32adf9f",
+    "verification/ipnlocal-triage.json": "b17ee16f236c04e89432100917de559264d7c9752061729853074dd8b87a77d1",
+    "verification/package-action-build-b.json": "ef2939c8825b0d44cb2a737b5136fa864e2f8600f1b42620b2e0edb629f28d3e",
+    "verification/package-action.json": "ef2939c8825b0d44cb2a737b5136fa864e2f8600f1b42620b2e0edb629f28d3e",
+    "verification/packaged-guard.json": "a9da9c825a834c24405d95433e96aeb214501208c0ce166801ed83f70dd60f83",
+    "verification/patch-checksums.log": "eb45b72d45660eeb8d6b45fc47cac0af2cfed7eb1f0a66f6094d4252cd0ac89c",
+    "verification/previous-package-comparison.json": "a995171bef344ff7b8fbc7016a15d6736bc42a4d57f6e5883498818c280202f4",
+    "verification/reproduction-comparison.json": "6fe9a7626c93acbf67c43afa974d3d977e6f267b911d8aab45438c407dd307a8",
+    "verification/shell-summary.json": "2c33298dc81fd97892fbeb51f3572c8da4722bd2ba693437069bec06878e2775",
+    "verification/signed-source-bundle-restore.log": "c2d0c3f291bf6f11a679591cbabb8331fc32f67bef40154d82c9bf402e447db0",
+    "verification/source-static.txt": "817f659148fa51e3054bda34decdb542d0dbf7801f91ae5deff11d36808a2463",
+    "verification/static-package-review-build-b.json": "37f8b5c70178eab657e1eeab477093b6f73d11248c86f8ef7525a7093fab3ecd",
+    "verification/static-package-review.json": "079c713f7a3ae092fc243957e2155304805c0ce5c06eeb908593d517716fd40d",
+    "verification/upstream-pin.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
+    "verification/upstream-tag.log": "8df318e56506f67d3dc1d5216fa89f8511f347bdfc14c9f029532ccf4bb349d9",
+    "verification/validate-synology-runtime.log": "4ce743528608f24fb43a9d8f4bbb5eece066c653888af82428e321a1853e9f4c",
+    "intake-receipts/build-deps-mod-verify.log": "b4537ed75f533f993f371954de47e42a793b8e5b0587577de7e27fb3e50696bd",
+    "rebuild-receipts/dry-run.log": "a153553422c45cc89429838aefb60b6e89d7c242e2f949ef554ed80f24c222b3",
+    "intake-receipts/intake-build.log": "2dd3923b101048ea3b07f59383699036db5caf6f1a85637576d4db8aa6d12ad1",
+    "rebuild-receipts/reproduction-build.log": "2ac7a2f3c8360a4080d3ece8b57ea54fa14d10f67edbaa10e7a98ba18444e1c0",
+    "rebuild-receipts/reproduction-build.storage-before.log": "cfb40b142acbb403538c03c19bd930b6bd8e01f684a60752e6b8c2d157757138",
+    "rebuild-receipts/reproduction-build.command.txt": "62dc83d7c5924ab12509dbdd33b9a6aa0badea6dc599149fc3874617ed5833b2",
+    "intake-receipts/intake-build.command.txt": "4d190ccc9de99e203f2fb34e245abea7321ab53a39e619a42d8ef6f11f9bace4",
+    "rebuild-receipts/attempt-1/reproduction-build.log": "7717989c47ac3ac326d68ca5b8a60ab405af07a319f2d2923e7921e53116a146"
+  },
+  "rebuild_preflight": {
+    "initial_result": "FAIL before packaging",
+    "failed_test": "TestConfigureExitNode/auto-any-via-policy",
+    "expected_hostinfo_exit_node": "stable1",
+    "observed_hostinfo_exit_node": "",
+    "comparison": "The test, resolveAutoExitNodeLocked and suggestExitNodeLocked match the pinned upstream functions.",
+    "diagnostic_reruns": {
+      "TS_DEBUG_DISABLE_SRC_VALID_MARK": true,
+      "full": {
+        "counts": {
+          "subtest_pass": 974,
+          "subtest_run": 975,
+          "subtest_skip": 1,
+          "top_level_pass": 259,
+          "top_level_run": 260,
+          "top_level_skip": 1
+        },
+        "exit_status": 0,
+        "failed_checks": {},
+        "named_checks": {
+          "TestConfigureExitNode": {
+            "pass": 1,
+            "run": 1
+          },
+          "TestConfigureExitNode/auto-any-via-policy": {
+            "pass": 1,
+            "run": 1
+          }
+        }
+      },
+      "go_version": "go1.27.4 linux/amd64",
+      "label": "loopback-only isolated rerun after wrapper ipnlocal test failure",
+      "repeated": {
+        "counts": {
+          "subtest_pass": 600,
+          "subtest_run": 600,
+          "top_level_pass": 20,
+          "top_level_run": 20
+        },
+        "exit_status": 0,
+        "failed_checks": {},
+        "named_checks": {
+          "TestConfigureExitNode": {
+            "pass": 20,
+            "run": 20
+          },
+          "TestConfigureExitNode/auto-any-via-policy": {
+            "pass": 20,
+            "run": 20
+          }
+        }
+      },
+      "source_commit": "10c5d62bf696699a31dbe6f19916abc7280f9d03"
+    },
+    "canonical_retry": "PASS with fresh cache and same release checks",
+    "limitation": "The initial failure did not reproduce. Its cause remains unconfirmed."
+  }
+}
