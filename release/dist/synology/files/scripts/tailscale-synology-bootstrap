@@ -719,14 +719,25 @@ verify_package_processes_stopped() {
         # Check the launch arguments as well as the kernel's process name.
         has_argv=0
         if ! {
-            while IFS= read -r -d '' arg; do
-                has_argv=1
+            # A rewritten process title may end without a NUL. At EOF,
+            # read assigns the final fragment, but on a read error it leaves
+            # arg unassigned. Clear it before each read to detect the error.
+            while
+                unset -v arg
+                IFS= read -r -d '' arg || [ -n "${arg:-}" ]
+            do
                 case "${arg}" in
                 "${PACKAGE_TARGET}/bin/tailscaled"|"${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler")
                     return 1
                     ;;
+                '')
+                    ;;
+                *)
+                    has_argv=1
+                    ;;
                 esac
             done
+            [ "${arg+set}" = set ]
         } <"${process}/cmdline"; then
             [ ! -d "${process}" ] && continue
             return 1

@@ -242,11 +242,14 @@ revoke-approval)
     mv -- "${MOCK_PACKAGE_ROOT}/conf/root-control/root-bootstrap.state" "${MOCK_VERIFY_TRACE}.approval"
     printf 'synology-netfilter-stopped: %s\n' "${verdict}"
     ;;
-new-process)
+new-process|new-process-unterminated)
     worker="${MOCK_PROC_ROOT}/9876"
     mkdir -- "${worker}"
     printf '9876 (tailscale-netfi) S 1 1 1 0 -1 0\n' >"${worker}/stat"
-    printf 'bash\000%s\000' "${MOCK_PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" >"${worker}/cmdline"
+    printf 'bash\000%s' "${MOCK_PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler" >"${worker}/cmdline"
+    if [ "${MOCK_VERIFY_RESULT}" = new-process ]; then
+        printf '\000' >>"${worker}/cmdline"
+    fi
     printf 'synology-netfilter-stopped: %s\n' "${verdict}"
     ;;
 timeout) exec sleep 60 ;;
@@ -1370,6 +1373,8 @@ test_remove_requires_clean_verifier_output() {
 }
 
 test_remove_reverifies_already_stopped_package() {
+  local worker
+
   perform_successful_install
   : >"${CHOWN_LOG}"
   export MOCK_VERIFY_RESULT=dirty
@@ -1379,6 +1384,10 @@ test_remove_reverifies_already_stopped_package() {
     fail "remove skipped the settled verifier"
 
   # The package was already stopped. Repeating removal still needs fresh evidence.
+  worker="${FAKE_PROC_ROOT}/9876"
+  mkdir "${worker}"
+  printf '9876 (sshd) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+  printf 'sshd: fixture [priv]' >"${worker}/cmdline"
   : >"${MOCK_VERIFY_TRACE}"
   export MOCK_VERIFY_RESULT=clean
   capture_main remove
@@ -1390,7 +1399,7 @@ test_remove_reverifies_already_stopped_package() {
 test_remove_rechecks_approval_and_processes_after_verification() {
   local outcome
 
-  for outcome in revoke-approval new-process; do
+  for outcome in revoke-approval new-process new-process-unterminated; do
     perform_successful_install
     : >"${CHOWN_LOG}"
     export MOCK_VERIFY_RESULT="${outcome}"
@@ -1426,6 +1435,80 @@ test_remove_checks_for_processes_without_pid_files() {
   capture_main remove
   assert_removal_blocked
   assert_file_absent "${MOCK_VERIFY_TRACE}"
+}
+
+test_verify_stopped_accepts_unterminated_unrelated_argv() {
+  local worker
+
+  perform_successful_install
+  stop_package
+  worker="${FAKE_PROC_ROOT}/9876"
+  mkdir "${worker}"
+  printf '9876 (sshd) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+
+  # Linux can expose a rewritten process title without a trailing NUL.
+  printf 'sshd: fixture [priv]' >"${worker}/cmdline"
+  capture_main verify-stopped-netfilter
+  assert_status 0 "${CAPTURED_STATUS}"
+  [ "${CAPTURED_OUTPUT}" = "synology-netfilter-stopped: clean" ] ||
+    fail "the rewritten title changed the verifier output"
+
+  printf 'helper\000%s.old' "${PACKAGE_ROOT}/target/bin/tailscaled" >"${worker}/cmdline"
+  capture_main verify-stopped-netfilter
+  assert_status 0 "${CAPTURED_STATUS}"
+  [ "$(cat "${MOCK_VERIFY_TRACE}")" = $'clean\nclean' ] ||
+    fail "an unrelated launch argument prevented the verifier from running"
+}
+
+assert_stopped_verification_blocked() {
+  capture_main verify-stopped-netfilter
+  assert_status 1 "${CAPTURED_STATUS}"
+  assert_contains "${CAPTURED_OUTPUT}" "synology-netfilter-stopped: incomplete"
+  assert_file_absent "${MOCK_VERIFY_TRACE}"
+}
+
+test_verify_stopped_rejects_unterminated_package_argv() {
+  local worker
+  local path
+
+  perform_successful_install
+  stop_package
+  worker="${FAKE_PROC_ROOT}/9876"
+  mkdir "${worker}"
+  printf '9876 (sh) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+
+  for path in "${PACKAGE_ROOT}/target/bin/tailscaled" \
+    "${PACKAGE_ROOT}/scripts/tailscale-netfilter-reconciler"; do
+    printf '%s' "${path}" >"${worker}/cmdline"
+    assert_stopped_verification_blocked
+    printf 'sh\000%s' "${path}" >"${worker}/cmdline"
+    assert_stopped_verification_blocked
+  done
+}
+
+test_verify_stopped_rejects_empty_or_unreadable_argv() {
+  local worker
+  local unrelated
+
+  perform_successful_install
+  stop_package
+  unrelated="${FAKE_PROC_ROOT}/1234"
+  worker="${FAKE_PROC_ROOT}/9876"
+  mkdir "${unrelated}" "${worker}"
+  printf '1234 (helper) S 1 1 1 0 -1 0\n' >"${unrelated}/stat"
+  printf 'helper\000' >"${unrelated}/cmdline"
+  printf '9876 (sh) S 1 1 1 0 -1 0\n' >"${worker}/stat"
+
+  : >"${worker}/cmdline"
+  assert_stopped_verification_blocked
+
+  printf '\000\000' >"${worker}/cmdline"
+  assert_stopped_verification_blocked
+
+  # Opening a directory succeeds, then read fails without assigning an arg.
+  rm -- "${worker}/cmdline"
+  mkdir "${worker}/cmdline"
+  assert_stopped_verification_blocked
 }
 
 test_verify_stopped_rejects_untrusted_payload() {
@@ -1681,6 +1764,18 @@ run_case \
 run_case \
   "remove detects running processes without PID files" \
   test_remove_checks_for_processes_without_pid_files
+
+run_case \
+  "the stopped verifier accepts unrelated unterminated arguments" \
+  test_verify_stopped_accepts_unterminated_unrelated_argv
+
+run_case \
+  "the stopped verifier detects unterminated package arguments" \
+  test_verify_stopped_rejects_unterminated_package_argv
+
+run_case \
+  "the stopped verifier rejects empty and unreadable process arguments" \
+  test_verify_stopped_rejects_empty_or_unreadable_argv
 
 run_case \
   "the stopped verifier refuses a running daemon or absent approval" \
