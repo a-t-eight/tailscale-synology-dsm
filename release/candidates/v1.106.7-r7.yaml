@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "status": "unaccepted",
+  "upstream": {
+    "repository": "tailscale/tailscale",
+    "tag": "v1.106.7",
+    "commit": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "tag_object": "6e0a772fa5d9d98389f6d118a464d6e7a571eb9d"
+  },
+  "baseline": {
+    "upstream_commit": "6c167d40fa37aeb51afa7ff336730670ea4762bf",
+    "release_commit": "0fad8b81a3e0eb86c457bc79c474bcc213834c43",
+    "release_tree": "33f5c5927ae4db54b9d582650ed31cc6a2eb7161"
+  },
+  "downstream": {
+    "revision": "r7"
+  },
+  "branches": {
+    "work": "work/v1.106.7-r7-synology",
+    "release": "release/v1.106.7-r7-synology"
+  },
+  "paths": {
+    "patch_series": "patches/v1.106.7-r7",
+    "evidence": "tests/releases/v1.106.7-r7"
+  },
+  "validation": {
+    "go_packages": [
+      "./release/dist",
+      "./release/dist/synology",
+      "./cmd/tailscale/cli",
+      "./cmd/tailscaled",
+      "./ipn/ipnlocal",
+      "./ipn/localapi",
+      "./util/linuxfw",
+      "./wgengine/router/..."
+    ]
+  },
+  "source_base": {
+    "candidate": "v1.106.7-r6",
+    "commit": "5d7ffb45c9d2de89d19eb1e3d65bfed586802278",
+    "tree": "9ffdff5e32381fd07513e67bf17ffa9e7195c2bf"
+  },
+  "package": {
+    "version": "1.106.7",
+    "architecture": "x86_64",
+    "build_number": "700106169",
+    "package_center_build_number": "720106169"
+  }
+}
